@@ -30,3 +30,12 @@ test('sim: overuse (demand past the allowance) -> the capacity forecast warns at
   assert.equal(f.warned12h, f.episodes, JSON.stringify(f));
   assert.ok(f.medianLeadH >= 24, `median lead ${f.medianLeadH} h`);
 });
+
+test('sim: just over capacity (load 1.05) every account is used to its reset, and no 5h hit is avoidable', () => {
+  const r = compare(pickers, { seeds: 6, weeks: 4, load: 1.05 });
+  for (const [n, a] of Object.entries(r.new.accounts)) assert.ok(a.wasted < 0.02, `${n} wasted ${a.wasted}`);
+  // An avoidable hit: a session met a full 5-hour window while another account was under its ceilings.
+  assert.ok(r.new.hits5x <= 2, `avoidable 5h hits: new ${r.new.hits5x} (old ${r.old.hits5x})`);
+  assert.ok(r.new.hits5x * 20 < r.old.hits5x, `avoidable 5h hits: new ${r.new.hits5x} vs old ${r.old.hits5x}`);
+  assert.ok(r.new.accounts.work.at24 > 0.97 && r.new.accounts.stavro.at24 > 0.95, 'work and stavro on their pace lines a day before reset');
+});

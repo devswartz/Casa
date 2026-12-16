@@ -1384,8 +1384,8 @@ The routing rule for a new session:
      (`FIVE_HOUR_CEILING`), week under 97 % (`WEEK_CEILING`; 99.5 % within
      12 h of its own reset); each session started on an account in the last
      5 min counts +1.5 % of its 5-hour window (the reservation).
-  2. *Spread* (never block): a 5-hour account whose 5-hour use would reach its
-     cap within 2 h (or by its window's end) at its load plus this session
+  2. *Spread* (never block): a 5-hour account whose 5-hour use would reach 90 %
+     of its cap within 3 h (or by its window's end) at its load plus this session
      (max(measured burn, (busy + 1) x the learned session cost)) goes last
      while another account has room.
   3. *At risk*: an account that resets within 24 h with more than 2 % unused,
@@ -1413,17 +1413,36 @@ The routing rule for a new session:
   All thresholds come from `CASA_ACCOUNT_*` in the runner's environment
   (`policyFromEnv`; the list is in the header of `src/accounts.mjs`).
 - **Capacity forecast** (`forecastOf`, `AccountBook.forecast()`): at the burn of
-  the last 72 h, per account and in total (in work-weeks: allowances work 1,
-  stavro 3, personal 3, `CASA_ACCOUNT_ALLOWANCE`), does demand run every account
+  the last 72 h, per account and in total (in work-weeks, each account's
+  allowance from `accounts.allowances` below), does demand run every account
   dry, or past what their 5-hour limits can take, within 3 days, before a reset
   brings relief? On the hello/accounts frame as `accounts.forecast` (`warn`,
   `why` allowance|rate, `text`, `runs_out_at`, `relief`, `short_by`, per-account
   `remaining`/`rate_per_day`) and logged. `forecast.alert` `{id, at, text}` gets
   a NEW id at most once per 12 h while the warning holds, and only once a day of
   readings backs the rate; a new id sends an accounts frame at once (for a push).
+- **Weekly allowances, measured** (`accounts.allowances` on the hello/accounts
+  frame; `src/allowance.mjs`, 2026-12-16): how large each account's week is
+  relative to work's. The runner counts the weighted usage units (tokens x
+  casa's model weights, `unitsOfUsage`) every session spends on each account
+  (`AccountBook.spend`, persisted) and, between readings where the weekly use
+  rose by 5 points or more within a day with no reset, takes units / rise; the
+  median over those intervals (`allowanceOf`, at least 4) is the account's
+  week in units, divided by work's. Shape: `{ref: 'work', accounts: [{name,
+  allowance, source: 'set'|'measured'|'default', measured, samples, wu,
+  spread: [q25, q75], measuredAllowance?}]}`. Order of precedence:
+  `CASA_ACCOUNT_ALLOWANCE` or `allowance` on the account in the config
+  (`set`), then a measurement (`measured`), then the default work 1, stavro 2,
+  personal 2 (`default`; measured from casa.db for Dec 1-16 as 1 : 1.89 : 2.01,
+  confirmed by Devon). The forecast and the simulator use it. Caveat: a runner
+  counts only its own sessions, so use of the same account on another machine
+  in an interval inflates the rise and lowers that interval's ratio; the
+  median absorbs the odd one.
 - **Simulator**: `node scripts/account-sim.mjs --seeds 40 --load 0.95 --stints
   0.4 --forecast` runs the old and new pickers over seeded weeks with the real
-  reset times and prints blocks, 5-hour hits, waste and forecast lead.
+  reset times, measured allowances (1 : 2 : 2) and measured 5-hour caps (10 % of
+  work's week, 12.5 % of stavro's), and prints blocks, 5-hour hits (and how
+  many were avoidable), waste and forecast lead.
 - **Pinned** (`worker_account {mode: "<account>"}` from casa's machine
   popover): every new session on that account, even over its ceilings
   (Devon chose it: a deliberate choice, not a default), refused (never

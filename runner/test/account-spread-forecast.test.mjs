@@ -18,14 +18,14 @@ const ultra = (u7, left) => ev('personal', u7, left, { u5: null, r5: null });
 
 test('spread: a 5h account that would reach its cap soon at its load goes last while another has room', () => {
   // Stavro is the most urgent (70% used... no: 30% used, 38 h left, behind its pace) but its 5h window is at
-  // 70% with 4 sessions busy: 70% + 5 x 5% x 2 h = 120% -> the session goes to work (10% of its 5h used).
+  // 70% with 4 sessions busy: 70% + 5 x 5% x 3 h = 145% (past the 90% spread line) -> the session goes to work (10% of its 5h used).
   const evs = [work(0.10, 6 * D, 0.10), stavro(0.30, 38 * H, 0.70, { busy: 4 })];
   const r = decide(evs, { now: NOW });
   assert.equal(r.account, 'work');
-  assert.match(r.reason, /^work: stavro's 5h window is 70% used and would reach 120% soon at its load, so the load spreads to work \(its week resets in 6 d with 90% unused/);
-  // Idle there, the same 70% is fine (70% + 1 x 5% x 2 h = 80%): stavro, the urgent one.
+  assert.match(r.reason, /^work: stavro's 5h window is 70% used and would reach 145% soon at its load, so the load spreads to work \(its week resets in 6 d with 90% unused/);
+  // Idle there, the same 70% is fine (70% + 1 x 5% x 3 h = 85%): stavro, the urgent one.
   assert.equal(decide([work(0.10, 6 * D, 0.10), stavro(0.30, 38 * H, 0.70)], { now: NOW }).account, 'stavro');
-  // A measured burn counts too (20 points an hour: 70% + 40%).
+  // A measured burn counts too (20 points an hour: 70% + 60%).
   assert.equal(decide([work(0.10, 6 * D, 0.10), stavro(0.30, 38 * H, 0.70, { burn: 0.2 })], { now: NOW }).account, 'work');
   // Its window resets in 30 min: only that half hour counts (70% + 5 x 5% x 0.5 = 82.5%), so stavro.
   assert.equal(decide([work(0.10, 6 * D, 0.10), stavro(0.30, 38 * H, 0.70, { busy: 4, r5: NOW + 30 * 60_000 })], { now: NOW }).account, 'stavro');

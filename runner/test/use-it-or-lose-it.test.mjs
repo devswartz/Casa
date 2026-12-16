@@ -41,8 +41,8 @@ test('constants and pressure: unused week over the share of the week still to ru
   assert.equal(BURN_HOURS_5H, 90);
   assert.equal(BURN_HOURS_NO_5H, 24);
   assert.equal(TARGET_LEAD_MS, 24 * H);
-  assert.equal(SPREAD_FIVE_HOUR, 1);
-  assert.equal(SPREAD_HORIZON_MS, 2 * H);
+  assert.equal(SPREAD_FIVE_HOUR, 0.9);
+  assert.equal(SPREAD_HORIZON_MS, 3 * H);
   assert.equal(RESERVE_PER_SESSION, 0.015);
   assert.equal(RESERVE_MS, 5 * 60_000);
   assert.equal(WASTE_WINDOW_MS, 24 * H);
@@ -264,7 +264,9 @@ test('policy: from the env (share or percent), bad values ignored with a log lin
   assert.equal(q.fillBonus, FILL_BONUS);
   assert.equal(logs.length, 3);
   assert.equal(decide([work(0.3, 3 * D, 0.85), ultra(0.1, 6 * D)], { now: NOW, policy: p }).account, 'personal', '85% is over an 80% ceiling');
-  assert.equal(decide([work(0.3, 3 * D, 0.85), ultra(0.1, 6 * D)], { now: NOW }).account, 'work');
+  // (Under the default spread, 85% + a session's cost for 3 h passes the 90% line and personal has room: personal.)
+  assert.equal(decide([work(0.3, 3 * D, 0.85), ultra(0.1, 6 * D)], { now: NOW }).account, 'personal');
+  assert.equal(decide([work(0.3, 3 * D, 0.85), ultra(0.1, 6 * D)], { now: NOW, policy: OLD_SPREAD }).account, 'work');
 });
 
 test('no fill account on this box: pressure alone; one account: nothing to choose', () => {
@@ -284,13 +286,16 @@ test('pace: utilization over the elapsed share of the account\'s OWN week, floor
 // ------------------------------------------------------------- the book ---
 
 const tok = (c) => 'sk-ant-oat01-' + c.repeat(40);
-function book({ busy = {}, statePath = null, probe } = {}) {
+/** The spread line before the 2026-12-16 tuning (its cap within 2 h): the gate and reservation tests sit near a 5h ceiling, where today's line (90 % within 3 h) would already spread. */
+const OLD_SPREAD = { spreadFiveHour: 1, spreadHorizonMs: 2 * H };
+function book({ busy = {}, statePath = null, probe, policy } = {}) {
   const clock = { t: NOW };
   const probes = [];
   const b = new AccountBook({
     accounts: [{ name: 'personal', tokenFile: '/p' }, { name: 'work', tokenFile: '/w' }],
     readToken: (n) => tok(n === 'work' ? 'W' : 'P'), statePath, now: () => clock.t,
     busy: (n) => busy[n] ?? 0,
+    ...(policy ? { policy: { ...DEFAULT_POLICY, ...policy } } : {}),
     ...(probe ? { probe: async (n) => { probes.push(n); return probe(n); } } : {}),
   });
   return { b, clock, busy, probes };
@@ -361,7 +366,7 @@ test('book: session cost is learned per account from its own readings, from one 
 });
 
 test('book: evaluateNow carries the 5-hour picture; burn is measured; routing shows pace words, no demand level', () => {
-  const { b, clock, busy } = book();
+  const { b, clock, busy } = book({ policy: OLD_SPREAD });
   const r5 = NOW / 1000 + 3 * 3600;
   busy.work = 1;
   b.note('work', w(0.66, R7W, 0.10, r5));
@@ -380,6 +385,9 @@ test('book: evaluateNow carries the 5-hour picture; burn is measured; routing sh
   // Ahead of its pace, work still has the more urgent week (33% unused in 60 h to its target: 0.50)
   // than personal (91% unused, 6 days left, burnable hard at the end: 0.18).
   assert.equal(b.pickNow().account, 'work');
+  // Today's spread line: 20% + 0.3 an hour for 3 h passes 90%, and personal has room.
+  b.policy = { ...DEFAULT_POLICY };
+  assert.equal(b.pickNow().account, 'personal');
 });
 
 test('book: an older state file (snaps without r5/busy) loads and routes', async () => {
@@ -395,7 +403,7 @@ test('book: an older state file (snaps without r5/busy) loads and routes', async
 });
 
 test('book: each NEW session on an account reserves 1.5% of its 5-hour window for 5 minutes; a sticky relaunch reserves nothing', () => {
-  const { b, clock } = book();
+  const { b, clock } = book({ policy: OLD_SPREAD });
   b.note('personal', weekOnly(0.5, R7P));
   b.note('work', w(0.3, R7W, 0.88, NOW / 1000 + 3600));
   assert.equal(b.pickNow().account, 'work');
@@ -415,7 +423,7 @@ test('book: each NEW session on an account reserves 1.5% of its 5-hour window fo
 });
 
 test('book: a NEW WORKER prefers 5-hour headroom (85 %); a phone session keeps 92 %; none under 85 % falls back (2026-12-10)', async () => {
-  const { b } = book();
+  const { b } = book({ policy: OLD_SPREAD });
   // Work must be burned fast (resets in a day, 80 % unused) but its 5h window is at 88 %.
   b.note('work', w(0.2, NOW / 1000 + 86_400, 0.88, NOW / 1000 + 3600));
   b.note('personal', weekOnly(0.1, R7P));

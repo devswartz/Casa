@@ -203,10 +203,11 @@ export const FILL_FLOOR = 0.30;
 export const FILL_BONUS = 1.5;
 /**
  * BURN HOURS (2026-12-16): how many hours of flat-out use one account's whole week takes, i.e. its
- * week allowance over the most it can burn per hour. A 5-hour limit caps that rate: work's full 5h
- * window measured ~5.3% of its week (CT105 snapshots, 2026-12-16), so ~94 h; stavro has a much larger
- * allowance behind a 5h limit too (more hours); personal has no 5h limit and can be burned hard at
- * the end (few hours). Per-account; an account not named here takes BURN_HOURS_5H when it has a
+ * week allowance over the most it can burn per hour. A 5-hour limit caps that rate: a full 5h window
+ * measured ~10% of work's week and ~12.5% of stavro's (casa.db, Dec 1-16: 21 and 5 windows), so ~50 h
+ * and ~40 h flat out; the defaults stay higher (90 / 120: the simulator found no gain from the measured
+ * values, and real demand is not flat out); personal has no 5h limit and can be burned hard at the end
+ * (few hours). Per-account; an account not named here takes BURN_HOURS_5H when it has a
  * 5-hour window, else BURN_HOURS_NO_5H. Configurable (policyFromEnv; `burnHours` on an account in the
  * runner config).
  */
@@ -251,13 +252,15 @@ export const WORKER_FIVE_HOUR_CEILING = 0.85;
  * mid-turn). Load = max(measured 5-hour burn, (sessions busy there + 1) x the learned cost of one
  * session). Only an ordering: with every account that close, urgency decides as usual.
  */
-export const SPREAD_FIVE_HOUR = 1;
-export const SPREAD_HORIZON_MS = 2 * 3_600_000;
+export const SPREAD_FIVE_HOUR = 0.9;   // 2026-12-16 tuning (account-sim, measured caps): 0.9 within 3 h cut the 5h hits
+export const SPREAD_HORIZON_MS = 3 * 3_600_000;   // that another account could have taken from ~5 to ~1 per 5 weeks; waste unchanged
 /**
  * ALLOWANCE (Devon, 2026-12-16): each account's weekly allowance relative to work's (work the light
- * one; stavro and personal the same, larger). Used only by the capacity forecast, which adds weeks
- * up across accounts; the picker compares each account against its own week. A guess, not measured:
- * configurable (CASA_ACCOUNT_ALLOWANCE, `allowance` on an account in the runner config).
+ * one; stavro and personal the same, about twice as large: MEASURED 1 : 1.89 : 2.01 from casa.db,
+ * Dec 1-16, confirmed by Devon). The fallback only: AccountBook.allowances() measures each account
+ * live (weighted units per point of weekly rise) and a measured value wins; CASA_ACCOUNT_ALLOWANCE or
+ * `allowance` on an account in the runner config wins over both. Used by the capacity forecast, which
+ * adds weeks up across accounts; the picker compares each account against its own week.
  */
 export const ALLOWANCE = Object.freeze({ work: 1, stavro: 2, personal: 2 });
 /** CAPACITY FORECAST: warn when the recent burn (over FORECAST_RATE_MS) would run every account dry within FORECAST_HORIZON_MS... */
@@ -295,9 +298,9 @@ export const DEFAULT_POLICY = Object.freeze({
  *   CASA_ACCOUNT_BURN_H_NO5H     ...and of one without (24)
  *   CASA_ACCOUNT_PACE_WEIGHT     weight of a 5h account's pace deficit in its score (1)
  *   CASA_ACCOUNT_TARGET_LEAD_H   plan each account to run dry this many hours before its reset (24, 0-144)
- *   CASA_ACCOUNT_SPREAD_5H       a 5h account whose 5-hour use would reach this (1 or 100: its cap)...
- *   CASA_ACCOUNT_SPREAD_H        ...within this many hours at its load plus one session ranks below any with more room (2)
- *   CASA_ACCOUNT_ALLOWANCE       weekly allowances relative to work, for the forecast: "work=1,stavro=3,personal=3"
+ *   CASA_ACCOUNT_SPREAD_5H       a 5h account whose 5-hour use would reach this (0.9; 1 or 100 = its cap)...
+ *   CASA_ACCOUNT_SPREAD_H        ...within this many hours at its load plus one session ranks below any with more room (3)
+ *   CASA_ACCOUNT_ALLOWANCE       weekly allowances relative to work, for the forecast: "work=1,stavro=2,personal=2" (over the live measurement)
  *   CASA_ACCOUNT_FORECAST_H      warn when the recent burn runs every account dry within this many hours (72)
  *   CASA_ACCOUNT_FORECAST_RATE_H ...the burn measured over this many recent hours (72)
  *   CASA_ACCOUNT_NEAR_RESET_H    within this many hours of its weekly reset (12) an account's
