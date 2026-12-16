@@ -769,6 +769,7 @@ export class Runner {
       compactAt,
       emit: this.emitFor(sid),
       usage: (windows) => this.noteUsage(windows, acct, sid),
+      spent: (wu) => this.book.spend(acct, wu),
       onFault: (f) => this.accountFault(acct, f),
       limited: (l) => this.onLimited(sid, s, l),
       turnOk: () => this.resumer.clear(sid, 'its next turn finished normally'),

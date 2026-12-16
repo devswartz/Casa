@@ -26,6 +26,7 @@ import { basename, extname, isAbsolute, resolve } from 'node:path';
 import { makeKillGuard } from './killguard.mjs';
 import { checkAccount, checkInit } from './safety.mjs';
 import { clipInput, deltaText, normalize, overageOf, windowsOf } from './normalize.mjs';
+import { unitsOfUsage } from './allowance.mjs';
 
 /** A launch that fails is tried once more after this long. */
 export const RETRY_MS = 2000;
@@ -367,6 +368,15 @@ export class RunnerSession {
       this.compactions += 1;
       if (Number.isFinite(c.post_tokens)) this.ctx = c.post_tokens;
       this.log(`session ${String(this.sid).slice(0, 8)} compacted (${c.trigger ?? '?'}): ${fmtK(c.pre_tokens)} -> ${fmtK(c.post_tokens)} tokens; compaction ${this.compactions} of this process`);
+    }
+    if (m.type === 'assistant' && m.message?.usage && this.o.spent) {
+      // What this response cost the account (subagents' too), once per message id: the measured allowance (src/allowance.mjs).
+      const id = m.message.id;
+      this.spentIds ??= new Set();
+      if (!id || !this.spentIds.has(id)) {
+        if (id) { this.spentIds.add(id); if (this.spentIds.size > 5000) this.spentIds.delete(this.spentIds.values().next().value); }
+        try { this.o.spent(unitsOfUsage(m.message.usage, m.message.model ?? this.model)); } catch { /* bookkeeping only */ }
+      }
     }
     if (m.type === 'assistant' && !m.parent_tool_use_id && m.message?.usage) {
       const u = m.message.usage;

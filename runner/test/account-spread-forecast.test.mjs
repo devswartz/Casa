@@ -77,7 +77,7 @@ test('book: forecast() measures the burn, warns, and alerts (once per 12 h) only
   let changed = 0;
   const logs = [];
   const b = new AccountBook({
-    accounts: [{ name: 'personal', tokenFile: '/p' }, { name: 'work', tokenFile: '/w' }],
+    accounts: [{ name: 'personal', tokenFile: '/p', allowance: 3 }, { name: 'work', tokenFile: '/w' }],
     readToken: (n) => 'sk-ant-oat01-' + (n === 'work' ? 'W' : 'P').repeat(40), statePath: null, now: () => clock.t,
     busy: () => 0, changed: () => { changed += 1; }, log: (m) => logs.push(m),
   });
@@ -142,7 +142,8 @@ test('book: no warning at a calm burn; forecast horizon and rate window from the
   const p = policyFromEnv({ CASA_ACCOUNT_FORECAST_H: '48', CASA_ACCOUNT_FORECAST_RATE_H: '24', CASA_ACCOUNT_ALLOWANCE: 'work=1,stavro=2.5,big=0' }, (m) => logs.push(m));
   assert.equal(p.forecastHorizonMs, 48 * H);
   assert.equal(p.forecastRateMs, 24 * H);
-  assert.deepEqual({ ...p.allowance }, { work: 1, stavro: 2.5, personal: 3 });
+  assert.deepEqual({ ...p.allowance }, { work: 1, stavro: 2.5, personal: 2 });
+  assert.deepEqual([...p.allowanceSet], ["work", "stavro"]);
   assert.equal(logs.length, 1, logs.join('\n'));
   assert.equal(DEFAULT_POLICY.forecastRateMs, FORECAST_RATE_MS);
 });

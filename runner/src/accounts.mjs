@@ -111,6 +111,7 @@
  */
 import { createHash } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { allowanceOf, relativeAllowances } from './allowance.mjs';
 
 export const STALE_MS = 30 * 60_000;
 export const PROBE_CAP = 2;
@@ -258,7 +259,7 @@ export const SPREAD_HORIZON_MS = 2 * 3_600_000;
  * up across accounts; the picker compares each account against its own week. A guess, not measured:
  * configurable (CASA_ACCOUNT_ALLOWANCE, `allowance` on an account in the runner config).
  */
-export const ALLOWANCE = Object.freeze({ work: 1, stavro: 3, personal: 3 });
+export const ALLOWANCE = Object.freeze({ work: 1, stavro: 2, personal: 2 });
 /** CAPACITY FORECAST: warn when the recent burn (over FORECAST_RATE_MS) would run every account dry within FORECAST_HORIZON_MS... */
 export const FORECAST_HORIZON_MS = 3 * 86_400_000;
 export const FORECAST_RATE_MS = 72 * 3_600_000;   // simulated: 24 h warns on every busy weekday; 72 h keeps the lead (median 36-45 h) with a third of the false alarms
@@ -336,16 +337,20 @@ export function policyFromEnv(env = process.env, log = () => {}) {
     const raw = env[k];
     if (raw == null || raw === '') return;
     const m = { ...p[key] };
+    const set = [];
     for (const part of String(raw).split(',').map((x) => x.trim()).filter(Boolean)) {
       const [n, v] = part.split('=').map((x) => x.trim());
       const h = Number(v);
-      if (ACCOUNT_NAME.test(n ?? '') && Number.isFinite(h) && h >= lo && h <= hi) m[n] = h;
+      if (ACCOUNT_NAME.test(n ?? '') && Number.isFinite(h) && h >= lo && h <= hi) { m[n] = h; set.push(n); }
       else log(`accounts: ${k} part "${part}" ignored (want name=value, ${lo}-${hi})`);
     }
     p[key] = Object.freeze(m);
+    return set;
   };
   perAccount('CASA_ACCOUNT_BURN_H', 'burnHours', 1, 168);
-  perAccount('CASA_ACCOUNT_ALLOWANCE', 'allowance', 0.01, 100);
+  // An allowance set here is Devon's override: it wins over the measured one (allowanceSet).
+  const al = perAccount('CASA_ACCOUNT_ALLOWANCE', 'allowance', 0.01, 100);
+  if (al?.length) p.allowanceSet = Object.freeze([...new Set(al)]);
   const hours = (k, key) => {
     const raw = env[k];
     if (raw == null || raw === '') return;
@@ -701,7 +706,11 @@ export class AccountBook {
     if (Object.keys(bh).length) this.policy.burnHours = Object.freeze({ ...this.policy.burnHours, ...bh });
     // ...and so does `allowance` (relative to work's week, for the capacity forecast).
     const al = Object.fromEntries(o.accounts.filter((a) => Number.isFinite(a.allowance) && a.allowance > 0 && a.allowance <= 100).map((a) => [a.name, a.allowance]));
-    if (Object.keys(al).length) this.policy.allowance = Object.freeze({ ...this.policy.allowance, ...al });
+    if (Object.keys(al).length) {
+      this.policy.allowance = Object.freeze({ ...this.policy.allowance, ...al });
+      this.policy.allowanceSet = Object.freeze([...new Set([...(this.policy.allowanceSet ?? []), ...Object.keys(al)])]);
+    }
+    this.spent = new Map();      // name -> weighted units (wu) its sessions on THIS runner spent, cumulative (persisted): the measured allowance
     this.alert = null;           // the capacity forecast's last alert { id, at, text } (in memory only: at most one per FORECAST_ALERT_EVERY_MS)
     this.starts = new Map();     // name -> [ms] new sessions started on it lately: the reservation (in memory only)
     this.refused5 = new Map();   // name -> ms: a 5-hour refusal on a fiveHourLimit:false account, until its reset (in memory only)
@@ -719,6 +728,7 @@ export class AccountBook {
       if (Array.isArray(j.snaps?.[n])) this.snaps.set(n, j.snaps[n]);
       if (j.usage?.[n]) this.usage.set(n, { ...j.usage[n], windows: this.strip5(n, j.usage[n].windows) });
       if (j.faults?.[n]) this.faults.set(n, j.faults[n]);
+      if (Number.isFinite(j.spent?.[n])) this.spent.set(n, j.spent[n]);
     }
     for (const [sid, n] of Object.entries(j.sessions ?? {})) if (this.names.includes(n)) this.sessions.set(sid, n);
     for (const n of this.names) if (Number.isFinite(j.lastUsed?.[n])) this.lastUsed.set(n, j.lastUsed[n]);
@@ -727,7 +737,7 @@ export class AccountBook {
   save() {
     if (!this.o.statePath) return;
     const obj = (m) => Object.fromEntries([...m].filter(([k]) => this.names.includes(k)));
-    const j = { mode: this.mode, fp: obj(this.fp), snaps: obj(this.snaps), usage: obj(this.usage), faults: obj(this.faults), sessions: Object.fromEntries(this.sessions), lastUsed: obj(this.lastUsed) };
+    const j = { mode: this.mode, fp: obj(this.fp), snaps: obj(this.snaps), usage: obj(this.usage), faults: obj(this.faults), sessions: Object.fromEntries(this.sessions), lastUsed: obj(this.lastUsed), spent: obj(this.spent) };
     try {
       const tmp = `${this.o.statePath}.tmp`;
       writeFileSync(tmp, JSON.stringify(j), { mode: 0o600 });
@@ -859,7 +869,7 @@ export class AccountBook {
     }
     this.usage.set(name, { windows, at: now });
     const s = (this.snaps.get(name) ?? []).filter((x) => x.ts >= now - 8 * 86_400_000);
-    s.push({ ts: now, u7: windows.seven_day?.utilization ?? null, r7: r7 ?? null, u5: windows.five_hour?.utilization ?? null, r5: windows.five_hour?.resetsAt ?? null, busy: this.busyOn(name) });
+    s.push({ ts: now, u7: windows.seven_day?.utilization ?? null, r7: r7 ?? null, u5: windows.five_hour?.utilization ?? null, r5: windows.five_hour?.resetsAt ?? null, busy: this.busyOn(name), un: Math.round((this.spent.get(name) ?? 0) * 1000) / 1000 });
     this.snaps.set(name, thinSnaps(s, now));
     this.save();
     if (this.forecast()?.alert?.fresh) this.o.changed?.();   // a new capacity alert: casa hears it now, not at the next hello
@@ -867,11 +877,48 @@ export class AccountBook {
   }
 
   /**
+   * Weighted units (src/allowance.mjs unitsOfUsage) a session on `name` just spent: the counter each
+   * reading records (`un`), which the measured allowance divides by the week's rise. Saved with the next reading.
+   */
+  spend(name, wu) {
+    if (!this.names.includes(name) || !Number.isFinite(wu) || wu <= 0) return;
+    this.spent.set(name, (this.spent.get(name) ?? 0) + wu);
+  }
+
+  /**
+   * MEASURED ALLOWANCES (Devon, 2026-12-16): each account's weekly allowance relative to the
+   * reference (work = 1), measured from its readings and the units its sessions here spent
+   * (allowanceOf: the median units per point of weekly rise). Per account, in order: Devon's override
+   * (CASA_ACCOUNT_ALLOWANCE or `allowance` in the runner config: source 'set'), else the measurement
+   * once it and the reference's have ALLOWANCE_MIN_SAMPLES intervals ('measured'), else the default
+   * (ALLOWANCE: 'default'). Only this runner's sessions are counted: use of the same account on
+   * another machine in an interval reads as a smaller allowance there (the median absorbs the odd one).
+   * @returns {{ ref:string, accounts:{ name, allowance, source:'set'|'measured'|'default', measured:boolean, samples:number, wu:number|null, spread:[number,number]|null }[] }}
+   */
+  allowances() {
+    const P = this.policy;
+    const ref = this.names.includes(P.fill) ? P.fill : this.names[0];
+    const m = Object.fromEntries(this.names.map((n) => [n, allowanceOf((this.snaps.get(n) ?? []).filter((x) => Number.isFinite(x.un)))]));
+    const defaults = Object.fromEntries(this.names.map((n) => [n, P.allowance?.[n] ?? 1]));
+    const r = relativeAllowances(m, defaults, { ref });
+    const set = new Set(P.allowanceSet ?? []);
+    return {
+      ref,
+      accounts: r.accounts.filter((a) => this.names.includes(a.name)).map((a) => (set.has(a.name)
+        ? { ...a, allowance: P.allowance[a.name], measured: false, source: 'set', measuredAllowance: a.measured ? a.allowance : null }
+        : { ...a, source: a.measured ? 'measured' : 'default' })),
+    };
+  }
+
+  /** name -> the allowance in use (allowances()). */
+  allowanceMap() { return Object.fromEntries(this.allowances().accounts.map((a) => [a.name, a.allowance])); }
+
+  /**
    * `name`'s recent burn in work-weeks per hour: the rise of its weekly use over the last
    * `forecastRateMs` (a reset in between is skipped), times its allowance, over the time measured:
    * that window, or less when its kept readings (the newest 300) start later. 0 with no readings.
    */
-  rateOf(name) {
+  rateOf(name, allow = null) {
     const now = this.now();
     const all = this.snaps.get(name) ?? [];
     const from = Math.max(now - this.policy.forecastRateMs, all[0]?.ts ?? now);
@@ -879,7 +926,7 @@ export class AccountBook {
     let du = 0;
     for (let i = 1; i < s.length; i += 1) if (sameReset(s[i].r7, s[i - 1].r7)) du += Math.max(0, s[i].u7 - s[i - 1].u7);
     const spanH = (now - from) / 3_600_000;
-    return { rate: du ? (du * (this.policy.allowance?.[name] ?? 1)) / Math.max(1, spanH) : 0, spanH: all.length ? spanH : null };
+    return { rate: du ? (du * (allow?.[name] ?? this.policy.allowance?.[name] ?? 1)) / Math.max(1, spanH) : 0, spanH: all.length ? spanH : null };
   }
 
   /**
@@ -896,13 +943,14 @@ export class AccountBook {
     const spanH = (now - oldest) / 3_600_000;
     if (!all.length || !(spanH >= 2)) return null;
     const list = [];
+    const allow = this.allowanceMap();
     for (const name of this.names) {
       const u = this.usage.get(name);
       const w = u?.windows?.seven_day;
       if (!this.tokenState(name).ok || !w || !Number.isFinite(w.utilization) || !Number.isFinite(w.resetsAt)) continue;
       const has5 = !!u.windows.five_hour && !this.noFiveHour(name);
-      const r = this.rateOf(name);
-      list.push({ name, allowance: P.allowance?.[name] ?? 1, u7: w.utilization, resets: w.resetsAt * 1000, rate: r.rate, spanH: r.spanH, burnH: burnHoursOf(name, has5, P) });
+      const r = this.rateOf(name, allow);
+      list.push({ name, allowance: allow[name] ?? 1, u7: w.utilization, resets: w.resetsAt * 1000, rate: r.rate, spanH: r.spanH, burnH: burnHoursOf(name, has5, P) });
     }
     // The alert (a push) waits until every account's readings cover a day (or the whole rate window if shorter): a rate from a busy hour is not a trend.
     const spans = list.map((a) => a.spanH).filter((x) => x != null);
@@ -1228,6 +1276,7 @@ export class AccountBook {
     return {
       mode: this.mode,
       routing: this.routing(),
+      allowances: this.names.length ? this.allowances() : null,
       forecast: (({ alert, ...f }) => ({ ...f, alert: alert ? { id: alert.id, at: alert.at, text: alert.text } : null }))(this.forecast() ?? { alert: null, warn: false, text: null }),
       accounts: this.names.map((name) => {
         const f = this.activeFault(name);
