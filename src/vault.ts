@@ -1,5 +1,6 @@
 /*
- * casa-vault: READ-ONLY access to Devon's Vaultwarden for casa's agents
+ * casa-vault: access to Devon's Vaultwarden for casa's agents: read, plus create
+ * and update only the items casa-vault created (never delete)
  * (docs/vault.md). The server holds the only login; no PC ever does.
  *
  * This file is the vault client: it speaks Vaultwarden's (Bitwarden's) HTTP
@@ -15,14 +16,20 @@
  *   lock    after `idleMs` without a lookup every key, token and cipher is
  *           dropped (Buffers zeroed). The next lookup unlocks again.
  *
- * Read-only by construction: the only requests are prelogin, token and
- * GET /api/sync. Nothing here can write to the vault.
+ * Read-only unless constructed with `writable: true`: a reader's only
+ * requests are prelogin, token and GET /api/sync. casa makes TWO instances
+ * (src/server.ts): the reader (secrets/vault.json, never writable) and, only
+ * when secrets/vault-write.json exists, the writer, whose create() and
+ * update() encrypt on this server (the item is encrypted with the
+ * organisation's or the account's key, exactly like a Bitwarden client) and
+ * POST/PUT it. The writer never deletes and the routes only let it update
+ * items casa-vault itself created (src/vault-routes.ts, VaultOwned).
  *
  * Every failure is a VaultError with the reason (unreachable, refused login,
  * wrong master password, not configured); never an empty answer. No secret
  * value, password or token ever appears in an error message.
  */
-import { argon2, createDecipheriv, createHash, createHmac, createPrivateKey, pbkdf2, privateDecrypt, constants, timingSafeEqual } from 'node:crypto';
+import { argon2, createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, pbkdf2, privateDecrypt, constants, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 
 const pbkdf2Async = promisify(pbkdf2);
@@ -41,6 +48,13 @@ export interface VaultConfig {
   /** A personal API key (Account settings -> Security -> Keys): avoids two-step login and new-device prompts. */
   client_id?: string;
   client_secret?: string;
+  /**
+   * Writer only (secrets/vault-write.json): where new items go. An organisation
+   * collection's id, or "personal" (the login's own vault, which nobody else
+   * sees). Absent: the one collection this login may edit; none or several is
+   * an error that lists them.
+   */
+  collection_id?: string;
 }
 
 /** Parse the config file's text. A missing or malformed file is `null` with the reason. */
@@ -55,7 +69,8 @@ export function parseVaultConfig(raw: string | null, where: string): { config: V
   if (!!cid !== !!csec) return { config: null, problem: `${where} has only one of client_id / client_secret; give both or neither` };
   // The password is used exactly as written (a master password may start or end with a space).
   const password = j.password as string;
-  return { config: { server: s('server').replace(/\/+$/, ''), email: s('email'), password, ...(cid ? { client_id: cid, client_secret: csec } : {}) }, problem: null };
+  const col = s('collection_id');
+  return { config: { server: s('server').replace(/\/+$/, ''), email: s('email'), password, ...(cid ? { client_id: cid, client_secret: csec } : {}), ...(col ? { collection_id: col } : {}) }, problem: null };
 }
 
 // ------------------------------------------------------------------ crypto ---
@@ -117,6 +132,25 @@ export function decryptSym(enc: string, key: SymKey): Buffer {
   }
   const d = createDecipheriv('aes-256-cbc', key.enc, iv);
   return Buffer.concat([d.update(data), d.final()]);
+}
+
+/** Encrypt into a type-2 EncString ("2.iv|data|mac"), as Bitwarden clients do: AES-256-CBC, then HMAC-SHA256 over iv + data. */
+export function encryptSym(plain: string | Buffer, key: SymKey): string {
+  if (!key.mac) throw new VaultError(502, 'bad_key', 'a key without a MAC half cannot be used to write');
+  const iv = randomBytes(16);
+  const c = createCipheriv('aes-256-cbc', key.enc, iv);
+  const data = Buffer.concat([c.update(typeof plain === 'string' ? Buffer.from(plain, 'utf8') : plain), c.final()]);
+  const mac = createHmac('sha256', key.mac).update(iv).update(data).digest();
+  return `2.${iv.toString('base64')}|${data.toString('base64')}|${mac.toString('base64')}`;
+}
+
+/** A random password: letters, digits and a few symbols that survive shells and URLs. */
+export function generatePassword(length = 24): string {
+  const n = Math.max(12, Math.min(128, Math.floor(length) || 24));
+  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_.~!@#%^*+=';
+  let out = '';
+  for (let i = 0; i < n; i++) out += A[randomInt(A.length)];
+  return out;
 }
 
 /** Decrypt an asymmetric EncString ("4.data" RSA-OAEP-SHA1, "3.data" RSA-OAEP-SHA256) with the account's private key (DER, PKCS#8). */
@@ -185,7 +219,9 @@ export const TYPE_NAMES: Record<number, string> = { 1: 'login', 2: 'note', 3: 'c
 interface RawCipher {
   id: string; type: number; name?: string | null; notes?: string | null; key?: string | null;
   organizationId?: string | null; folderId?: string | null; deletedDate?: string | null; revisionDate?: string | null;
-  login?: { username?: string | null; password?: string | null; totp?: string | null; uris?: { uri?: string | null }[] | null } | null;
+  login?: { username?: string | null; password?: string | null; totp?: string | null; uris?: { uri?: string | null; match?: number | null }[] | null; [k: string]: unknown } | null;
+  favorite?: boolean; reprompt?: number | null;
+  passwordHistory?: { password: string; lastUsedDate: string }[] | null;
   card?: Record<string, string | null> | null;
   identity?: Record<string, string | null> | null;
   sshKey?: { privateKey?: string | null; publicKey?: string | null; keyFingerprint?: string | null } | null;
@@ -234,13 +270,26 @@ export interface VaultOptions {
   syncMaxAgeMs?: number;
   timeoutMs?: number;
   log?: (m: string) => void;
+  /** Only the writer instance: allows create() and update(). The reader never is. */
+  writable?: boolean;
 }
+
+/** A collection this login belongs to (names decrypted). */
+export interface VaultCollection { id: string; organizationId: string; name: string; readOnly: boolean }
 
 interface Unlocked {
   cfg: VaultConfig; mk: Buffer; userKey: SymKey; orgKeys: Map<string, SymKey>;
   token: string; tokenExpires: number;
   syncedAt: number; items: Map<string, Indexed>;
+  folders: Map<string, string>; collections: VaultCollection[];
 }
+
+/** What add/set may write. Absent = unchanged (set) / empty (add). Values are plain text; they are encrypted here. */
+export interface VaultWrite {
+  name?: string; username?: string; password?: string; uri?: string; notes?: string; folder?: string;
+}
+/** The marker every item casa-vault creates carries (a text custom field), so a human can see where it came from. */
+export const MARKER_FIELD = 'casa-vault';
 
 const DEVICE_TYPE = 25; // Linux CLI
 
@@ -395,7 +444,14 @@ export class Vault {
       } catch { bad++; }
     }
     if (bad) this.o.log?.(`vault: ${bad} item(s) could not be decrypted and are left out`);
-    return { cfg, mk, userKey, orgKeys, token, tokenExpires, syncedAt: this.now(), items };
+    const collections: VaultCollection[] = [];
+    for (const c of (data.collections ?? []) as { id: string; organizationId: string; name?: string; readOnly?: boolean }[]) {
+      const k = orgKeys.get(c.organizationId);
+      let name = '';
+      try { name = k && c.name ? decryptSym(c.name, k).toString('utf8') : ''; } catch { /* unreadable name: id only */ }
+      collections.push({ id: c.id, organizationId: c.organizationId, name, readOnly: !!c.readOnly });
+    }
+    return { cfg, mk, userKey, orgKeys, token, tokenExpires, syncedAt: this.now(), items, folders, collections };
   }
 
   /** Unlocked and fresh (synced within syncMaxAgeMs), or a VaultError with the reason. */
@@ -519,5 +575,143 @@ export class Vault {
     }
     if (value === null || value === '') throw new VaultError(404, 'empty_field', `${JSON.stringify(i.hit.name)} has no ${f} set; it has: ${this.fieldNames(i).join(', ') || 'none'}`);
     return { item: i.hit, field: f, value };
+  }
+
+  // ------------------------------------------------------------- writing ---
+  // Only the writer instance (writable: true, secrets/vault-write.json). The
+  // values are encrypted HERE, with the target's key, like a Bitwarden client;
+  // nothing plain ever goes to Vaultwarden. Nothing here deletes.
+
+  /** Forget the copy's age: the next call re-syncs (so a lookup right after a write sees it). */
+  invalidate(): void { if (this.st) this.st.syncedAt = this.now() - this.syncMaxAgeMs - 1; }
+
+  private assertWritable(): void {
+    if (!this.o.writable) throw new VaultError(403, 'read_only', 'this vault login is read-only; writing uses secrets/vault-write.json (docs/vault.md)');
+  }
+
+  /** Unlocked and synced just now: a write decides on the vault's current state, never a minute-old copy. */
+  private async fresh(): Promise<Unlocked> { this.invalidate(); return this.ready(); }
+
+  /** One authenticated JSON request that writes; logs in again once on a 401. */
+  private async write(s: Unlocked, method: 'POST' | 'PUT', path: string, body: unknown, what: string): Promise<Record<string, unknown>> {
+    const send = (token: string) => this.req(`${s.cfg.server}${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) }, what) as Promise<Record<string, unknown>>;
+    if (this.now() >= s.tokenExpires) { const l = await this.login(s.cfg, s.mk); s.token = l.token; s.tokenExpires = l.expires; }
+    try { return await send(s.token); } catch (e) {
+      if (!(e instanceof VaultError) || !/ 401 /.test(e.message)) throw e;
+      const l = await this.login(s.cfg, s.mk); s.token = l.token; s.tokenExpires = l.expires;
+      return await send(s.token);
+    }
+  }
+
+  /** Where a new item goes: the configured collection, the one editable collection, or "personal". Otherwise an error listing the choices. */
+  private target(s: Unlocked): { organizationId: string | null; collectionId: string | null; key: SymKey; where: string } {
+    const want = s.cfg.collection_id;
+    if (want === 'personal') return { organizationId: null, collectionId: null, key: s.userKey, where: 'the casa-vault login\'s personal vault' };
+    const list = (xs: VaultCollection[]) => xs.map((c) => `${c.id} ${JSON.stringify(c.name)}${c.readOnly ? ' (view only)' : ''}`).join('; ') || 'none';
+    let c: VaultCollection | undefined;
+    if (want) {
+      c = s.collections.find((x) => x.id === want);
+      if (!c) throw new VaultError(503, 'bad_collection', `collection_id ${want} in the write config is not a collection this login belongs to; it has: ${list(s.collections)}`);
+      if (c.readOnly) throw new VaultError(503, 'bad_collection', `this login may only view collection ${JSON.stringify(c.name)} (${c.id}); give it "Can edit" there (docs/vault.md)`);
+    } else {
+      const editable = s.collections.filter((x) => !x.readOnly);
+      if (editable.length !== 1) {
+        throw new VaultError(503, 'no_collection', editable.length
+          ? `this login may edit ${editable.length} collections; set collection_id in the write config to one of: ${list(editable)}`
+          : `this login may not edit any collection (it has: ${list(s.collections)}); give it "Can edit" on one, or set collection_id to "personal" (docs/vault.md)`);
+      }
+      c = editable[0]!;
+    }
+    const key = s.orgKeys.get(c.organizationId);
+    if (!key) throw new VaultError(502, 'bad_key', `no key for the organisation of collection ${c.id}`);
+    return { organizationId: c.organizationId, collectionId: c.id, key, where: `collection ${JSON.stringify(c.name || c.id)}` };
+  }
+
+  /** A folder's id by name (case-insensitive), created when missing. Folders belong to the login, not the organisation. */
+  private async folderId(s: Unlocked, name: string): Promise<string> {
+    const n = name.trim();
+    for (const [id, fname] of s.folders) if (fname.toLowerCase() === n.toLowerCase()) return id;
+    const r = await this.write(s, 'POST', '/api/folders', { name: encryptSym(n, s.userKey) }, 'folder create');
+    const id = typeof r.id === 'string' ? r.id : '';
+    if (!id) throw new VaultError(502, 'vault_error', 'the vault created the folder but sent no id');
+    s.folders.set(id, n);
+    return id;
+  }
+
+  /** No second item with this name: a name must stay usable with `casa-vault get <name>`, and a human item is never shadowed. */
+  private noDuplicate(s: Unlocked, name: string, except?: string): void {
+    const same = [...s.items.values()].filter((i) => i.hit.id !== except && i.hit.name.toLowerCase() === name.toLowerCase());
+    if (same.length) {
+      throw Object.assign(new VaultError(409, 'exists', `an item named ${JSON.stringify(name)} already exists (${same.slice(0, 5).map((i) => i.hit.id).join(', ')}); choose another name, or \`casa-vault set <id>\` if casa-vault created it`), { matches: same.slice(0, 10).map((i) => i.hit) });
+    }
+  }
+
+  /** Create a login item. `marker` is the text of its casa-vault field (who and when; never a secret). */
+  async create(w: VaultWrite, marker: string): Promise<{ id: string; name: string; where: string; folder: string | null }> {
+    this.assertWritable();
+    const name = (w.name ?? '').trim();
+    if (!name) throw new VaultError(400, 'invalid', 'a name is required');
+    const s = await this.fresh();
+    this.noDuplicate(s, name);
+    const t = this.target(s);
+    const e = (v: string | undefined) => (v ? encryptSym(v, t.key) : null);
+    const folderId = w.folder?.trim() ? await this.folderId(s, w.folder) : null;
+    const cipher = {
+      type: 1, organizationId: t.organizationId, folderId, name: e(name), notes: e(w.notes), favorite: false, reprompt: 0,
+      login: { username: e(w.username), password: e(w.password), totp: null, uris: w.uri ? [{ uri: e(w.uri), match: null }] : [], passwordRevisionDate: null },
+      fields: [{ type: 0, name: e(MARKER_FIELD), value: e(marker), linkedId: null }],
+    };
+    const r = t.organizationId
+      ? await this.write(s, 'POST', '/api/ciphers/create', { cipher, collectionIds: [t.collectionId] }, 'create')
+      : await this.write(s, 'POST', '/api/ciphers', cipher, 'create');
+    const id = typeof r.id === 'string' ? r.id : '';
+    if (!id) throw new VaultError(502, 'vault_error', 'the vault accepted the item but sent no id');
+    this.invalidate();
+    return { id, name, where: t.where, folder: w.folder?.trim() || null };
+  }
+
+  /**
+   * Change some fields of a login item that `owned(id)` says casa-vault
+   * created; anything else is refused before a byte is sent. Fields not given
+   * stay exactly as they are (their encrypted form is sent back unchanged).
+   * A replaced password goes into the item's password history, as clients do.
+   */
+  async update(ref: string, w: VaultWrite, owned: (id: string) => boolean): Promise<{ id: string; name: string; changed: string[] }> {
+    this.assertWritable();
+    const s = await this.fresh();
+    const i = this.find(s, ref);
+    if (!owned(i.hit.id)) throw new VaultError(403, 'not_owned', `${JSON.stringify(i.hit.name)} (${i.hit.id}) was not created by casa-vault; casa-vault changes only items it created`);
+    const c = i.raw;
+    if (c.type !== 1) throw new VaultError(409, 'invalid', `${JSON.stringify(i.hit.name)} is not a login item`);
+    const e = (v: string) => (v ? encryptSym(v, i.key) : null);
+    const iso = new Date(this.now()).toISOString();
+    const changed: string[] = [];
+    let name = c.name ?? null; let newName = i.hit.name;
+    if (w.name !== undefined) {
+      newName = w.name.trim();
+      if (!newName) throw new VaultError(400, 'invalid', 'a name cannot be empty');
+      this.noDuplicate(s, newName, i.hit.id);
+      name = e(newName); changed.push('name');
+    }
+    const login: Record<string, unknown> = { ...(c.login ?? {}) };
+    let history = [...(c.passwordHistory ?? [])];
+    if (w.username !== undefined) { login.username = e(w.username); changed.push('username'); }
+    if (w.password !== undefined) {
+      if (c.login?.password) history = [{ password: c.login.password, lastUsedDate: iso }, ...history].slice(0, 5);
+      login.password = e(w.password); login.passwordRevisionDate = iso; changed.push('password');
+    }
+    if (w.uri !== undefined) { login.uris = w.uri ? [{ uri: e(w.uri), match: null }] : []; changed.push('uri'); }
+    let notes = c.notes ?? null;
+    if (w.notes !== undefined) { notes = e(w.notes); changed.push('notes'); }
+    let folderId = c.folderId ?? null;
+    if (w.folder !== undefined) { folderId = w.folder.trim() ? await this.folderId(s, w.folder) : null; changed.push('folder'); }
+    if (!changed.length) throw new VaultError(400, 'invalid', 'nothing to change: give at least one of name, username, password, uri, notes, folder');
+    const body = {
+      type: c.type, organizationId: c.organizationId ?? null, folderId, name, notes, favorite: c.favorite ?? false, reprompt: c.reprompt ?? 0,
+      key: c.key ?? null, login, fields: c.fields ?? [], passwordHistory: history, lastKnownRevisionDate: c.revisionDate ?? null,
+    };
+    await this.write(s, 'PUT', `/api/ciphers/${encodeURIComponent(i.hit.id)}`, body, 'update');
+    this.invalidate();
+    return { id: i.hit.id, name: newName, changed };
   }
 }

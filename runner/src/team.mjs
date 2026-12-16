@@ -43,7 +43,7 @@ import {
 } from './library-save.mjs';
 import { IMAGE_DESCRIPTION, imageShape, RUN_DESCRIPTION, runShape, STATUS_DESCRIPTION } from './comfy.mjs';
 import { WAKE_PC_DESCRIPTION, wakePcShape } from './wakepc.mjs';
-import { VAULT_SEARCH_DESCRIPTION, vaultSearchShape } from './vault.mjs';
+import { VAULT_ADD_DESCRIPTION, VAULT_SEARCH_DESCRIPTION, vaultAddShape, vaultSearchShape } from './vault.mjs';
 import { DESCRIPTIONS as HARNESS_DESCRIPTIONS, shapes as harnessShapes } from './harness.mjs';
 
 export const TEAM_DEFAULTS = Object.freeze({
@@ -441,7 +441,8 @@ export function managerPrompt(n, o) {
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
-    o.vaultSearch ? 'Devon\'s vault (read-only, whole vault): mcp__casa__vault_search finds items (ids, names, usernames; never values). A worker reads a value with `casa-vault get <id> --field password` in its shell. Never put a secret in chat, a report or a brief: tell workers to pipe it straight into the file or command that needs it.' : '',
+    o.vaultSearch ? 'Devon\'s vault (whole vault): mcp__casa__vault_search finds items (ids, names, usernames; never values). A worker reads a value with `casa-vault get <id> --field password` in its shell. Never put a secret in chat, a report or a brief: tell workers to pipe it straight into the file or command that needs it.' : '',
+    o.vaultAdd ? 'mcp__casa__vault_add creates a vault login with a password casa generates (never shown). A worker stores an existing secret with `casa-vault add --name X --username U --password-stdin` and changes items casa-vault created with `casa-vault set`; neither ever touches items humans made.' : '',
     sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -477,7 +478,7 @@ export function workerPrompt(n, o) {
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
-    o.vaultSearch ? 'Devon\'s vault, read-only: `casa-vault search <words>`, `casa-vault get <name-or-id> [--field password|username|notes|totp|uri|<custom>]` in your shell. Never print a secret in chat or a report: pipe it straight into the file or command that needs it (e.g. `casa-vault get <id> --field password > file`).' : '',
+    o.vaultSearch ? 'Devon\'s vault: `casa-vault search <words>`, `casa-vault get <name-or-id> [--field password|username|notes|totp|uri|<custom>]` in your shell; `casa-vault add --name X [--username U] [--uri U] --password-stdin|--password-file F|--password-env VAR|--generate` stores a new login, `casa-vault set <id> ...` changes only items casa-vault created (`casa-vault help`). Never print a secret in chat or a report, and never put one on a command line: pipe it (e.g. `casa-vault get <id> --field password > file`, `printf %s "$PW" | casa-vault add --name X --password-stdin`).' : '',
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
 }
@@ -511,6 +512,7 @@ export class Team {
    * @param {Record<string, (node, args, signal) => Promise<{text:string}>>} [o.harnessOps]   harness_* tools by name (src/harness.mjs); absent = none
    * @param {(node, args, signal) => Promise<{text:string}>} [o.wakePc]   wake_pc (src/wakepc.mjs); absent = no such tool
    * @param {(node, args, signal) => Promise<{text:string}>} [o.vaultSearch]   vault_search for managers (src/vault.mjs); absent = no such tool, no casa-vault prompt line
+   * @param {(node, args, signal) => Promise<{text:string}>} [o.vaultAdd]      vault_add for managers (src/vault.mjs): create with a generated password; absent = no such tool
    * @param {(node, o:{cleanup?:Function}) => Promise<object|null>} [o.release]   disk hygiene for a finished/stopped worker's worktree (src/hygiene.mjs releaseWorktree); absent = the plain cleanup only
    * @param {() => Promise<{refuse:string|null, warn:string|null}>} [o.diskCheck]   the disk guard before a new worker (src/hygiene.mjs DiskGuard)
    */
@@ -767,6 +769,7 @@ export class Team {
     if (this.o.harnessOps) tools.push(...this.harnessTools(n));
     if (this.o.wakePc) tools.push(this.wakePcTool(n));
     if (isMgr && this.o.vaultSearch) tools.push(this.vaultSearchTool(n));
+    if (isMgr && this.o.vaultAdd) tools.push(this.vaultAddTool(n));
     return {
       tools,
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
@@ -2462,6 +2465,17 @@ export class Team {
         const r = await this.o.vaultSearch(n, args ?? {}, extra?.signal);
         return { content: [{ type: 'text', text: r.text }] };
       } catch (e) { return err(`Vault search failed: ${String(e?.message ?? e)}`); }
+    });
+  }
+
+  /** vault_add (src/vault.mjs): managers only; creates a login with a GENERATED password; the result names the item, never a value. */
+  vaultAddTool(n) {
+    const { sdk, z } = this.o;
+    return sdk.tool('vault_add', VAULT_ADD_DESCRIPTION, vaultAddShape(z), async (args, extra) => {
+      try {
+        const r = await this.o.vaultAdd(n, args ?? {}, extra?.signal);
+        return { content: [{ type: 'text', text: r.text }] };
+      } catch (e) { return err(`Vault add failed: ${String(e?.message ?? e)}`); }
     });
   }
 

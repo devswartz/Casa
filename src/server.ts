@@ -38,6 +38,7 @@ import { isAgentHarnessPath, registerHarnessRoutes } from './harness-routes.js';
 import { isAgentWakePath, registerWakeAgentRoutes } from './wake-agent.js';
 import { isAgentVaultPath, registerVaultRoutes } from './vault-routes.js';
 import { parseVaultConfig, Vault } from './vault.js';
+import { VaultOwned } from './vault-owned.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Messages } from './messages.js';
@@ -1137,9 +1138,28 @@ if (claude) {
     idleMs: (Number(process.env.CASA_VAULT_IDLE_MINUTES) || 10) * 60_000,
     log: (m) => app.log.info(m),
   });
-  app.addHook('onClose', async () => vault.close());
+  /* The WRITER (docs/vault.md "Writing"): a separate login in a separate file,
+     secrets/vault-write.json (CASA_VAULT_WRITE_CONFIG_FILE). No file = writing
+     is off and lookups are unaffected. Items it creates are recorded in
+     data/vault-created.json; `set` changes only those. */
+  const vaultWriteFile = process.env.CASA_VAULT_WRITE_CONFIG_FILE?.trim() || '/secrets/vault-write.json';
+  const vaultWriteName = vaultWriteFile === '/secrets/vault-write.json' ? 'secrets/vault-write.json' : vaultWriteFile;
+  const vaultWriter = new Vault({
+    writable: true,
+    readConfig: () => {
+      let raw: string | null = null;
+      try { raw = readFileSync(vaultWriteFile, 'utf8'); } catch { raw = null; }
+      if (raw === null) return { config: null, problem: `writing to the vault is off on this server (no ${vaultWriteName}); see docs/vault.md` };
+      return parseVaultConfig(raw, vaultWriteName);
+    },
+    idleMs: (Number(process.env.CASA_VAULT_IDLE_MINUTES) || 10) * 60_000,
+    log: (m) => app.log.info(`writer: ${m}`),
+  });
+  app.addHook('onClose', async () => { vault.close(); vaultWriter.close(); });
   registerVaultRoutes(app, {
     vault, audit,
+    writer: vaultWriter,
+    owned: new VaultOwned(`${env.dataDir}/vault-created.json`),
     runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
     session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
   });

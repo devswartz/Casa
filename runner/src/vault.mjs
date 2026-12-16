@@ -1,7 +1,8 @@
 /*
- * casa-vault on a runner (casa docs/vault.md): READ-ONLY lookups in Devon's
- * vault for casa's team sessions, through casa. No vault credential is ever
- * on this machine: casa holds the only login and does the decryption.
+ * casa-vault on a runner (casa docs/vault.md): lookups in Devon's vault for
+ * casa's team sessions, through casa, and (when casa has a write login)
+ * creating items / changing the ones casa-vault created. No vault credential
+ * is ever on this machine: casa holds the logins and does all the crypto.
  *
  * Two ways in, both over the runner's own link credential to casa's agent
  * routes (casa src/vault-routes.ts), with the session's sid:
@@ -40,6 +41,35 @@ export function vaultSearchShape(z) {
   return { query: z.string().describe('Words to find in item names, usernames, URLs or folders (all must match)') };
 }
 
+export const VAULT_ADD_DESCRIPTION =
+  'Create a login item in Devon\'s vault, through casa, with a password casa GENERATES (you never see it; a worker reads it with ' +
+  '`casa-vault get <id> --field password` and pipes it where it is needed). Refused if an item with that name exists. Returns the new item\'s id and name. ' +
+  'name, username, uri, notes and folder land in this transcript: never put a secret in them. To store a password that already exists, ' +
+  'a worker runs `casa-vault add --name X --password-stdin` in its shell. Changing items: workers, `casa-vault set` (only items casa-vault created).';
+
+export function vaultAddShape(z) {
+  return {
+    name: z.string().describe('The item\'s name (must not exist yet)'),
+    username: z.string().optional().describe('Login username (not secret)'),
+    uri: z.string().optional().describe('The site or service URL'),
+    notes: z.string().optional().describe('Plain notes; NEVER a secret'),
+    folder: z.string().optional().describe('Folder name (created when missing)'),
+    length: z.number().int().min(12).max(128).optional().describe('Generated password length (default 24)'),
+  };
+}
+
+/** mcp__casa__vault_add: create with a generated password. The text names the item; never a value. Throws Error(reason) on failure. */
+export async function vaultAdd(o) {
+  const a = o.args ?? {};
+  const name = String(a.name ?? '').trim();
+  if (!name) throw new Error('name is required');
+  const json = { name, generate: a.length ? Number(a.length) : true };
+  for (const k of ['username', 'uri', 'notes', 'folder']) if (typeof a[k] === 'string' && a[k] !== '') json[k] = a[k];
+  const r = await casaVault(o, 'add', json);
+  if (r.status !== 200 || !r.body?.id) throw new Error(reasonOf(r));
+  return { text: `Created ${r.body.id} "${r.body.name}" in ${r.body.where}${r.body.folder ? `, folder ${r.body.folder}` : ''}; password generated (a worker reads it with: casa-vault get ${r.body.id} --field password).` };
+}
+
 const reasonOf = (r) => {
   if (r.status === 404 && (!r.body || (r.body.error === 'not_found' && !r.body.reason))) return 'casa does not offer vault lookups (it needs updating, or this runner is unknown to it)';
   const b = r.body;
@@ -70,11 +100,17 @@ export async function vaultSearch(o) {
 }
 
 /**
- * The 127.0.0.1 relay behind `casa-vault`. GET only:
- *   /search?q=            tab-separated lines: id, name, type, username, folder
- *   /get?ref=             the item described WITHOUT values (key: value lines)
- *   /get?ref=&field=      exactly that one value, nothing else (no trailing newline)
- *   /status               casa's vault status (no secrets)
+ * The 127.0.0.1 relay behind `casa-vault`.
+ *   GET  /search?q=       tab-separated lines: id, name, type, username, folder
+ *   GET  /get?ref=        the item described WITHOUT values (key: value lines)
+ *   GET  /get?ref=&field= exactly that one value, nothing else (no trailing newline)
+ *   GET  /status          casa's vault status (no secrets)
+ *   POST /add, /set       an x-www-form-urlencoded body (name, username, password,
+ *                         generate, uri, notes, folder; set: ref). A key that is
+ *                         absent is not sent to casa (set: unchanged). ONE trailing
+ *                         newline is dropped from password (so `echo pw |` works).
+ *                         The answer names the item (id, name, what changed),
+ *                         never a value.
  * Errors: casa's status code and its reason as the body. Every reply is
  * text/plain and `cache-control: no-store`.
  */
@@ -130,13 +166,32 @@ export class VaultRelay {
 
   async handle(req, res) {
     const u = new URL(req.url ?? '/', 'http://relay');
-    if (req.method !== 'GET') return this.send(res, 405, 'casa-vault is read-only: GET only\n');
+    const write = u.pathname === '/add' || u.pathname === '/set';
+    if (req.method !== (write ? 'POST' : 'GET')) return this.send(res, 405, write ? 'casa-vault add/set: POST only\n' : 'casa-vault lookups: GET only\n');
     const m = /^Bearer ([0-9a-f]{48})$/.exec(String(req.headers.authorization ?? ''));
     const sid = m ? this.tokens.get(m[1]) : undefined;
     if (!sid) return this.send(res, 401, 'casa-vault: this session\'s vault token is not valid (the session ended, or the runner restarted since it started)\n');
     const { base, auth } = this.o.casa();
     const o = { base, auth, sid, call: this.o.call };
     const fail = (r) => this.send(res, r.status >= 400 ? r.status : 502, `${reasonOf(r)}\n`);
+    if (write) {
+      const raw = await readBody(req, WRITE_BODY_MAX);
+      if (raw === null) return this.send(res, 413, `casa-vault: the request is larger than ${WRITE_BODY_MAX / 1024} KB\n`);
+      const json = writeFields(new URLSearchParams(raw));
+      if (typeof json === 'string') return this.send(res, 400, `${json}\n`);
+      const add = u.pathname === '/add';
+      const r = await casaVault(o, add ? 'add' : 'set', json);
+      if (r.status !== 200 || !r.body || typeof r.body !== 'object') {
+        const matches = Array.isArray(r.body?.matches) && r.body.matches.length ? `${r.body.matches.map(hitLine).join('\n')}\n` : '';
+        return this.send(res, r.status >= 400 ? r.status : 502, `${reasonOf(r)}\n${matches}`);
+      }
+      const b = r.body;
+      const pw = b.password === 'generated' ? `password: generated (read it with: casa-vault get ${b.id} --field password)` : b.password === 'given' ? 'password: stored' : '';
+      return this.send(res, 200, (add
+        ? [`id: ${b.id}`, `name: ${b.name}`, b.where ? `in: ${b.where}` : '', b.folder ? `folder: ${b.folder}` : '', pw]
+        : [`id: ${b.id}`, `name: ${b.name}`, `changed: ${(b.changed ?? []).join(', ')}`, pw]
+      ).filter(Boolean).join('\n') + '\n');
+    }
     if (u.pathname === '/status') {
       const r = await casaVault(o, 'status', {});
       if (r.status !== 200 || !r.body || typeof r.body !== 'object') return fail(r);
@@ -146,6 +201,7 @@ export class VaultRelay {
         `unlocked: ${b.unlocked ? `yes, ${b.items} items, synced ${new Date(b.synced_at).toISOString()}` : 'no (unlocks on the next lookup)'}`,
         `locks after ${Math.round(b.idle_lock_seconds / 60)} min idle`,
         b.last_error ? `last error: ${b.last_error.reason}` : '',
+        b.write ? `writing (add/set): ${b.write.configured ? 'on' : `off (${b.write.problem})`}${b.write.last_error ? `; last error: ${b.write.last_error.reason}` : ''}` : '',
       ].filter(Boolean).join('\n') + '\n');
     }
     if (u.pathname === '/search') {
@@ -177,8 +233,35 @@ export class VaultRelay {
         `fields: ${(b.fields ?? []).join(', ') || 'none'}`,
       ].filter(Boolean).join('\n') + '\n');
     }
-    return this.send(res, 404, 'casa-vault relay: unknown path (search, get, status)\n');
+    return this.send(res, 404, 'casa-vault relay: unknown path (search, get, status, add, set)\n');
   }
+}
+
+const WRITE_BODY_MAX = 64 * 1024;
+const WRITE_KEYS = ['ref', 'name', 'username', 'password', 'uri', 'notes', 'folder'];
+
+/** The request body as text, or null past `max` bytes. */
+function readBody(req, max) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let n = 0; let over = false;
+    req.on('data', (c) => { n += c.length; if (n > max) over = true; else chunks.push(c); });
+    req.on('end', () => resolve(over ? null : Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** casa's add/set body from the script's form: only the keys that were given; an error text for a bad one. */
+export function writeFields(form) {
+  const out = {};
+  for (const k of WRITE_KEYS) if (form.has(k)) out[k] = form.get(k);
+  if (typeof out.password === 'string') out.password = out.password.replace(/\r?\n$/, '');
+  if (form.has('generate')) {
+    const g = form.get('generate');
+    if (g === '' || g === 'true') out.generate = true;
+    else if (/^\d+$/.test(g)) out.generate = Number(g);
+    else return 'casa-vault: --generate takes an optional length (a number from 12 to 128)';
+  }
+  return out;
 }
 
 /**

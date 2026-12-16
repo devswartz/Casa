@@ -15,7 +15,7 @@ import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VaultRelay, installCli, sessionVaultEnv, vaultSearch, SCRIPT_SRC } from '../src/vault.mjs';
+import { VaultRelay, installCli, sessionVaultEnv, vaultAdd, vaultSearch, SCRIPT_SRC } from '../src/vault.mjs';
 import { Team } from '../src/team.mjs';
 import { Runner } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
@@ -51,6 +51,15 @@ async function fakeCasa() {
         if (json.field === 'password') return send(200, { id: 'id-1', name: 'GitHub', field: 'password', value: VALUE });
         if (json.field === 'api token') return send(200, { id: 'id-1', name: 'GitHub', field: 'api token', value: 'tok-1' });
         return send(404, { error: 'no_field', reason: `"GitHub" has no field "${json.field}"; it has: username, password, api token` });
+      }
+      if (req.url === '/api/v1/vault/agent/add') {
+        if (json.name === 'GitHub') return send(409, { error: 'exists', reason: 'an item named "GitHub" already exists (id-1)', matches: [{ id: 'id-1', name: 'GitHub', type: 'login', username: 'devon' }] });
+        return send(200, { id: 'new-1', name: json.name, where: 'collection "Shared"', folder: json.folder ?? null, password: json.generate ? 'generated' : json.password !== undefined ? 'given' : 'none' });
+      }
+      if (req.url === '/api/v1/vault/agent/set') {
+        if (json.ref === 'GitHub') return send(403, { error: 'not_owned', reason: '"GitHub" (id-1) was not created by casa-vault; casa-vault changes only items it created' });
+        const changed = ['name', 'username', 'password', 'uri', 'notes', 'folder'].filter((k) => k in json || (k === 'password' && json.generate));
+        return send(200, { id: 'new-1', name: json.name ?? 'Thing', changed, ...(json.generate ? { password: 'generated' } : {}) });
       }
       return send(404, { error: 'not_found' });
     });
@@ -113,6 +122,107 @@ test('casa-vault: get --field prints exactly the value (no newline) and writes n
   assert.equal(custom.stdout, 'tok-1');
   // The token is not on curl's command line (it goes in on stdin).
   assert.doesNotMatch(await import('node:fs').then((fs) => fs.readFileSync(SCRIPT, 'utf8')).then((t) => t.match(/curl [^\n]*/)[0]), /CASA_VAULT_TOKEN|\$tok/);
+});
+
+test('casa-vault add: the secret goes from stdin, a file or an env var into casa\'s body, never onto argv or stdout; nothing on disk', async () => {
+  const { casa, relay } = await setup();
+  const env = relay.envFor('wrk00000aaaa');
+  const SECRET = 'S3cret "pw" $HOME `x` &a=b+c%20';
+  // stdin, with the trailing newline `echo` adds: dropped.
+  const r = await new Promise((resolve) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'casa-vault-cli-'));
+    const p = spawn('bash', [SCRIPT, 'add', '--name', 'Test acct', '--username', 'qa', '--uri', 'https://x.test', '--folder', 'QA', '--notes', 'throwaway', '--password-stdin'], { cwd, env: { PATH: process.env.PATH, HOME: cwd, ...env } });
+    let stdout = ''; let stderr = '';
+    p.stdout.on('data', (c) => { stdout += c; }); p.stderr.on('data', (c) => { stderr += c; });
+    p.stdin.end(`${SECRET}\n`);
+    p.on('close', (status) => resolve({ status, stdout, stderr, files: readdirSync(cwd) }));
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'id: new-1\nname: Test acct\nin: collection "Shared"\nfolder: QA\npassword: stored\n');
+  assert.deepEqual(r.files, []);
+  assert.deepEqual(casa.seen.at(-1), { method: 'POST', path: '/api/v1/vault/agent/add', auth: AUTH, json: { sid: 'wrk00000aaaa', name: 'Test acct', username: 'qa', password: SECRET, uri: 'https://x.test', notes: 'throwaway', folder: 'QA' } });
+  // A file (and a notes file), byte for byte.
+  const d = mkdtempSync(join(tmpdir(), 'casa-vault-pw-'));
+  writeFileSync(join(d, 'pw'), SECRET); writeFileSync(join(d, 'notes'), 'line 1\nline 2\n');
+  const f = await run(['add', '--name', 'From file', '--password-file', join(d, 'pw'), '--notes-file', join(d, 'notes')], env);
+  assert.equal(f.status, 0, f.stderr);
+  assert.equal(casa.seen.at(-1).json.password, SECRET);
+  assert.equal(casa.seen.at(-1).json.notes, 'line 1\nline 2\n');
+  assert.ok(!f.stdout.includes(SECRET));
+  // An environment variable of the calling shell.
+  const e = await run(['add', '--name', 'From env', '--password-env', 'MY_PW'], { ...env, MY_PW: SECRET });
+  assert.equal(e.status, 0, e.stderr);
+  assert.equal(casa.seen.at(-1).json.password, SECRET);
+  assert.ok(!(e.stdout + e.stderr).includes(SECRET));
+  // Generated: no secret leaves the shell at all.
+  const g = await run(['add', '--name', 'Gen', '--generate=32'], env);
+  assert.equal(g.status, 0, g.stderr);
+  assert.deepEqual(casa.seen.at(-1).json, { sid: 'wrk00000aaaa', name: 'Gen', generate: 32 });
+  assert.match(g.stdout, /password: generated \(read it with: casa-vault get new-1 --field password\)/);
+  const g2 = await run(['add', '--name', 'Gen2', '--generate'], env);
+  assert.equal(casa.seen.at(-1).json.generate, true, g2.stderr);
+});
+
+test('casa-vault add/set: refusals and usage errors, with the reason; nothing sent', async () => {
+  const { casa, relay } = await setup();
+  const env = relay.envFor('wrk00000aaaa');
+  const n = casa.seen.length;
+  for (const [args, re] of [
+    [['add', '--name', 'X', '--password', 'hunter2'], /never goes on the command line/],
+    [['add', '--name', 'X', '--password=hunter2'], /never goes on the command line/],
+    [['add', '--username', 'u', '--generate'], /add needs --name/],
+    [['add', '--name', 'X', '--generate', '--password-stdin'], /one way only/],
+    [['add', '--name', 'X', '--generate=abc'], /12 to 128/],
+    [['add', '--name', 'X', '--password-env', 'bad name'], /variable NAME/],
+    [['set', 'Thing'], /nothing to change/],
+    [['set', '--username', 'u'], /set which item/],
+    [['add', '--name', 'X', 'extra'], /unexpected argument/],
+  ]) {
+    const r = await run(args, env);
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, re);
+    assert.ok(!r.stderr.includes('hunter2'), 'the refused secret is not echoed');
+  }
+  assert.equal((await run(['add', '--name', 'X', '--password-env', 'UNSET_PW'], env)).status, 1);
+  assert.equal((await run(['add', '--name', 'X', '--password-file', '/nonexistent/pw'], env)).status, 1);
+  assert.equal(casa.seen.length, n, 'nothing reached casa');
+  const dup = await run(['add', '--name', 'GitHub', '--generate'], env);
+  assert.equal(dup.status, 1);
+  assert.match(dup.stderr, /already exists \(id-1\) \(HTTP 409\)\nid-1\tGitHub/);
+  const human = await run(['set', 'GitHub', '--password-env', 'P'], { ...env, P: 'x' });
+  assert.equal(human.status, 1);
+  assert.match(human.stderr, /was not created by casa-vault/);
+});
+
+test('casa-vault set: only the options given are sent; empty clears; the answer lists what changed', async () => {
+  const { casa, relay } = await setup();
+  const env = relay.envFor('wrk00000aaaa');
+  const r = await run(['set', 'new-1', '--username', 'qa2', '--notes', '', '--generate'], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(casa.seen.at(-1).json, { sid: 'wrk00000aaaa', ref: 'new-1', username: 'qa2', notes: '', generate: true });
+  assert.match(r.stdout, /^id: new-1\nname: Thing\nchanged: username, password, notes\npassword: generated/);
+});
+
+test('relay: add/set are POST only, size-limited; lookups stay GET only', async () => {
+  const { relay } = await setup();
+  const e = relay.envFor('wrk00000aaaa');
+  const go = (path, method, body) => fetch(`${e.CASA_VAULT_URL}${path}`, { method, headers: { authorization: `Bearer ${e.CASA_VAULT_TOKEN}`, 'content-type': 'application/x-www-form-urlencoded' }, body });
+  assert.equal((await go('/add', 'GET')).status, 405);
+  assert.equal((await go('/get?ref=x', 'POST', 'x=1')).status, 405);
+  assert.equal((await go('/add', 'POST', `name=X&notes=${'a'.repeat(70 * 1024)}`)).status, 413);
+  assert.equal((await go('/add', 'POST', 'name=X&generate=lots')).status, 400);
+  const ok = await go('/add', 'POST', 'name=X&generate=');
+  assert.equal(ok.status, 200);
+});
+
+test('vault_add (managers): generated password only; the text names the item', async () => {
+  const { casa } = await setup();
+  const o = { base: casa.base, auth: AUTH, sid: 'mgr00000aaaa' };
+  const r = await vaultAdd({ ...o, args: { name: 'Svc login', username: 'svc', password: 'ignored', length: 30 } });
+  assert.deepEqual(casa.seen.at(-1).json, { sid: 'mgr00000aaaa', name: 'Svc login', generate: 30, username: 'svc' });
+  assert.match(r.text, /^Created new-1 "Svc login" in collection "Shared"; password generated/);
+  await assert.rejects(vaultAdd({ ...o, args: { name: 'GitHub' } }), /already exists/);
+  await assert.rejects(vaultAdd({ ...o, args: {} }), /name is required/);
 });
 
 test('casa-vault: search, item description, status', async () => {
@@ -226,8 +336,19 @@ test('team: vault_search for managers only; prompt lines name the tool (managers
   assert.match(bad.content[0].text, /^Vault search failed: the vault is not configured/);
   const w = team.extrasFor(wkr.sid);
   assert.ok(!w.allowedTools.includes('mcp__casa__vault_search'), 'workers use the CLI');
+  assert.ok(!w.allowedTools.includes('mcp__casa__vault_add'));
+  assert.match(w.systemAppend, /casa-vault add --name X/);
+  assert.match(w.systemAppend, /never put one on a command line/);
   assert.match(w.systemAppend, /casa-vault get <name-or-id>/);
   assert.match(w.systemAppend, /Never print a secret in chat or a report/);
+  const adder = new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: () => {}, live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], machine: 'HomeLab',
+    vaultSearch: async () => ({ text: '' }), vaultAdd: async (n, a) => ({ text: `Created x "${a.name}"` }) });
+  adder.nodes.set(mgr.sid, mgr); adder.nodes.set(wkr.sid, wkr);
+  const am = adder.extrasFor(mgr.sid);
+  assert.ok(am.allowedTools.includes('mcp__casa__vault_add'));
+  assert.match(am.systemAppend, /mcp__casa__vault_add/);
+  assert.equal((await am.tools.find((t) => t.name === 'vault_add').handler({ name: 'N' })).content[0].text, 'Created x "N"');
+  assert.ok(!adder.extrasFor(wkr.sid).allowedTools.includes('mcp__casa__vault_add'), 'workers use casa-vault add');
   const plain = new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: () => {}, live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], machine: 'HomeLab' });
   plain.nodes.set(mgr.sid, mgr);
   assert.doesNotMatch(plain.extrasFor(mgr.sid).systemAppend, /vault/);

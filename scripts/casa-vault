@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# casa-vault: READ-ONLY lookups in Devon's vault, through casa (docs/vault.md).
+# casa-vault: Devon's vault, through casa (docs/vault.md).
 #
 #   casa-vault search <words...>                  matching items, one per line (tab-separated):
 #                                                 id, name, type, username, folder. Never a value.
@@ -8,7 +8,18 @@
 #        f = password | username | notes | totp (the current code) | uri | uris | name
 #            | number | code | cardholder | exp_month | exp_year | brand (cards)
 #            | private_key | public_key | fingerprint (SSH keys) | <a custom field's name>
-#   casa-vault status                             is the vault configured / unlocked on casa
+#   casa-vault status                             is the vault configured / unlocked on casa; is writing on
+#
+#   casa-vault add --name <n> [--username u] [--uri u] [--folder f] [--notes t | --notes-file f] [SECRET]
+#        creates a login item (refused if an item with that name exists). Prints its id and name.
+#   casa-vault set <name-or-id> [--name n] [--username u] [--uri u] [--folder f] [--notes t | --notes-file f] [SECRET]
+#        changes ONLY items casa-vault created (anything else is refused); only the options given change.
+#   SECRET (the password), never on the command line:
+#        --password-stdin          read it from stdin:  printf %s "$PW" | casa-vault add --name X --password-stdin
+#        --password-file <file>    read it from a file
+#        --password-env <VAR>      take it from this shell's environment variable VAR
+#        --generate[=<length>]     casa makes a random one (24 chars; 12-128); read it back with get --field password
+#        (one trailing newline is dropped.) There is no delete.
 #
 # NEVER print a secret into chat, a report or a log: pipe it straight into the
 # file or command that needs it, e.g.
@@ -20,10 +31,11 @@
 #
 # Works only inside a casa team session on a runner (ct105, homepc, workpc):
 # the runner gives the session CASA_VAULT_URL and CASA_VAULT_TOKEN (a
-# per-session token for its 127.0.0.1 relay); casa holds the only vault login.
-# Exit: 0 found, 1 refused/not found/unreachable (reason on stderr), 2 usage, 3 not available here.
+# per-session token for its 127.0.0.1 relay); casa holds the only vault logins.
+# Exit: 0 done, 1 refused/not found/unreachable (reason on stderr), 2 usage, 3 not available here.
 set -u
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
+usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
+die() { echo "casa-vault: $1" >&2; exit "${2:-2}"; }
 
 url=${CASA_VAULT_URL:-}; tok=${CASA_VAULT_TOKEN:-}
 cmd=${1:-}; [ $# -gt 0 ] && shift
@@ -34,31 +46,74 @@ if [ -z "$url" ] || [ -z "$tok" ]; then
 fi
 command -v curl >/dev/null 2>&1 || { echo "casa-vault: curl is not installed on this machine" >&2; exit 3; }
 
-args=(); path=""; field=""
+args=(); path=""; field=""; method=GET; pwsrc=""; pwarg=""
 case "$cmd" in
   search)
-    [ $# -gt 0 ] || { echo "casa-vault: search what? casa-vault search <words>" >&2; exit 2; }
+    [ $# -gt 0 ] || die "search what? casa-vault search <words>"
     path=/search; args=(--data-urlencode "q=$*") ;;
   get)
     ref=""
     while [ $# -gt 0 ]; do
       case "$1" in
-        --field|-f) [ $# -ge 2 ] || { echo "casa-vault: --field needs a name" >&2; exit 2; }; field=$2; shift 2 ;;
+        --field|-f) [ $# -ge 2 ] || die "--field needs a name"; field=$2; shift 2 ;;
         --field=*) field=${1#--field=}; shift ;;
-        -*) echo "casa-vault: unknown option: $1" >&2; exit 2 ;;
-        *) if [ -z "$ref" ]; then ref=$1; shift; else echo "casa-vault: unexpected argument: $1 (quote a name with spaces)" >&2; exit 2; fi ;;
+        -*) die "unknown option: $1" ;;
+        *) if [ -z "$ref" ]; then ref=$1; shift; else die "unexpected argument: $1 (quote a name with spaces)"; fi ;;
       esac
     done
-    [ -n "$ref" ] || { echo "casa-vault: get which item? casa-vault get <name-or-id> [--field f]" >&2; exit 2; }
+    [ -n "$ref" ] || die "get which item? casa-vault get <name-or-id> [--field f]"
     path=/get; args=(--data-urlencode "ref=$ref")
     [ -n "$field" ] && args+=(--data-urlencode "field=$field") ;;
   status) path=/status ;;
-  *) echo "casa-vault: unknown command: $cmd (search, get, status)" >&2; exit 2 ;;
+  add|set)
+    method=POST; path=/$cmd; ref=""; have=0
+    need() { [ $# -ge 2 ] || die "$1 needs a value"; }
+    pw() { [ -z "$pwsrc" ] || die "give the password one way only"; pwsrc=$1; pwarg=${2:-}; }
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name|--username|--uri|--folder|--notes) need "$@"; args+=(--data-urlencode "${1#--}=$2"); have=1; shift 2 ;;
+        --name=*|--username=*|--uri=*|--folder=*|--notes=*) k=${1%%=*}; args+=(--data-urlencode "${k#--}=${1#*=}"); have=1; shift ;;
+        --notes-file) need "$@"; [ -r "$2" ] && [ -f "$2" ] || die "cannot read the notes file: $2" 1; args+=(--data-urlencode "notes@$2"); have=1; shift 2 ;;
+        --password-stdin) pw stdin; shift ;;
+        --password-file) need "$@"; [ -r "$2" ] && [ -f "$2" ] || die "cannot read the password file: $2" 1; pw file "$2"; shift 2 ;;
+        --password-env) need "$@"; [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "--password-env takes a variable NAME, e.g. --password-env PW"; [ -n "${!2+x}" ] || die "the variable $2 is not set in this shell (export it, or give it on the same line: PW=... casa-vault ...)" 1; pw env "$2"; shift 2 ;;
+        --generate) pw generate; shift ;;
+        --generate=*) pw generate "${1#--generate=}"; [[ "$pwarg" =~ ^[0-9]+$ ]] || die "--generate=<length>: a number from 12 to 128"; shift ;;
+        --password|--password=*|-p) die "a password never goes on the command line (it would land in the transcript): use --password-stdin, --password-file <f>, --password-env <VAR> or --generate" ;;
+        -*) die "unknown option: $1" ;;
+        *) if [ "$cmd" = set ] && [ -z "$ref" ]; then ref=$1; shift; else die "unexpected argument: $1 (options take --name, --username ...; quote values with spaces)"; fi ;;
+      esac
+    done
+    if [ "$cmd" = set ]; then
+      [ -n "$ref" ] || die "set which item? casa-vault set <name-or-id> [--username u] [--password-stdin] ..."
+      args+=(--data-urlencode "ref=$ref")
+      [ $have = 1 ] || [ -n "$pwsrc" ] || die "nothing to change: give --name, --username, --uri, --folder, --notes or a password option"
+    else
+      printf '%s\n' "${args[@]+"${args[@]}"}" | grep -q '^name=' || die "add needs --name"
+    fi
+    case "$pwsrc" in
+      stdin|env) args+=(--data-urlencode "password@-") ;;
+      file) args+=(--data-urlencode "password@$pwarg") ;;
+      generate) args+=(--data-urlencode "generate=${pwarg:-true}") ;;
+    esac ;;
+  *) die "unknown command: $cmd (search, get, status, add, set)" ;;
 esac
 
-# The token goes to curl on stdin (-K -), never on its command line. The body and
-# the status code come back together; nothing touches the disk.
-out=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sS -G --max-time 90 -K - -w '%{http_code}' ${args[@]+"${args[@]}"} "$url$path" 2>&1)
+# The session token never goes on curl's command line: lookups pass it on stdin
+# (-K -); add/set need stdin for the secret, so they pass it through a pipe
+# (-K <(...)), and the secret goes from stdin, the file or the variable straight
+# into curl's request body. The body and the status code come back together;
+# nothing touches the disk.
+hdr() { printf 'header = "Authorization: Bearer %s"\n' "$tok"; }
+if [ "$method" = GET ]; then
+  out=$(hdr | curl -sS -G --max-time 90 -K - -w '%{http_code}' ${args[@]+"${args[@]}"} "$url$path" 2>&1)
+elif [ "$pwsrc" = env ]; then
+  out=$(printf '%s' "${!pwarg}" | curl -sS --max-time 120 -K <(hdr) -w '%{http_code}' "${args[@]}" "$url$path" 2>&1)
+elif [ "$pwsrc" = stdin ]; then
+  out=$(curl -sS --max-time 120 -K <(hdr) -w '%{http_code}' "${args[@]}" "$url$path" 2>&1)
+else
+  out=$(curl -sS --max-time 120 -K <(hdr) -w '%{http_code}' "${args[@]}" "$url$path" 2>&1 </dev/null)
+fi
 rc=$?
 code=${out: -3}; body=${out%???}
 if [ $rc -ne 0 ] || ! [[ "$code" =~ ^[0-9]{3}$ ]] || [ "$code" = 000 ]; then

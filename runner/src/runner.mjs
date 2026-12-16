@@ -35,7 +35,7 @@ import { harnessCall, HARNESS_TOOLS } from './harness.mjs';
 import { compactAtFor, compactEnv, contextConfig, kTok, kindOf } from './context.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
-import { VaultRelay, installCli, sessionVaultEnv, vaultSearch } from './vault.mjs';
+import { VaultRelay, installCli, sessionVaultEnv, vaultAdd, vaultSearch } from './vault.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -551,6 +551,8 @@ export class Runner {
       wakePc: this.o.wakePc ?? (this.o.casaHttp ? (node, args, signal) => wakePc({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
       // vault_search (src/vault.mjs): managers only; names and ids, never values.
       vaultSearch: this.o.vaultSearch ?? (this.o.casaHttp ? (node, args, signal) => vaultSearch({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
+      // vault_add: managers only; casa generates the password (no secret in the transcript).
+      vaultAdd: this.o.vaultAdd ?? (this.o.casaHttp ? (node, args, signal) => vaultAdd({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
       gateGraceMs: this.o.gateGraceMs,
