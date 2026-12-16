@@ -7,12 +7,22 @@ pay for it or replace the locks. This sets up the community integration
 [angelvals/ha-tapo-dl100](https://github.com/angelvals/ha-tapo-dl100) next to
 SmartThings; nothing of SmartThings is removed yet.
 
-Status 2026-12-16: files installed; **HA restarted 14:49 UTC** (config check
-valid first; nothing else changed). After the restart `tapo_dl100` is loaded
-(`manifest/get` returns it, it is in the config-flow handler list), so **Tapo
-DL100** appears under Add Integration. No locks added yet: there is no Tapo or
-router login in casa-vault (searched `Tapo`, `tplink`, `tp-link`, `kasa`,
-`lock`, `router`, `archer`; positive control `claude` found items).
+Status 2026-12-16: HA restarted 14:49 UTC (config check valid first). Both
+locks added 17:35 UTC through the config flow with the vault item "Tapo Login"
+(Tapo cloud and Archer admin share it), and both IPs reserved on the Archer.
+No lock/unlock command sent; SmartThings untouched.
+
+| Tapo app name | MAC | IP (reserved) | HA entities | config entry |
+|---|---|---|---|---|
+| Front Door Lock | `58:D8:12:88:F8:56` | 192.168.12.241 | `lock.front_door_lock`, `sensor.front_door_lock_battery` | `01M9ZYRV1AV6DEVYXBRZ9457PJ` |
+| Back door lock | `58:D8:12:88:F7:51` | 192.168.12.121 | `lock.back_door_lock`, `sensor.back_door_lock_battery` | `01M9ZYRZE1KD9Q9PC0WX0PJKBJ` |
+
+Names and MACs come from the TP-Link cloud `getDeviceList`; the HA device
+registry shows the same MACs; the Archer's DHCP leases (hostname `DL100`)
+showed the same MAC-to-IP pairs before the reservations were added (table
+9/64 afterwards). Firmware 1.0.17 Build 260417. Archer AX1800 v4.6, fw 1.1.3
+Build 20250904, was changed with `tplinkrouterc6u` 5.46.0
+(`add_ipv4_reservation`, which checks for conflicts and reads the table back).
 
 ## What is installed
 
@@ -94,8 +104,9 @@ profile for both and no other client: thousands of `pool.ntp.org` lookups plus
 `use1-device-cloudgateway`, `security` and `use1-cvm-api` on
 `*.iot.i.tplinknbu.com`. The radios sleep, so they often miss a scan.
 
-**Which is front and which is back is not established** (correlating HA lock
-history with DNS timing did not separate them). Devon can read it in the Tapo
+Front/back (established 2026-12-16 from the cloud device list): .241 is the
+Front Door Lock, .121 the Back door lock. Earlier note: DNS timing could not
+separate them. Devon can read it in the Tapo
 app: lock → gear → Device Info shows the IP/MAC. If he guesses wrong the config
 flow just fails with "Cannot connect"; swap the IPs.
 
