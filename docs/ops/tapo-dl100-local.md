@@ -1,21 +1,25 @@
 # Tapo DL100 locks: local control in HA (ha-tapo-dl100)
 
-SmartThings now needs a paid plan, so HA can no longer lock the two TP-Link
+SmartThings now needs a paid plan, so HA could no longer lock the two TP-Link
 Tapo DL100 locks (`lock.living_room_front_door_lock`,
-`lock.living_room_back_door_lock`, both platform `smartthings`). Devon will not
-pay for it or replace the locks. This sets up the community integration
-[angelvals/ha-tapo-dl100](https://github.com/angelvals/ha-tapo-dl100) next to
-SmartThings; nothing of SmartThings is removed yet.
+`lock.living_room_back_door_lock`, then platform `smartthings`). Devon will not
+pay for it or replace the locks. The community integration
+[angelvals/ha-tapo-dl100](https://github.com/angelvals/ha-tapo-dl100) now drives
+them locally, and since the cutover it **owns those two entity ids**. The
+SmartThings integration is still installed; its dead lock entities were renamed
+out of the way, not deleted.
+
+**Cutover done 2026-12-16 ~17:50 UTC** after a passed lock test: see "Lock
+test", "Cutover (done)" and "Automations (live)" at the end.
 
 Status 2026-12-16: HA restarted 14:49 UTC (config check valid first). Both
 locks added 17:35 UTC through the config flow with the vault item "Tapo Login"
 (Tapo cloud and Archer admin share it), and both IPs reserved on the Archer.
-No lock/unlock command sent; SmartThings untouched.
 
 | Tapo app name | MAC | IP (reserved) | HA entities | config entry |
 |---|---|---|---|---|
-| Front Door Lock | `58:D8:12:88:F8:56` | 192.168.12.241 | `lock.front_door_lock`, `sensor.front_door_lock_battery` | `01M9ZYRV1AV6DEVYXBRZ9457PJ` |
-| Back door lock | `58:D8:12:88:F7:51` | 192.168.12.121 | `lock.back_door_lock`, `sensor.back_door_lock_battery` | `01M9ZYRZE1KD9Q9PC0WX0PJKBJ` |
+| Front Door Lock | `58:D8:12:88:F8:56` | 192.168.12.241 | `lock.living_room_front_door_lock`, `sensor.living_room_front_door_lock_battery` (created as `lock.front_door_lock` / `sensor.front_door_lock_battery`) | `01M9ZYRV1AV6DEVYXBRZ9457PJ` |
+| Back door lock | `58:D8:12:88:F7:51` | 192.168.12.121 | `lock.living_room_back_door_lock`, `sensor.living_room_back_door_lock_battery` (created as `lock.back_door_lock` / `sensor.back_door_lock_battery`) | `01M9ZYRZE1KD9Q9PC0WX0PJKBJ` |
 
 Names and MACs come from the TP-Link cloud `getDeviceList`; the HA device
 registry shows the same MACs; the Archer's DHCP leases (hostname `DL100`)
@@ -148,149 +152,87 @@ collide with the SmartThings ids. Check the device page's MAC matches the table.
 4. `node /home/agent/haws.mjs '{"type":"system_log/list"}'` for
    `custom_components.tapo_dl100` warnings.
 
-## Proposed automation changes (not implemented)
+## Lock test (passed 2026-12-16)
 
-Current lock automations (all target the two SmartThings ids):
-`locks_nightly_8pm`, `locks_lock_when_house_empty`, `locks_unlock_on_arrival`
-(already pushes on failure), `locks_relock_after_late_arrival`,
-`casa_push_lock_unavailable`. Push goes through `rest_command.casa_notify`
-(`docs/ha-notify.md`).
+Devon at the door. Each step called `lock.lock`/`lock.unlock` through HA's REST
+API and waited for the state; the command's own success (`last_success_at`,
+`lock_status` 0 = locked / 1 = unlocked) plus the post-unlock fast poll ~6 s
+later confirmed each one from the lock, not just optimistically.
 
-### Cutover by entity id rename (preferred)
+| UTC | Lock | Command | Result |
+|---|---|---|---|
+| 17:47:02 | back | lock | locked (was unlocked) |
+| 17:47:14 | back | unlock | unlocked, re-read 17:47:20 `lock_status` 1 |
+| 17:47:26 | back | lock | locked |
+| 17:47:41 | front | unlock | unlocked, re-read 17:47:49 `lock_status` 1 |
+| 17:47:51 | front | lock | locked |
 
-Once the new entities work: rename the SmartThings entities to e.g.
-`lock.smartthings_front_door_lock` (or disable them), then rename the new ones
-to `lock.living_room_front_door_lock` / `lock.living_room_back_door_lock`.
-Every automation, the casa app and the voice/HomeKit exposure lists keep their
-ids. Run skill `ha-entity-exposure` afterwards anyway: exposure settings are
-stored per entity and four lists must each be checked.
+Both left **locked**. Every command answered within ~1 s; no
+`last_connect_error`. `system_log/list` shows nothing from `tapo_dl100` except
+a harmless deprecation warning (`DeviceInfo['sw_version']` set by item, upstream
+`entity.py` line 49).
 
-### 1. One script for every lock command: retry, verify, push
+## Cutover (done)
 
-A failing DL100 command raises a plain `DlklapError`, which is **not** a
-`HomeAssistantError`, so `continue_on_error: true` does not catch it and the
-calling automation would stop before any notification. So the command is
-fired through a tiny helper script started with `script.turn_on` (not awaited)
-and the outcome is judged from the entity state.
+Entity-registry renames (websocket `config/entity_registry/update`), so every
+consumer keeps its id with no YAML edits:
 
-`scripts.yaml` (back up first; scripts have no API here):
+| Before | After |
+|---|---|
+| `lock.living_room_front_door_lock` (smartthings, dead) | `lock.smartthings_front_door_lock`, name "(SmartThings, retired)" |
+| `lock.living_room_back_door_lock` (smartthings, dead) | `lock.smartthings_back_door_lock`, name "(SmartThings, retired)" |
+| `lock.front_door_lock` (tapo_dl100) | `lock.living_room_front_door_lock` |
+| `lock.back_door_lock` (tapo_dl100) | `lock.living_room_back_door_lock` |
+| `sensor.front_door_lock_battery` / `sensor.back_door_lock_battery` | `sensor.living_room_front_door_lock_battery` / `sensor.living_room_back_door_lock_battery` |
 
-```yaml
-door_lock_raw:
-  alias: Door lock raw command
-  mode: parallel
-  fields:
-    lock_entity: {}
-    command: {}
-  sequence:
-    - action: "lock.{{ command }}"
-      target:
-        entity_id: "{{ lock_entity }}"
+What references the two lock ids, and how each was checked (sweep: busybox
+`grep -rl` over `/config` on VM101, positive control `lock_doors_at_8` found in
+`.storage/core.entity_registry`; backups ignored):
 
-door_lock_command:
-  alias: Door lock command (retry + push)
-  mode: parallel
-  max: 10
-  fields:
-    lock_entity: {description: "lock.* entity"}
-    command: {description: "lock or unlock"}
-    reason: {description: "why, shown in the push"}
-  sequence:
-    - variables:
-        want: "{{ 'locked' if command == 'lock' else 'unlocked' }}"
-    - repeat:
-        sequence:
-          - action: script.turn_on
-            target: {entity_id: script.door_lock_raw}
-            data:
-              variables: {lock_entity: "{{ lock_entity }}", command: "{{ command }}"}
-          - wait_template: "{{ is_state(lock_entity, want) }}"
-            timeout: "00:00:30"
-            continue_on_timeout: true
-        until: "{{ is_state(lock_entity, want) or repeat.index >= 3 }}"
-    - if:
-        - condition: template
-          value_template: "{{ not is_state(lock_entity, want) }}"
-      then:
-        - action: rest_command.casa_notify
-          data:
-            title: "{{ state_attr(lock_entity, 'friendly_name') }} didn't {{ command }}"
-            body: >-
-              {{ reason }}: tried 3 times, it is {{ states(lock_entity) }}
-              {%- if state_attr(lock_entity, 'last_connect_error') %}
-              ({{ state_attr(lock_entity, 'last_connect_error')[:120] }}){% endif %}.
-            key: "{{ lock_entity }}.{{ command }}_failed"
-            urgent: true
-```
+| Consumer | Where | Status |
+|---|---|---|
+| Automations | `automations.yaml` (8 PM, house empty, arrival unlock, late relock, unavailable push) | follow the id; rewritten anyway, see below |
+| Scene `scene.lock_up` | `scenes.yaml` | follows the id |
+| Dashboard | `dashboards/everything_else.yaml` tiles | follows the id |
+| Alexa | `configuration.yaml` `alexa: smart_home: filter` | follows the id; discovery POST returns `lock#living_room_front_door_lock` / `back` (62 endpoints) with no restart. Same endpoint ids as before, so no Alexa re-discovery needed |
+| HomeKit | 4 YAML accessory-mode instances (`Front/Back Door Lock` 21068/21069, `… LX` 21070/21071) | follow the id; the 4 entries were reloaded (config-entry reload, no restart); all 4 ports listen and every `.state` still has its `paired_clients` |
+| Assist / voice | registry `options.conversation.should_expose` | false on both old and new entries: nothing to carry over. No Google Assistant config exists |
+| casa | `/opt/casa/config/critical.yaml` (live) lists both ids; live `home.yaml` has no lock (only its backups do) | follows the id; no casa change needed |
 
-Then each automation calls it per lock, in parallel, e.g. the 8 PM one:
+The SmartThings integration and its devices are untouched apart from the two
+renamed, still-unavailable lock entities. If SmartThings is ever removed, those
+two go with it.
 
-```yaml
-actions:
-  - parallel:
-      - action: script.door_lock_command
-        data: {lock_entity: lock.living_room_front_door_lock, command: lock, reason: "8 PM lock"}
-      - action: script.door_lock_command
-        data: {lock_entity: lock.living_room_back_door_lock, command: lock, reason: "8 PM lock"}
-```
+## Automations (live)
 
-Same for "house empty" (`reason: "Everyone left"`), "late arrival relock" and
-"arrival unlock" (its current 30 s check + push becomes redundant). Caveat for
-unlock: if a lock's auto-relock is shorter than the wait it may relock before
-being seen `unlocked`; the integration polls every 5 s after an HA unlock, so
-an auto-relock of 30 s or more is safe. Check the auto-relock setting in the
-Tapo app.
+Backups on VM101: `automations.yaml.bak-20261216-tapo`,
+`scripts.yaml.bak-20261216-tapo`. All written through the config REST API
+(automation and script), which reloads itself.
 
-### 2. Still unlocked N minutes after the house empties (N = 10)
+**`script.door_lock_command`** (fields `lock_entity`, `command` lock|unlock,
+`reason`; `mode: parallel`). Fires `script.door_lock_raw` with
+`script.turn_on` (not awaited, because a DL100 failure raises `DlklapError`,
+which is not a `HomeAssistantError` and would stop the caller), waits up to
+30 s for the wanted state, **retries once**, then if the lock still is not in
+that state pushes Devon through `rest_command.casa_notify` (urgent, key
+`<lock>.<command>_failed`, body names the reason, the state and
+`last_connect_error`). If the lock is already in the wanted state it ends at
+once after sending the command. Verified: `lock` on the locked back door ran
+both scripts to `finished`, `last_success_at` advanced. The push branch was
+template-rendered (`/api/template`) but not fired, to avoid a fake alert.
 
-```yaml
-id: locks_still_unlocked_house_empty
-alias: Casa push - door still unlocked with nobody home
-mode: queued
-triggers:
-  - trigger: state
-    entity_id: [person.devon_swartzentruber, person.vida_wolff]
-    to: not_home
-    for: {minutes: 10}
-  - trigger: state
-    entity_id: [lock.living_room_front_door_lock, lock.living_room_back_door_lock]
-    not_to: locked
-    for: {minutes: 10}
-conditions:
-  - condition: state
-    entity_id: person.devon_swartzentruber
-    state: not_home
-  - condition: state
-    entity_id: person.vida_wolff
-    state: not_home
-  - condition: template
-    value_template: >-
-      {{ ['lock.living_room_front_door_lock','lock.living_room_back_door_lock']
-         | reject('is_state', 'locked') | list | count > 0 }}
-actions:
-  - variables:
-      open: >-
-        {{ ['lock.living_room_front_door_lock','lock.living_room_back_door_lock']
-           | reject('is_state', 'locked') | list }}
-  - action: rest_command.casa_notify
-    data:
-      title: "Nobody home, door not locked"
-      body: >-
-        {% for e in open %}{{ state_attr(e,'friendly_name') }} is {{ states(e) }}{{ '; ' if not loop.last }}{% endfor %}
-        (10 min after the house emptied).
-      key: locks.still_unlocked_away
-      urgent: true
-```
+| Automation (`id`) | Now does |
+|---|---|
+| `locks_nightly_8pm` (Lock Doors at 8 PM) | both locks in parallel via the script, reason "8 PM lock" |
+| `locks_lock_when_house_empty` | same, reason "Everyone left" |
+| `locks_unlock_on_arrival` | unlock via the script, reason "You arrived home" (the old 30 s check + push is replaced by the script) |
+| `locks_relock_after_late_arrival` | 15 min delay, then lock via the script |
+| `casa_push_lock_unavailable` (alias now "lock unavailable or jammed") | unavailable for 5 min **or** `to: jammed`; body now says "Check the lock's Wi-Fi/battery, or reload Tapo DL100" |
+| `locks_still_unlocked_house_empty` (new) | both people `not_home` and any lock `not_to: locked` for 10 min → urgent push listing each lock and its state (`unknown`/`unavailable`/`jammed` count as not locked) |
+| `locks_low_battery` (new) | either battery sensor below 20 % for 5 min → push (non-urgent), key per lock |
 
-`not_to: locked` deliberately covers `unlocked`, `jammed`, `unavailable` and
-`unknown`: a lock HA cannot confirm as locked is a visible fault, not silence.
-The second trigger also catches a door unlocked by keypad/app while everyone is
-away. casa_notify's default 10 min `cooldown_s` on the key stops repeats.
-
-### 3. Small ones
-
-- `casa_push_lock_unavailable`: change the body "Usually fixed by reloading
-  SmartThings" to "Check the lock's Wi-Fi/battery, or reload Tapo DL100".
-- Jammed: add `to: jammed` as a trigger on the same lock-unavailable push (the
-  integration reports DL100 status 3/4 as `jammed`).
-- Battery: a push when `sensor.*_battery` drops below 20 % (key per lock).
+Caveat for unlock: if a lock's auto-relock (Tapo app setting) were shorter than
+the ~6 s it takes HA to see `unlocked`, the script would count a successful
+unlock as failed and push. In the test HA saw `unlocked` within 1 s and the
+locks stayed unlocked until told to lock, so this is not an issue at present
+settings.
