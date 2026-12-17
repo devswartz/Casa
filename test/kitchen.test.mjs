@@ -41,6 +41,29 @@ test('parseIngredientLine: numbers, fractions, units, notes', () => {
   assert.equal(parseIngredientLine('').name, '');
 });
 
+test('parseIngredientLine: leading-dot amounts, nested asides, commas in names', () => {
+  const p = (s) => { const r = parseIngredientLine(s); return [r.qty, r.qty_max, r.unit, r.name, r.note]; };
+  // ".5" is half.
+  assert.deepEqual(p('.5 cup milk'), [0.5, null, 'cup', 'milk', null]);
+  assert.deepEqual(p('.75 tsp salt'), [0.75, null, 'tsp', 'salt', null]);
+  assert.deepEqual(p('1-1.5 cups stock'), [1, 1.5, 'cup', 'stock', null]);
+  // Nested parentheses stay one aside, never split into the name.
+  assert.deepEqual(p('1 can (14 oz (400 g)) tomatoes'), [1, null, 'can', 'tomatoes', '14 oz (400 g)']);
+  assert.deepEqual(p('2 cups flour (all-purpose (plain) flour), sifted'), [2, null, 'cup', 'flour', 'all-purpose (plain) flour, sifted']);
+  assert.deepEqual(p('1 cup cheese (cheddar (sharp) or jack)'), [1, null, 'cup', 'cheese', 'cheddar (sharp) or jack']);
+  assert.deepEqual(p('2 cups (about 1 (8 oz) block) cream cheese'), [2, null, 'cup', 'cream cheese', 'about 1 (8 oz) block']);
+  // An unclosed "(" is left as text, never dropped.
+  assert.equal(parseIngredientLine('1 cup rice (long grain').name, 'rice (long grain');
+  // Commas: the name ends at the first comma, unless what is before it only describes the thing.
+  assert.deepEqual(p('3 bell peppers, seeds removed'), [3, null, null, 'bell peppers', 'seeds removed']);
+  assert.deepEqual(p('2 peppers, seeds and ribs removed, diced'), [2, null, null, 'peppers', 'seeds and ribs removed, diced']);
+  assert.deepEqual(p('1 cup red peppers (seeds, ribs removed), chopped'), [1, null, 'cup', 'red peppers', 'seeds, ribs removed, chopped']);
+  assert.deepEqual(p('2 large, ripe tomatoes'), [2, null, null, 'large ripe tomatoes', null]);
+  assert.deepEqual(p('1 lb boneless, skinless chicken breasts, cubed'), [1, null, 'lb', 'boneless skinless chicken breasts', 'cubed']);
+  assert.deepEqual(p('4 tbsp cold, unsalted butter, cubed'), [4, null, 'tbsp', 'cold unsalted butter', 'cubed']);
+  assert.equal(nameKey(parseIngredientLine('2 large, ripe tomatoes').name), nameKey('ripe tomato'), 'merges on the shopping list');
+});
+
 test('units: normalise and convert within a family only', () => {
   assert.equal(normalizeUnit('Tablespoons'), 'tbsp');
   assert.equal(normalizeUnit('cups'), 'cup');

@@ -87,7 +87,8 @@ const UNICODE_FRACTIONS: Record<string, string> = {
   '⅙': '1/6', '⅚': '5/6', '⅛': '1/8', '⅜': '3/8', '⅝': '5/8', '⅞': '7/8',
 };
 
-const NUM = String.raw`(?:\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:[.,]\d+)?)`;
+// A leading-dot decimal (".5 cup") counts too.
+const NUM = String.raw`(?:\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:[.,]\d+)?|\.\d+)`;
 const QTY_RE = new RegExp(String.raw`^(${NUM})(?:\s*(?:-|–|—|to|or)\s*(${NUM}))?\s*`, 'i');
 
 function parseNum(s: string): number {
@@ -105,6 +106,28 @@ export interface Ingredient {
 }
 
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
+
+/** Index of the ")" closing the "(" at `open`, or -1 when it is never closed. */
+function matchingParen(s: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** Words that only describe an ingredient (size, state, cut), never name it. */
+const DESCRIPTORS = new Set([
+  'large', 'small', 'medium', 'big', 'jumbo', 'extra', 'ripe', 'fresh', 'firm', 'whole', 'raw', 'cooked', 'hot', 'cold', 'warm',
+  'frozen', 'thawed', 'dried', 'dry', 'unsalted', 'salted', 'mild', 'lean', 'thick', 'thin', 'organic', 'softened', 'peeled',
+  'seedless', 'boneless', 'skinless', 'virgin', 'heaping', 'heaped', 'level', 'scant', 'packed', 'loosely', 'firmly', 'good', 'quality',
+  'young', 'baby', 'room', 'temperature', 'very', 'nice',
+]);
+const isDescriptorsOnly = (s: string) => {
+  const w = s.toLowerCase().split(/[\s-]+/).filter(Boolean);
+  return w.length > 0 && w.every((x) => DESCRIPTORS.has(x));
+};
 
 /** "1 1/2 cups flour, sifted" → {qty 1.5, unit cup, name flour, note sifted}. Never throws; an unparseable line is all name. */
 export function parseIngredientLine(line: string): Ingredient {
@@ -133,8 +156,10 @@ export function parseIngredientLine(line: string): Ingredient {
   }
   const notes: string[] = [];
   // "(14 oz)" or "(400 g)" asides right after the number: kept as a note.
-  const paren = /^\(([^)]*)\)\s*/.exec(s);
-  if (paren) { notes.push(paren[1]!.trim()); s = s.slice(paren[0].length); }
+  if (s.startsWith('(')) {
+    const close = matchingParen(s, 0);
+    if (close > 0) { notes.push(s.slice(1, close).trim()); s = s.slice(close + 1).trimStart(); }
+  }
   let unit: string | null = null;
   if (qty !== null || /^[A-Za-z]/.test(s)) {
     const two = /^([A-Za-z.]+\s+[A-Za-z.]+)\b\.?\s*/.exec(s);
@@ -147,11 +172,21 @@ export function parseIngredientLine(line: string): Ingredient {
     }
   }
   s = s.replace(/^of\s+/i, '');
-  const paren2 = /\s*\(([^)]*)\)\s*/.exec(s);
-  if (paren2) { notes.push(paren2[1]!.trim()); s = (s.slice(0, paren2.index) + ' ' + s.slice(paren2.index + paren2[0].length)).trim(); }
-  const comma = s.indexOf(',');
-  let name = s;
-  if (comma > 0) { name = s.slice(0, comma); const rest = s.slice(comma + 1).trim(); if (rest) notes.push(rest); }
+  // Asides in the name, nested ones whole: "flour (all-purpose (plain) flour)". An unclosed "(" stays text.
+  for (let guard = 0; guard < 5; guard++) {
+    const open = s.indexOf('(');
+    const close = open >= 0 ? matchingParen(s, open) : -1;
+    if (close < 0) break;
+    notes.push(s.slice(open + 1, close).trim());
+    s = (s.slice(0, open) + ' ' + s.slice(close + 1)).replace(/\s+([,;])/g, '$1').trim();
+  }
+  // The name ends at the first comma, unless everything before it only describes
+  // the thing ("2 large, ripe tomatoes", "1 lb boneless, skinless chicken").
+  const parts = s.split(',').map((x) => x.trim());
+  let name = parts.shift() ?? '';
+  while (parts.length && isDescriptorsOnly(name) && parts[0]) name = `${name} ${parts.shift()}`;
+  const rest = parts.filter(Boolean).join(', ');
+  if (rest) notes.push(rest);
   name = name.replace(/\s+/g, ' ').trim();
   const taste = /\s+(to taste|as needed|for serving|optional)$/i.exec(name);
   if (taste && taste.index > 0) { notes.unshift(taste[1]!.toLowerCase()); name = name.slice(0, taste.index).trim(); }
@@ -657,10 +692,6 @@ export class Kitchen {
       .map(({ ing: _ing, ...r }) => r);
   }
 
-  /** Crouton keys (title + source as exported) of imported recipes that still exist: a rebuilt recipe may carry another title. */
-  croutonKeys(): string[] {
-    return (this.db.prepare('SELECT key FROM kitchen_crouton_seen').all() as Array<{ key: string }>).map((r) => r.key);
-  }
   markCrouton(key: string, recipeId: number): void {
     this.db.prepare('INSERT OR REPLACE INTO kitchen_crouton_seen (key, recipe_id) VALUES (?, ?)').run(key, recipeId);
   }
@@ -674,9 +705,22 @@ export class Kitchen {
     this.db.prepare('INSERT OR REPLACE INTO kitchen_rebuild_cache (key, value, created_at) VALUES (?, ?, ?)').run(key, JSON.stringify(value), new Date().toISOString());
   }
 
-  /** Title and source of every recipe (for Crouton's de-duplication). */
-  recipeSources(): Array<{ title: string; source_url: string | null }> {
-    return this.db.prepare('SELECT title, source_url FROM kitchen_recipes').all() as any[];
+  /** Crouton marks with the recipe each stands for (for the import's de-duplication). */
+  croutonMarks(): Array<{ key: string; recipe_id: number }> {
+    return this.db.prepare('SELECT key, recipe_id FROM kitchen_crouton_seen').all() as any[];
+  }
+
+  /** Id, title and source of every recipe (for Crouton's de-duplication). */
+  recipeSources(): Array<{ id: number; title: string; source_url: string | null }> {
+    return this.db.prepare('SELECT id, title, source_url FROM kitchen_recipes').all() as any[];
+  }
+
+  /** Ingredient lines and step texts of one recipe, in order (for a content comparison). */
+  recipeContent(id: number): { ingredients: Array<{ raw: string; name: string }>; steps: Array<{ text: string }> } {
+    return {
+      ingredients: this.db.prepare('SELECT raw, name FROM kitchen_ingredients WHERE recipe_id = ? ORDER BY position').all(id) as any[],
+      steps: this.db.prepare('SELECT text FROM kitchen_steps WHERE recipe_id = ? ORDER BY position').all(id) as any[],
+    };
   }
 
   tags(): string[] {

@@ -495,14 +495,26 @@ steps by `order` (`isSection` rows become step group headings), `notes` and
 `storePhoto`. Tags are kept if present. Crouton folders are only ids with no
 names, so they are not imported. Unknown units stay in the raw line with a note.
 
-**De-duplication** is by title (case/space-insensitive) + source URL (ignoring
-`www.`, scheme, trailing slash, fragment), against recipes already in the Kitchen
-and within the upload; a repeat is reported ("already in Kitchen" / "repeated in
-the file") and skipped, so re-importing is idempotent. Failing visibly: a recipe
+**De-duplication** (`croutonKey`, `knownRecipes`, `reviewStage`), against recipes
+already in the Kitchen and within the upload; a repeat is reported ("already in
+Kitchen" / "repeated in the file") and skipped, so re-importing is idempotent.
+
+- **With a source link**: title (case/space-insensitive) + source URL (ignoring
+  `www.`, scheme, trailing slash, fragment).
+- **Without a link**: title + a hash of the content (`contentHash`: ingredient lines
+  and steps, case and spacing aside; the picture's hash when there is no text). Two
+  *different* recipes with the same title and no link are both imported; the same
+  recipe twice is one. The key is saved in `kitchen_crouton_seen` on import.
+- **Older imports and hand-made recipes** (a no-link recipe in the Kitchen with no
+  content key: imported before content keys, 2026-12-17, or added by hand) each stand
+  for **one** export recipe of that title: the one with the same content, else the
+  first in the export's order (which is the one the old title-only key let in). So an
+  old export re-imported adds only the same-titled recipes the old key had dropped.
+
+Failing visibly: a recipe
 with neither ingredients nor steps, or a file that is not valid JSON, is listed
 with its reason and not imported; a recipe with ingredients but no steps imports
-with a note. Known limit: two *different* recipes with the same title and no
-source collapse to one (the second is listed as repeated).
+with a note.
 
 ### Rebuild (optional step in the Crouton preview)
 
@@ -516,6 +528,14 @@ kept in `attempts` and shown):
    split quantity/unit/name, number the steps, fix typos. It may not add
    ingredients or amounts (the sanity check below rejects a clean-up that adds
    more than one ingredient).
+
+**The export's title, times and servings are never replaced or invented**
+(`keepExportFacts`): the vision and clean-up steps keep the export's title; times
+(prep/cook/total as one set) and servings come from the export when it has any.
+A photo read may fill times or servings only when the export has none; a clean-up
+(whose only source is the export) never adds them. The extraction prompt asks for
+times only when the material states them. A link rebuild takes the page's own
+values (that page is the source).
 
 The original stays beside the rebuilt one; **Compare** shows both side by side
 with flags (ingredient count, step count, times, servings, title). Nothing is
@@ -551,12 +571,12 @@ photo"); `photo_fill` per item, `summary.from_photo`.
 
 - **Import** (`readPhotoRecipe`): classify the picture, then
   - `recipe_text` → the vision extraction; **only the missing parts** are taken
-    (ingredients and/or steps, plus empty servings/times); text the export had is
-    never overwritten. The title stays; the photo stays as the recipe's picture.
+    (ingredients and/or steps, plus servings/times only when the export has none at
+    all); text the export had is never overwritten. The title stays; the photo stays as the recipe's picture.
   - `dish_photo` (or unsure) → imported with what exists, tagged **`needs recipe`**,
     first line of the notes `Needs a recipe: <reason>`.
   - Claude/budget/key failure → the same draft with the reason (retryable).
-  Nothing is lost silently; re-import stays idempotent (same title + source key).
+  Nothing is lost silently; re-import stays idempotent (same title + content key).
 - **Retry**: the recipe page shows the reason and **Read the photo again**
   (`POST /api/v1/kitchen/recipes/:id/read-photo`): fills only the empty parts, removes
   the tag and the note line on success; on failure keeps the flag with the newest reason.

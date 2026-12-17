@@ -64,6 +64,67 @@ export function dedupeKey(title: string, sourceUrl: string | null | undefined): 
   return `${t}\n${s}`;
 }
 
+const normText = (x: unknown) => String(x ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+const sha = (x: string) => createHash('sha256').update(x).digest('hex');
+
+/**
+ * What a recipe says (ingredient lines and steps, case and spacing aside), as a short
+ * hash. A recipe with no text is told apart by its picture. Same content = same hash,
+ * so it works on a .crumb and on a recipe saved from it alike.
+ */
+export function contentHash(r: { ingredients: ReadonlyArray<{ raw?: string | null; name?: string | null }>; steps: ReadonlyArray<{ text: string }> }, photoB64?: string | null): string {
+  const parts = [...r.ingredients.map((i) => `i:${normText(i.raw ?? i.name)}`), ...r.steps.map((x) => `s:${normText(x.text)}`)];
+  if (!parts.length && photoB64) parts.push(`p:${sha(photoB64)}`);
+  return sha(parts.join('\n')).slice(0, 16);
+}
+
+/**
+ * The key a Crouton recipe is remembered by. With a source link: title + link (a
+ * re-export of the same page is the same recipe). With no link the title alone is not
+ * enough (two different "Pancakes" are two recipes), so the content hash is added.
+ */
+export function croutonKey(c: Pick<CrumbRecipe, 'recipe' | 'photo_b64'>): string {
+  const src = c.recipe.source_url as string | null;
+  const k = dedupeKey(c.recipe.title, src);
+  return k.endsWith('\n') ? `${k}#${contentHash(c.recipe, c.photo_b64)}` : k;
+}
+const isTitleOnly = (k: string) => k.endsWith('\n');
+
+/**
+ * What the Kitchen already has, for the import review.
+ *   keys:  exact keys (title + link, title + content) that mean "already imported";
+ *   slots: by title key, recipes with no link that carry no content key (imported before
+ *          content keys existed, or added by hand). Each one stands for ONE Crouton recipe
+ *          of that title: the one with the same content, else the first in the export.
+ */
+export interface KnownRecipes { keys: Set<string>; slots: Map<string, Array<{ id: number; hash: string | null }>> }
+
+export function knownRecipes(
+  recipes: ReadonlyArray<{ id: number; title: string; source_url: string | null; hash: string | null }>,
+  marks: ReadonlyArray<{ key: string; recipe_id: number }>,
+): KnownRecipes {
+  const keys = new Set<string>();
+  const slots = new Map<string, Array<{ id: number; hash: string | null }>>();
+  const keyed = new Set<number>();
+  const slotted = new Set<number>();
+  const hashOf = new Map(recipes.map((r) => [r.id, r.hash]));
+  const addSlot = (title: string, id: number) => {
+    if (keyed.has(id) || slotted.has(id)) return;
+    slotted.add(id);
+    const list = slots.get(title) ?? [];
+    list.push({ id, hash: hashOf.get(id) ?? null });
+    slots.set(title, list);
+  };
+  for (const m of marks) if (!isTitleOnly(m.key)) { keys.add(m.key); if (m.key.includes('\n#')) keyed.add(m.recipe_id); }
+  // An old title-only mark first: a rebuilt recipe may carry another title than the export's.
+  for (const m of marks) if (isTitleOnly(m.key)) addSlot(m.key, m.recipe_id);
+  for (const r of recipes) {
+    const k = dedupeKey(r.title, r.source_url);
+    if (isTitleOnly(k)) addSlot(k, r.id); else keys.add(k);
+  }
+  return { keys, slots };
+}
+
 /** Map one parsed .crumb JSON value to a Kitchen recipe. Throws CrumbError with the plain reason when it cannot. */
 export function parseCrumb(data: unknown): CrumbRecipe {
   if (!isObj(data)) throw new CrumbError('Not a Crouton recipe (the file is not a JSON object).');
@@ -270,13 +331,14 @@ export type CrumbStatus = 'new' | 'existing' | 'duplicate' | 'failed';
 export interface CrumbReview { file: string; title: string; status: CrumbStatus; reason?: string; warnings: string[]; has_photo: boolean; /** Parts to read from the photo (empty when none are missing or there is no photo). */ photo_fill: Missing[]; parsed?: CrumbRecipe }
 
 /**
- * Read and classify every staged file. `have` is the set of dedupe keys already
- * in the Kitchen; a second file with the same key inside the upload is a
- * "duplicate" (only the first imports), so a re-run is safe.
+ * Read and classify every staged file against what the Kitchen already has
+ * (knownRecipes). A second file with the same key inside the upload is a
+ * "duplicate" (only the first imports), so a re-run is safe. Two recipes with
+ * the same title, no link and different content are both new.
  */
-export async function reviewStage(dir: string, have: Set<string>, keep = false): Promise<CrumbReview[]> {
-  const seen = new Set(have);
+export async function reviewStage(dir: string, known: KnownRecipes, keep = false): Promise<CrumbReview[]> {
   const out: CrumbReview[] = [];
+  const parsed: Array<{ i: number; c: CrumbRecipe; key: string }> = [];
   for (const file of await stageFiles(dir)) {
     let title = file;
     try { title = (await readFile(join(dir, `${file}.name`), 'utf8')).trim() || file; } catch { /* no sidecar */ }
@@ -284,14 +346,28 @@ export async function reviewStage(dir: string, have: Set<string>, keep = false):
       let data: unknown;
       try { data = JSON.parse(await readFile(join(dir, file), 'utf8')); } catch { throw new CrumbError('Not a Crouton recipe (the file is not valid JSON).'); }
       const c = parseCrumb(data);
-      title = c.recipe.title;
-      const key = dedupeKey(title, c.recipe.source_url as string | null);
-      const status: CrumbStatus = have.has(key) ? 'existing' : seen.has(key) ? 'duplicate' : 'new';
-      seen.add(key);
-      out.push({ file, title, status, warnings: c.warnings, has_photo: !!c.photo_b64, photo_fill: c.photo_b64 ? c.missing : [], ...(keep ? { parsed: c } : {}) });
+      parsed.push({ i: out.length, c, key: croutonKey(c) });
+      out.push({ file, title: c.recipe.title, status: 'new', warnings: c.warnings, has_photo: !!c.photo_b64, photo_fill: c.photo_b64 ? c.missing : [], ...(keep ? { parsed: c } : {}) });
     } catch (e) {
       out.push({ file, title, status: 'failed', reason: e instanceof CrumbError ? e.message : String((e as Error)?.message ?? e).slice(0, 200), warnings: [], has_photo: false, photo_fill: [] });
     }
+  }
+  // The first file of each key decides; repeats follow it.
+  const first = new Map<string, (typeof parsed)[number]>();
+  for (const p of parsed) if (!first.has(p.key)) first.set(p.key, p);
+  const existing = new Set<string>([...first.keys()].filter((k) => known.keys.has(k)));
+  // Old title-only matches: each claims one recipe of its title, same content first, then in file order.
+  const free = new Map([...known.slots].map(([t, l]) => [t, [...l]]));
+  const open = [...first.values()].filter((p) => !existing.has(p.key) && isTitleOnly(dedupeKey(p.c.recipe.title, p.c.recipe.source_url as string | null)));
+  const claim = (p: (typeof parsed)[number], pick: (l: Array<{ id: number; hash: string | null }>) => number) => {
+    const l = free.get(dedupeKey(p.c.recipe.title, null));
+    const at = l ? pick(l) : -1;
+    if (at >= 0) { l!.splice(at, 1); existing.add(p.key); }
+  };
+  for (const p of open) { const h = p.key.slice(p.key.lastIndexOf('#') + 1); claim(p, (l) => l.findIndex((x) => x.hash === h)); }
+  for (const p of open) if (!existing.has(p.key)) claim(p, (l) => (l.length ? 0 : -1));
+  for (const p of parsed) {
+    out[p.i]!.status = existing.has(p.key) ? 'existing' : first.get(p.key) === p ? 'new' : 'duplicate';
   }
   return out;
 }
@@ -466,7 +542,8 @@ export async function rebuildOne(c: CrumbRecipe, deps: RebuildDeps): Promise<Reb
         if (!m.filled.length) throw new KitchenError(502, `the photo has no ${c.missing.join(' or ')} to read`);
         return { via: 'claude-vision', draft: m.draft, warnings: [...r.warnings, `Filled from the photo: ${m.filled.join(' and ')}. The rest is the Crouton text.`], attempts, image, filled: m.filled };
       }
-      return { via: 'claude-vision', draft: { ...r.draft, source_url: url }, warnings: r.warnings, attempts, image };
+      // The photo's lines replace the export's, but the export's title, times and servings stay.
+      return { via: 'claude-vision', draft: { ...keepExportFacts(c.recipe, r.draft), source_url: url }, warnings: r.warnings, attempts, image };
     } catch (e) { attempts.push({ via: 'photo', error: reasonOf(e) }); }
   }
   if (c.missing.length) {
@@ -478,10 +555,43 @@ export async function rebuildOne(c: CrumbRecipe, deps: RebuildDeps): Promise<Reb
   try {
     if (!deps.budget()) throw overBudget();
     const obj = await deps.cleanup(recipeAsText(c.recipe));
-    const draft = draftFromModel(obj, { source_url: url, source_type: url ? 'url' : 'photo' });
+    // The Crouton text is the only source: title, times and servings are exactly the export's (none invented).
+    const draft = { ...draftFromModel(obj, { source_url: url, source_type: url ? 'url' : 'photo' }), ...exportFacts(c.recipe) };
     draft.source_type = url ? 'url' : 'manual';
     return { via: 'claude-cleanup', draft, warnings: ['Tidied by Claude from the Crouton text: compare it with the original.'], attempts, image };
   } catch (e) { attempts.push({ via: 'cleanup', error: reasonOf(e) }); throw new RebuildFailed(attempts, image); }
+}
+
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+
+/** The export's own title, times and servings, as they are (null where the export has none). */
+function exportFacts(orig: CrumbRecipe['recipe']) {
+  const o = orig as any;
+  return {
+    title: orig.title, servings: num(o.servings), yield_text: typeof o.yield_text === 'string' && o.yield_text ? o.yield_text : null,
+    prep_min: num(o.prep_min), cook_min: num(o.cook_min), total_min: num(o.total_min),
+  };
+}
+
+/**
+ * Title, times and servings for a recipe read from its photo: the export's always win.
+ * The title is never the model's (a photo often has none, and the model would make one
+ * up). Times are one set: the photo's are used only when the export has no time at all,
+ * so a read time never mixes with (or quietly replaces) the export's.
+ */
+export function keepExportFacts(orig: CrumbRecipe['recipe'], read: Draft): Draft {
+  const e = exportFacts(orig);
+  const hasTime = e.prep_min !== null || e.cook_min !== null || e.total_min !== null;
+  const hasYield = e.servings !== null || e.yield_text !== null;
+  return {
+    ...read,
+    title: e.title,
+    servings: hasYield ? e.servings : read.servings ?? null,
+    yield_text: hasYield ? e.yield_text : read.yield_text ?? null,
+    prep_min: hasTime ? e.prep_min : read.prep_min ?? null,
+    cook_min: hasTime ? e.cook_min : read.cook_min ?? null,
+    total_min: hasTime ? e.total_min : read.total_min ?? null,
+  };
 }
 
 /** The export's recipe with only its empty parts (and empty fields) filled from a read of the photo. Never overwrites. */
@@ -491,10 +601,11 @@ export function mergeMissing(orig: CrumbRecipe['recipe'], read: Draft): { draft:
   let ingredients: Ingredient[] = orig.ingredients, steps = orig.steps;
   if (!ingredients.length && read.ingredients.length) { ingredients = read.ingredients; filled.push('ingredients'); }
   if (!steps.length && read.steps.length) { steps = read.steps; filled.push('steps'); }
+  const k = keepExportFacts(orig, read);
   const draft: Draft = {
-    title: orig.title, description: o.description ?? read.description ?? null, servings: o.servings ?? read.servings ?? null,
-    yield_text: o.yield_text ?? read.yield_text ?? null, source_url: o.source_url ?? null, source_type: o.source_url ? 'url' : 'manual', image_url: null,
-    tags: o.tags ?? [], prep_min: o.prep_min ?? read.prep_min ?? null, cook_min: o.cook_min ?? read.cook_min ?? null, total_min: o.total_min ?? read.total_min ?? null,
+    title: k.title, description: o.description ?? read.description ?? null, servings: k.servings,
+    yield_text: k.yield_text, source_url: o.source_url ?? null, source_type: o.source_url ? 'url' : 'manual', image_url: null,
+    tags: o.tags ?? [], prep_min: k.prep_min, cook_min: k.cook_min, total_min: k.total_min,
     ingredients, steps, notes: o.notes ?? null,
   };
   return { draft, filled };

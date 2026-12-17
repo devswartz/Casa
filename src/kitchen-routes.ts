@@ -9,7 +9,7 @@ import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { CATEGORIES, Kitchen, KitchenError, cleanRecipe, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
-import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, dedupeKey, ensureDir, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
+import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, contentHash, croutonKey, ensureDir, knownRecipes, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
 import { ImportFailed, duplicateReason, findDuplicates, formFields, importFromText, importLink, recipeRows, shareRedirect, suggestTitle, type BrowserFetch, type SocialReader } from './kitchen-add.js';
 import { mergeMissing } from './kitchen-crouton.js';
@@ -226,7 +226,10 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
 
   const stageRoot = join(dirname(kitchen.photosDir), 'import');
   const committing = new Set<string>();
-  const existingKeys = () => new Set([...kitchen.recipeSources().map((r) => dedupeKey(r.title, r.source_url)), ...kitchen.croutonKeys()]);
+  // What is already in the Kitchen; content is hashed only for recipes with no link (the ones a title cannot tell apart).
+  const existingKeys = () => knownRecipes(
+    kitchen.recipeSources().map((r) => ({ ...r, hash: r.source_url ? null : contentHash(kitchen.recipeContent(r.id)) })),
+    kitchen.croutonMarks());
   const rbCfg = deps.rebuild;
   const gate = new DomainGate(rbCfg?.gapMs ?? 3000);
   const jobs = new Map<string, { queue: string[]; running: Set<string> }>();
@@ -457,7 +460,7 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
           }
           if (why) { input = flagNeeds(input, why); warnings.push(`${it.title}: saved as "${NEEDS_TAG}" (${why}) Open it and press Read the photo again to retry.`); }
         }
-        try { id = kitchen.createRecipe(input, p.user); kitchen.markCrouton(dedupeKey(it.title, it.parsed.recipe.source_url as string | null), id); if (choice === 'rebuilt') rebuiltCount++; } catch (e) {
+        try { id = kitchen.createRecipe(input, p.user); kitchen.markCrouton(croutonKey(it.parsed), id); if (choice === 'rebuilt') rebuiltCount++; } catch (e) {
           failed.push({ title: it.title, reason: e instanceof KitchenError ? e.message : String((e as Error)?.message ?? e).slice(0, 200) });
           continue;
         }

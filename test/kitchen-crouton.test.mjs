@@ -11,7 +11,7 @@ import sharp from 'sharp';
 import { tmpDir } from './tmp.mjs';
 import { Kitchen } from '../dist/kitchen.js';
 import { registerKitchenRoutes } from '../dist/kitchen-routes.js';
-import { parseCrumb, dedupeKey, extractCrumbs, CrumbError, DomainGate, compareDrafts, recipeAsText, imageKindOf } from '../dist/kitchen-crouton.js';
+import { parseCrumb, dedupeKey, extractCrumbs, CrumbError, DomainGate, compareDrafts, recipeAsText, imageKindOf, contentHash, croutonKey, knownRecipes, keepExportFacts, mergeMissing, rebuildOne } from '../dist/kitchen-crouton.js';
 
 const FX = new URL('./fixtures/crouton/', import.meta.url).pathname;
 const fx = (n) => readFileSync(join(FX, n));
@@ -149,9 +149,10 @@ test('crouton routes: preview counts, import, photo saved, re-import is idempote
   assert.equal(up.status, 200);
   assert.match(up.body.session, /^[a-f0-9]{24}$/);
   assert.equal(up.body.files, 5);
-  // soup new; Toast and again-toast = existing + a second copy of the same key; empty and broken fail.
-  assert.deepEqual(up.body.summary, { recipes: 3, new: 1, existing: 2, duplicate: 0, failed: 2, with_photo: 1, from_photo: 0 });
-  assert.deepEqual(up.body.items.map((i) => [i.title, i.status]), [['Tomato Soup', 'new'], ['Toast', 'existing'], ['TOAST', 'existing'], ['empty.crumb', 'failed'], ['broken.crumb', 'failed']]);
+  // soup new; Toast is taken by the hand-made "toast" (same title, no link); TOAST has the same
+  // title but other steps, so it is a different recipe: new. empty and broken fail.
+  assert.deepEqual(up.body.summary, { recipes: 3, new: 2, existing: 1, duplicate: 0, failed: 2, with_photo: 1, from_photo: 0 });
+  assert.deepEqual(up.body.items.map((i) => [i.title, i.status]), [['Tomato Soup', 'new'], ['Toast', 'existing'], ['TOAST', 'new'], ['empty.crumb', 'failed'], ['broken.crumb', 'failed']]);
   assert.equal(kitchen.listRecipes('devon').length, 1, 'preview imports nothing');
 
   const again = await call('GET', `${U}/${up.body.session}`);
@@ -159,11 +160,11 @@ test('crouton routes: preview counts, import, photo saved, re-import is idempote
 
   const done = await call('POST', `${U}/${up.body.session}/commit`, {}, { 'content-type': 'application/json' });
   assert.equal(done.status, 200);
-  assert.equal(done.body.imported, 1);
-  assert.equal(done.body.existing, 2);
+  assert.equal(done.body.imported, 2);
+  assert.equal(done.body.existing, 1);
   assert.deepEqual(done.body.failed.map((x) => x.title).sort(), ['broken.crumb', 'empty.crumb']);
   const list = kitchen.listRecipes('devon');
-  assert.equal(list.length, 2);
+  assert.equal(list.length, 3);
   const soup = kitchen.getRecipe(done.body.ids[0], 'devon');
   assert.equal(soup.title, 'Tomato Soup');
   assert.equal(soup.created_by, 'devon');
@@ -178,14 +179,16 @@ test('crouton routes: preview counts, import, photo saved, re-import is idempote
   assert.equal(up2.body.summary.existing, 3);
   const done2 = await call('POST', `${U}/${up2.body.session}/commit`, {}, { 'content-type': 'application/json' });
   assert.equal(done2.body.imported, 0);
-  assert.equal(kitchen.listRecipes('devon').length, 2);
+  assert.equal(kitchen.listRecipes('devon').length, 3);
 });
 
 test('crouton routes: single .crumb files add to one session; duplicates inside an upload are flagged', async () => {
   const { kitchen, call } = await app();
   const a = await call('POST', `${U}?name=toast.crumb`, fx('toast.crumb'), OCT);
   assert.equal(a.body.files, 1);
-  const b = await call('POST', `${U}?session=${a.body.session}&name=toast-again.crumb`, fx('toast-again.crumb'), OCT);
+  // The same recipe again (title case and spacing aside): a duplicate.
+  const same = JSON.parse(fx('toast.crumb').toString()); same.name = ' TOAST '; same.uuid = 'EEEE'; same.steps[0].step = 'toast   IT.';
+  const b = await call('POST', `${U}?session=${a.body.session}&name=toast-copy.crumb`, Buffer.from(JSON.stringify(same)), OCT);
   assert.equal(b.body.files, 2);
   assert.deepEqual(b.body.summary, { recipes: 2, new: 1, existing: 0, duplicate: 1, failed: 0, with_photo: 0, from_photo: 0 });
   const done = await call('POST', `${U}/${a.body.session}/commit`, {}, { 'content-type': 'application/json' });
@@ -312,7 +315,8 @@ test('rebuild: link → JSON-LD, card photo → vision, bare text → cleanup, d
   assert.equal(done.body.imported, 5);
   assert.equal(done.body.rebuilt, 4, 'four sane ones rebuilt; the odd one stays original');
   const titles = kitchen.listRecipes('devon').map((r) => r.title).sort();
-  assert.deepEqual(titles, ['Card Cake', 'Mix Up', 'Plain Cake', 'Plain Cake', 'Tomato Soup Deluxe'].sort());
+  // The vision and cleanup models answered "Card Cake" and "Plain Cake": the export's titles stay.
+  assert.deepEqual(titles, ['Cake From A Card', 'Dead Link Cake', 'Mix Up', 'Plain Cake', 'Tomato Soup Deluxe'].sort());
   const soup = kitchen.getRecipe(done.body.ids[0], 'devon');
   assert.equal(soup.ingredients.length, 4);
   assert.equal(soup.source_url, 'https://good.example/soup');
@@ -561,4 +565,117 @@ test('rebuild: a no-text recipe whose picture is a dish fails visibly (nothing i
   assert.equal(p.items[0].state, 'failed');
   assert.match(p.items[0].error, /nothing to tidy/);
   assert.deepEqual(f.calls.cleanup, []);
+});
+
+
+/* ----------------------------------------------- same title, no link */
+
+test('croutonKey: no link → title + content; a link → title + link only', () => {
+  const a = parseCrumb(JSON.parse(crumb('Pancakes')));
+  const b = parseCrumb(JSON.parse(crumb('Pancakes', { steps: [{ order: 0, step: 'Whisk and fry.' }] })));
+  const a2 = parseCrumb(JSON.parse(crumb(' PANCAKES ', { uuid: 'other' })));
+  assert.notEqual(croutonKey(a), croutonKey(b), 'same title, other steps: two recipes');
+  assert.equal(croutonKey(a), croutonKey(a2), 'the same recipe again (case, spacing, uuid aside) is one');
+  assert.ok(croutonKey(a).startsWith(dedupeKey('Pancakes', null)));
+  const l1 = parseCrumb(JSON.parse(crumb('Pancakes', { webLink: 'https://x.example/p' })));
+  const l2 = parseCrumb(JSON.parse(crumb('Pancakes', { webLink: 'https://x.example/p', steps: [{ order: 0, step: 'Other.' }] })));
+  assert.equal(croutonKey(l1), croutonKey(l2), 'with a link the content does not matter (the page is the recipe)');
+  assert.equal(croutonKey(l1), dedupeKey('Pancakes', 'https://x.example/p'));
+  // A stored recipe hashes like the crumb it came from.
+  assert.equal(contentHash({ ingredients: a.recipe.ingredients.map((i) => ({ raw: ` ${i.raw.toUpperCase()} ` })), steps: a.recipe.steps }), contentHash(a.recipe));
+  // No text: the picture tells them apart.
+  assert.notEqual(contentHash({ ingredients: [], steps: [] }, 'AAAA'), contentHash({ ingredients: [], steps: [] }, 'BBBB'));
+});
+
+test('knownRecipes: content keys are exact; old title-only recipes are one slot each', () => {
+  const k = knownRecipes(
+    [{ id: 1, title: 'Toast', source_url: null, hash: 'h1' }, { id: 2, title: 'Soup', source_url: 'https://s.example/', hash: null }, { id: 3, title: 'Toast', source_url: null, hash: 'h3' }, { id: 4, title: 'Toast (rebuilt)', source_url: null, hash: 'h4' }],
+    [{ key: 'toast\n#h3', recipe_id: 3 }, { key: 'toast\n', recipe_id: 4 }],
+  );
+  assert.ok(k.keys.has('toast\n#h3'));
+  assert.ok(k.keys.has(dedupeKey('Soup', 'https://s.example/')));
+  // id 3 has a content key (no slot); id 4 is an old mark under the export's title; id 1 is by hand.
+  assert.deepEqual(k.slots.get('toast\n').map((x) => x.id).sort(), [1, 4]);
+  assert.equal(k.slots.get('toast (rebuilt)\n'), undefined, 'a rebuilt recipe counts once, under the export title');
+});
+
+const toastCrumb = (step, extra = {}) => crumb('Toast', { steps: [{ order: 0, step }], ...extra });
+
+test('crouton routes: same title, no link, different content → both imported; re-import adds nothing', async () => {
+  const { kitchen, call } = await app();
+  const z = () => zip([['a.crumb', toastCrumb('Toast it.')], ['b.crumb', toastCrumb('Toast it twice, then butter.')], ['c.crumb', toastCrumb('toast   IT.')]]);
+  const up = await call('POST', U, z(), OCT);
+  assert.deepEqual(up.body.items.map((i) => i.status), ['new', 'new', 'duplicate']);
+  const done = await call('POST', `${U}/${up.body.session}/commit`, {}, JSONH);
+  assert.equal(done.body.imported, 2);
+  assert.equal(done.body.duplicate, 1);
+  assert.deepEqual(kitchen.listRecipes('devon').map((r) => r.title), ['Toast', 'Toast']);
+  const up2 = await call('POST', U, z(), OCT);
+  assert.deepEqual(up2.body.items.map((i) => i.status), ['existing', 'existing', 'existing']);
+  const done2 = await call('POST', `${U}/${up2.body.session}/commit`, {}, JSONH);
+  assert.equal(done2.body.imported, 0);
+  assert.equal(kitchen.listRecipes('devon').length, 2);
+});
+
+test('crouton routes: an import made with the old title-only key stays idempotent and lets the dropped twin in', async () => {
+  const { kitchen, call } = await app();
+  // As the old code left it: the first "Toast" imported (then rebuilt, so its text differs), marked by title only;
+  // the second "Toast" was dropped as "repeated".
+  const id = kitchen.createRecipe({ title: 'Toast (tidied)', ingredients: ['2 cups flour'], steps: ['Toast the bread well.'] }, 'devon');
+  kitchen.markCrouton(dedupeKey('Toast', null), id);
+  const z = () => zip([['a.crumb', toastCrumb('Toast it.')], ['b.crumb', toastCrumb('Toast it twice, then butter.')]]);
+  const up = await call('POST', U, z(), OCT);
+  assert.deepEqual(up.body.items.map((i) => i.status), ['existing', 'new'], 'the first is the one already in; its twin is new');
+  await call('POST', `${U}/${up.body.session}/commit`, {}, JSONH);
+  assert.equal(kitchen.listRecipes('devon').length, 2);
+  const up2 = await call('POST', U, z(), OCT);
+  assert.deepEqual(up2.body.items.map((i) => i.status), ['existing', 'existing']);
+  assert.equal(kitchen.listRecipes('devon').length, 2);
+
+  // The same content wins over file order: an old import of the SECOND twin claims the second.
+  const b = await app();
+  const id2 = b.kitchen.createRecipe(parseCrumb(JSON.parse(toastCrumb('Toast it twice, then butter.'))).recipe, 'devon');
+  b.kitchen.markCrouton(dedupeKey('Toast', null), id2);
+  const up3 = await b.call('POST', U, z(), OCT);
+  assert.deepEqual(up3.body.items.map((i) => i.status), ['new', 'existing']);
+});
+
+/* ------------------------------------- rebuild never invents title/time */
+
+test('keepExportFacts / mergeMissing: the export title, times and servings win; a photo fills only what has none', () => {
+  const withTimes = parseCrumb(JSON.parse(crumb('Card Cake', { duration: 10, cookingDuration: 30, serves: 4 }))).recipe;
+  const bare = parseCrumb(JSON.parse(crumb('Card Cake'))).recipe;
+  const read = { ...model({ title: 'Grandma’s Famous Chocolate Cake', servings: 12, prep_min: null, cook_min: 45, total_min: 60 }), ingredients: [], steps: [], source_url: null, source_type: 'photo', image_url: null };
+  const k = keepExportFacts(withTimes, read);
+  assert.deepEqual([k.title, k.servings, k.prep_min, k.cook_min, k.total_min], ['Card Cake', 4, 10, 30, 40]);
+  const f = keepExportFacts(bare, read);
+  assert.deepEqual([f.title, f.servings, f.prep_min, f.cook_min, f.total_min], ['Card Cake', 12, null, 45, 60], 'filled only where the export has none');
+  // Times are one set: a read cook time never sits beside the export's prep time.
+  const prepOnly = parseCrumb(JSON.parse(crumb('Card Cake', { duration: 15 }))).recipe;
+  const p = keepExportFacts(prepOnly, read);
+  assert.deepEqual([p.prep_min, p.cook_min, p.total_min], [15, null, 15]);
+  const m = mergeMissing({ ...withTimes, steps: [] }, { ...read, steps: [{ text: 'Bake.', grp: null }] });
+  assert.deepEqual(m.filled, ['steps']);
+  assert.deepEqual([m.draft.title, m.draft.cook_min, m.draft.servings], ['Card Cake', 30, 4]);
+});
+
+test('rebuildOne: vision and cleanup keep the export title and never add a time it does not have', async () => {
+  const photo = (await png()).toString('base64');
+  const deps = (llmOut, cleanupOut) => ({
+    llm: async () => model(llmOut), cleanup: async () => model(cleanupOut),
+    classify: async () => ({ type: 'recipe_text', confidence: 0.95 }), budget: () => true, gate: new DomainGate(0),
+  });
+  const ing = lines('2 cups flour', '1 cup sugar', '2 eggs'), st = lines('Mix.', 'Bake.');
+  // Vision with nothing missing: the photo's lines, the export's title and times.
+  const card = parseCrumb(JSON.parse(crumb('Cake From A Card', { images: [photo], duration: 10, cookingDuration: 30 })));
+  const v = await rebuildOne(card, deps({ title: 'Invented Title', cook_min: 99, servings: 8, ingredients: ing, steps: st }, {}));
+  assert.equal(v.via, 'claude-vision');
+  assert.deepEqual([v.draft.title, v.draft.prep_min, v.draft.cook_min, v.draft.total_min, v.draft.servings], ['Cake From A Card', 10, 30, 40, 8]);
+  assert.equal(v.draft.ingredients.length, 3);
+  assert.deepEqual(compareDrafts(card.recipe, v.draft, v.via).flags.filter((x) => /title|time/.test(x)), []);
+  // Cleanup: the export text is the only source, so a time or servings the model adds is dropped.
+  const plain = parseCrumb(JSON.parse(crumb('Plain Cake')));
+  const c = await rebuildOne(plain, deps({}, { title: 'Plain Vanilla Cake', cook_min: 35, total_min: 50, servings: 6, ingredients: ing, steps: st }));
+  assert.equal(c.via, 'claude-cleanup');
+  assert.deepEqual([c.draft.title, c.draft.prep_min, c.draft.cook_min, c.draft.total_min, c.draft.servings], ['Plain Cake', null, null, null, null]);
 });

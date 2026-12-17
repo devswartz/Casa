@@ -60,7 +60,8 @@ const SYSTEM = `You extract a single cooking recipe from the material you are gi
 Rules:
 - Copy ingredient lines and steps faithfully, in order, as written (keep quantities and units exactly; do not convert or invent). One ingredient per entry; one step per entry. "group" is a section heading such as "For the sauce", else null.
 - Ignore everything that is not the recipe: stories, ads, comments, navigation, other recipes.
-- servings is the number of servings if stated (a number), else null; yield_text is the yield wording if it is not just a number (e.g. "1 loaf"), else null. Times are minutes or null.
+- servings is the number of servings if stated (a number), else null; yield_text is the yield wording if it is not just a number (e.g. "1 loaf"), else null. Times are minutes, and only when the material states that time; never estimate or work one out from the steps: a time that is not written is null.
+- title is the recipe's title as written. Only if none is written at all, use a plain name of the dish from the ingredients (e.g. "Tomato soup"), with no made-up details.
 - tags: up to 6 short lower-case words (meal type, cuisine, main ingredient).
 - If there is no recipe, set is_recipe false, explain why in reason, and leave the other fields empty or null. Otherwise is_recipe true and reason "".`;
 
