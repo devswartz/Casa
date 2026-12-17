@@ -231,17 +231,38 @@ export class RunnerSession {
   }
 
   /**
-   * PreToolUse: the kill guard and the top manager's gate in one group; a
-   * worker's heavy guard (src/heavy.mjs) in its own, with a timeout longer
-   * than its wait. PostToolUse(Failure): the heavy guard releases its slot.
+   * PreToolUse: the kill guard and the top manager's gate in one group; the
+   * memory guard (src/memcap.mjs: a third run of a twice cap-killed command
+   * is denied; a media command gets its own job scope via updatedInput) and
+   * a worker's heavy guard (src/heavy.mjs) in their own, with a timeout
+   * longer than the heavy wait. The heavy guard judges the command as
+   * written, never the job-scope wrapper. PostToolUse(Failure): the heavy
+   * guard releases its slot; the memory guard tells the model about a kill.
    */
   hooks(x) {
     const h = this.o.heavy;
+    const m = this.o.mem;
     const pre = [{ hooks: [this.killGuard, ...(x?.preToolUse ? [(input, _id, opts) => x.preToolUse(input, opts)] : [])] }];
-    if (!h) return { PreToolUse: pre };
-    const post = [{ hooks: [async (input, id) => h.post(input, id)] }];
+    if (!h && !m) return { PreToolUse: pre };
+    const guarded = async (input, id, opts) => {
+      let mr = null;
+      if (m) {
+        try { mr = m.pre(input, id); } catch (e) { this.log(`memory guard failed: ${e.message}`); }
+        if (mr?.hookSpecificOutput?.permissionDecision === 'deny') return mr;
+      }
+      const hr = h ? await h.pre(input, id, opts) : { continue: true };
+      if (hr?.hookSpecificOutput?.permissionDecision === 'deny' || !mr?.hookSpecificOutput) return hr;
+      return mr;
+    };
+    const post = [{
+      hooks: [async (input, id) => {
+        if (h) { try { h.post(input, id); } catch (e) { this.log(`heavy guard post failed: ${e.message}`); } }
+        if (!m) return { continue: true };
+        try { return m.post(input, id); } catch (e) { this.log(`memory guard post failed: ${e.message}`); return { continue: true }; }
+      }],
+    }];
     return {
-      PreToolUse: [...pre, { hooks: [(input, id, opts) => h.pre(input, id, opts)], timeout: Math.ceil(h.waitMs / 1000) + 60 }],
+      PreToolUse: [...pre, { hooks: [guarded], timeout: Math.ceil((h?.waitMs ?? 0) / 1000) + 60 }],
       PostToolUse: post,
       PostToolUseFailure: post,
     };
@@ -614,6 +635,7 @@ export class RunnerSession {
     clearTimeout(this.idleTimer);
     this.closed = true;
     try { this.o.heavy?.ended(); } catch { /* bookkeeping only */ }
+    try { this.o.mem?.ended(); } catch { /* bookkeeping only */ }
   }
 
   // --------------------------------------------------------- show_user ---

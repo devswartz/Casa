@@ -826,6 +826,59 @@ export interface RunnerLoad {
   noLoadAvg: boolean; errors: { cpu?: string; load1?: string; nodeProcs?: string };
   heavy: { slots: number; used: number; runs: { owner: string; what: string; kind: string | null; since: number | null; background: boolean }[] } | null;
   priority: string | null;
+  /** Memory caps and pressure (runner/src/memcap.mjs); null from an older runner. */
+  memory: RunnerMemory | null;
+}
+
+/**
+ * A runner's memory caps (runner/src/memcap.mjs): `capped` false says why
+ * (Windows, macOS, no systemd --user, turned off); caps in bytes; recent cap
+ * kills; `pressure.state` 'pressure' = low MemAvailable or memory PSI, shown
+ * as "degraded: memory pressure"; `alert` a cap kill casa pushes once per id.
+ */
+export interface RunnerMemory {
+  capped: boolean; why: string | null;
+  caps: { worker: MemCap; manager: MemCap; job: MemCap } | null;
+  scopes: number; jobs: { owner: string; what: string; since: number | null }[];
+  kills: { at: number | null; owner: string; text: string }[];
+  learned: string[];
+  pressure: { state: 'ok' | 'pressure' | 'unknown'; availPct: number | null; psiFull: number | null; since: number | null };
+  alert: { id: string; level: 'warn'; at: number | null; text: string } | null;
+}
+export interface MemCap { max: number | null; high: number | null }
+
+/** A runner's memory view, bounded and typed; null when it is not one. */
+export function checkMemory(v: unknown): RunnerMemory | null {
+  if (!v || typeof v !== 'object') return null;
+  const m = v as Record<string, any>;
+  const cap = (c: any): MemCap => ({ max: finite(c?.max), high: finite(c?.high) });
+  const c = m.caps && typeof m.caps === 'object' ? m.caps : null;
+  const p = m.pressure && typeof m.pressure === 'object' ? m.pressure : {};
+  const a = m.alert && typeof m.alert === 'object' && typeof m.alert.id === 'string' && m.alert.id ? m.alert : null;
+  return {
+    capped: m.capped === true, why: str(m.why, 300),
+    caps: c ? { worker: cap(c.worker), manager: cap(c.manager), job: cap(c.job) } : null,
+    scopes: finite(m.scopes) ?? 0,
+    jobs: (Array.isArray(m.jobs) ? m.jobs : []).slice(0, 6).map((j: any) => ({ owner: String(j?.owner ?? '').slice(0, 80), what: String(j?.what ?? '').slice(0, 80), since: finite(j?.since) })),
+    kills: (Array.isArray(m.kills) ? m.kills : []).slice(-5).map((k: any) => ({ at: finite(k?.at), owner: String(k?.owner ?? '').slice(0, 80), text: String(k?.text ?? '').slice(0, 200) })),
+    learned: (Array.isArray(m.learned) ? m.learned : []).slice(0, 12).map((x: unknown) => String(x).slice(0, 80)),
+    pressure: { state: ['ok', 'pressure'].includes(p.state) ? p.state : 'unknown', availPct: finite(p.availPct), psiFull: finite(p.psiFull), since: finite(p.since) },
+    alert: a ? { id: String(a.id).slice(0, 80), level: 'warn', at: finite(a.at), text: String(a.text ?? '').slice(0, 400) } : null,
+  };
+}
+
+/** How long a runner's last "memory pressure" explains it going quiet (then it is just offline). */
+export const DEGRADED_FOR_MS = 6 * 3600_000;
+
+/**
+ * 'memory pressure' when the runner's latest load (live, or its last before
+ * it went quiet, within DEGRADED_FOR_MS) said so; else null.
+ */
+export function degradedOf(load: RunnerLoad | null | undefined, seen: number | null, now = Date.now()): string | null {
+  if (load?.memory?.pressure?.state !== 'pressure') return null;
+  const heard = Math.max(seen ?? 0, load.at ?? 0);
+  if (heard && now - heard > DEGRADED_FOR_MS) return null;
+  return 'memory pressure';
 }
 
 /**
@@ -883,6 +936,7 @@ export function checkLoad(v: unknown): RunnerLoad | null {
       runs: (Array.isArray(h.runs) ? h.runs : []).slice(0, 12).map((r: any) => ({ owner: String(r?.owner ?? '').slice(0, 80), what: String(r?.what ?? '').slice(0, 80), kind: str(r?.kind, 20), since: finite(r?.since), background: r?.background === true })),
     } : null,
     priority: ['normal', 'belownormal', 'low'].includes(l.priority) ? l.priority : null,
+    memory: checkMemory(l.memory),
   };
 }
 
@@ -1464,7 +1518,7 @@ export class ClaudeHub {
         conn.hello.disk = checkDisk(f.disk);
         void this.diskPush(conn.entry.id, conn.hello.disk);
         conn.hello.worktrees = checkWorktrees(f.worktrees);
-        if (f.load !== undefined) conn.hello.load = checkLoad(f.load);
+        if (f.load !== undefined) { conn.hello.load = checkLoad(f.load); void this.memPush(conn.entry.id, conn.hello.load?.memory ?? null); }
         const last = this.lastHello.get(conn.entry.id);
         if (last) { last.disk = conn.hello.disk; last.worktrees = conn.hello.worktrees; last.load = conn.hello.load; }
         return this.broadcastOverview();
@@ -1693,6 +1747,7 @@ export class ClaudeHub {
     if (acc?.ok) { h.accounts = acc.summary; void this.forecastPush(conn.entry.id, acc.summary.forecast); }
     conn.hello = h;
     void this.diskPush(conn.entry.id, checkDisk(h.disk));
+    void this.memPush(conn.entry.id, checkLoad(h.load)?.memory ?? null);
     this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
     // `usage` (legacy) is the hello account's reading; every account's rides the summary: a casa restart shows them at once.
     if (h.usage?.windows && (this.usage.get(claimed)?.at ?? 0) < h.usage.at) { this.usage.set(claimed, h.usage); this.persistWindows(conn, h.usage, claimed); }
@@ -1892,7 +1947,7 @@ export class ClaudeHub {
     const by = waker || (this.deps.wake ?? [])[0]?.waker || '';
     if (!by) throw new WakeUnavailableError('no runner on the LAN is set to send them (tv.box_waker, or a CASA_CLAUDE_WAKE entry)');
     const r = this.runners.get(by);
-    if (!r?.hello || r.ws.readyState !== 1) throw new WakeUnavailableError(`${by}, which sends them on the LAN, is offline`);
+    if (!r?.hello || r.ws.readyState !== 1) throw new WakeUnavailableError(`${by}, which sends them on the LAN, ${this.offlineWords(by)}`);
     if (!(r.hello.features ?? []).includes('wake1')) throw new WakeUnavailableError(`${by}'s runner predates wake; update it first`);
     const res = await this.request<any>(by, 'wake', { mac: a.mac, broadcast: a.broadcast, ip: a.ip }, 20_000);
     const sent = Array.isArray(res?.sent) ? res.sent.length : 0;
@@ -1924,7 +1979,7 @@ export class ClaudeHub {
     // A second tap right after the first is the same wake, not another packet.
     if (cur?.state === 'waiting' && Date.now() - cur.started < 10_000) return { already_online: false, wake: cur };
     const waker = this.runners.get(w.waker);
-    if (!waker?.hello || waker.ws.readyState !== 1) throw new WakeUnavailableError(`${w.waker}, which sends the wake packet for ${runnerId}, is offline; nothing was sent`);
+    if (!waker?.hello || waker.ws.readyState !== 1) throw new WakeUnavailableError(`${w.waker}, which sends the wake packet for ${runnerId}, ${this.offlineWords(w.waker)}; nothing was sent`);
     if (!(waker.hello.features ?? []).includes('wake1')) throw new WakeUnavailableError(`${w.waker}'s runner predates wake; update it first`);
     const res = await this.request<any>(w.waker, 'wake', { mac: w.mac, broadcast: w.broadcast, ip: w.ip }, 20_000);
     const sent = Array.isArray(res?.sent) ? res.sent.length : 0;
@@ -2470,6 +2525,8 @@ export class ClaudeHub {
         disk: c?.hello ? checkDisk(h?.disk) : null, worktrees: checkWorktrees(h?.worktrees),
         // CPU and heavy slots: only while online (an offline runner's would be stale).
         load: c?.hello ? checkLoad(h?.load) : null,
+        // 'memory pressure' (runner/src/memcap.mjs): live, or the last word of a runner gone quiet under it.
+        degraded: degradedOf(checkLoad(h?.load), c?.hello ? Date.now() : (this.lastHello.get(en.id)?.seen ?? null)),
         // Every account sessions may use here (no default; picked by
         // availability), and Devon's Auto / <account> pin. A runner that
         // predates accounts1 shows its configured accounts with what casa
@@ -2626,6 +2683,36 @@ export class ClaudeHub {
     } catch (err) {
       this.pushStats.failed += 1; this.pushStats.last_error = (err as Error).message.slice(0, 160);
       this.deps.log(`claude: disk push for ${runner} failed: ${this.pushStats.last_error}`);
+    }
+  }
+
+  /** "is offline", or "is degraded: memory pressure (not answering)" when its last load said so. */
+  offlineWords(runnerId: string): string {
+    const last = this.lastHello.get(runnerId);
+    return degradedOf(checkLoad(last?.load), last?.seen ?? null) ? 'is degraded: memory pressure (not answering)' : 'is offline';
+  }
+
+  /**
+   * A NEW memory-cap kill alert id from a runner (runner/src/memcap.mjs: one
+   * per session and command) is one push to Devon's phone, remembered in
+   * claude_notes before sending (a restart or a repeated frame never re-fires).
+   */
+  async memPush(runner: string, m: RunnerMemory | null | undefined): Promise<void> {
+    const a = m?.alert;
+    if (!a?.id) return;
+    const key = `mem_alert:${runner}`;
+    if (this.store.note(key) === a.id) return;
+    this.store.setNote(key, a.id);
+    const push = this.deps.push;
+    if (!push?.configured()) { this.deps.log(`claude: memory alert ${a.id} from ${runner} not pushed: APNs is not configured`); return; }
+    const to = process.env.CASA_CLAUDE_FORECAST_PUSH_TO?.trim() || 'devon';
+    try {
+      const r = await push.sendToUser(to, { aps: { alert: { title: `${runner}: a job hit its memory cap`, body: a.text.slice(0, 300) }, sound: 'default', 'thread-id': 'claude-memory' }, casa_url: 'casa://claude' });
+      this.pushStats.sent += r.sent; this.pushStats.failed += r.failed; this.pushStats.pruned += r.pruned;
+      if (r.failed) { this.pushStats.last_error = r.errors[0] ?? 'memory push failed'; this.deps.log(`claude: memory push for ${runner} failed: ${this.pushStats.last_error}`); }
+    } catch (err) {
+      this.pushStats.failed += 1; this.pushStats.last_error = (err as Error).message.slice(0, 160);
+      this.deps.log(`claude: memory push for ${runner} failed: ${this.pushStats.last_error}`);
     }
   }
 
@@ -2931,7 +3018,7 @@ export class ClaudeHub {
   private hold(row: SessionRow, m: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }, op: QueueOp = 'send'): void {
     const qid = this.store.enqueue({ ...m, op });
     const machine = this.machineOf(row);
-    const why = this.online(row.runner) ? `${machine} is updating its runner` : `${machine} is offline`;
+    const why = this.online(row.runner) ? `${machine} is updating its runner` : `${machine} ${this.offlineWords(row.runner)}`;
     // Offline and wakeable: woken now, so the message does not wait for Devon to notice.
     const waking = !this.online(row.runner) && this.autoWake(row, m.by);
     const text = waking ? `Queued: waking ${machine}… ${op === 'start' ? 'The chat starts' : 'It delivers'} when ${machine} is back.` : `Queued: delivers when ${machine} reconnects (${why})`;

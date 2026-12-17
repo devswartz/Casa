@@ -60,16 +60,25 @@ export function priorityValue(level) {
  * stderr is drained (a full pipe would stall the CLI) and its tail logged
  * when the process exits badly.
  */
-export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {}, onExit = () => {}, onProc = () => {}, log = () => {}, spawnFn = nodeSpawn, setPriority = osSetPriority, platform = process.platform, nice = findNice(platform) } = {}) {
+export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {}, onExit = () => {}, onProc = () => {}, log = () => {}, spawnFn = nodeSpawn, setPriority = osSetPriority, platform = process.platform, nice = findNice(platform), wrap = null, detach = true } = {}) {
   const value = priorityValue(level);
   return ({ command, args, cwd, env, signal }) => {
+    // A memory-cap scope (memcap.mjs wrapSession): `systemd-run --user --scope
+    // ... --` in front; it execs, so the pid is still the CLI's.
+    let w = null;
+    try { w = wrap ? wrap() : null; } catch (e) { log(`WARNING memory cap wrapper failed (${e.message}); this session runs NOT memory-capped`); }
+    if (w) {
+      args = [...w.prefix.slice(1), command, ...args];
+      command = w.prefix[0];
+      env = { ...env, ...w.env };
+    }
     // POSIX: through `nice -n N` (it execs: same pid), so every thread and
     // child starts lowered; Linux niceness is per thread, and a setPriority
     // after the start would miss threads the CLI already made.
     const viaNice = platform !== 'win32' && value != null && nice;
     const child = viaNice
       ? spawnFn(nice, ['-n', String(value), command, ...args], { cwd, env, signal, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: true })
-      : spawnFn(command, args, { cwd, env, signal, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(platform === 'win32' ? {} : { detached: true }) });
+      : spawnFn(command, args, { cwd, env, signal, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(platform === 'win32' || !detach ? {} : { detached: true }) });
     let tail = '';
     // What a launch failure's detail needs (session.mjs launchFailure): pid, exit code, stderr tail, spawn error.
     const info = { pid: child.pid ?? null, exitCode: undefined, signal: null, stderr: '', error: null };
@@ -86,7 +95,7 @@ export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {
     if (child.pid && value != null && !viaNice) {
       try { setPriority(child.pid, value); } catch (e) { log(`WARNING could not lower the priority of worker process ${child.pid} (${level}): ${e.message}`); }
     }
-    if (child.pid) { try { onSpawn(child.pid); } catch { /* bookkeeping only */ } }
+    if (child.pid) { try { onSpawn(child.pid, w); } catch { /* bookkeeping only */ } }
     return child;
   };
 }
