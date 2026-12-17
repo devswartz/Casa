@@ -181,6 +181,112 @@ Details → Base priority); `taskkill /T` reaping a vite/playwright tree; the
 CIM command-line sweep finding orphans of a stopped worker; node count via
 tasklist; macOS `ps` paths.
 
+## Memory caps: a scope per session and per media job (`src/memcap.mjs`)
+
+Why: on 2026-12-17 a worker's `python3 assemble.py` started one ffmpeg that
+grew to 11.6 GB, filled CT105's swap and stalled the runner's event loop for
+40 minutes (casa showed ct105 "offline"); the worker relaunched it twice.
+The heavy guard judged only the first word, so it never saw the ffmpeg
+(`/home/agent/homelab/docs/ct105-ffmpeg-oom.md`).
+
+**Session scope.** Every session this runner starts (worker, manager, phone
+chat) runs its Claude Code process as `systemd-run --user --scope
+--unit=casa-sess-<sid8>-<id>.scope -p MemoryMax=… -p MemoryHigh=… -p
+MemorySwapMax=0 -p OOMPolicy=continue -- [nice -n N] claude …`.
+`systemd-run --scope` execs, so the pid is still Claude Code's (the reaper
+and its `pidMatch` are unchanged). Everything the session starts, at any
+depth, is inside the scope. At its Max the kernel kills the biggest process
+in it (the ffmpeg), never the whole session (`OOMPolicy=continue`). The CLI's
+`oom_score_adj` is raised (workers 500, others 200; inherited by its
+children) so a machine-wide OOM takes a session's job before the runner.
+
+**Job scope.** A worker's Bash command that classifies as a `jobKinds` kind
+(default `media`: ffmpeg/avconv/blender/HandBrakeCLI/melt/… anywhere in the
+command, behind `timeout`, `xargs`, `find -exec`, `bash -c`, `uv run`; a
+script whose NAME says it renders (`assemble`, `render`, `encode`,
+`transcode`, `video`, `mux`, `ffmpeg`); a script whose first 256 KB starts
+one (`ffmpeg`, `moviepy`, `imageio-ffmpeg`, `av.open(`, …); a script LEARNED
+from seeing ffmpeg under it in a session scope), or that starts with
+`casa-capped ` (any command, opt-in), is rewritten by PreToolUse
+`updatedInput` to `systemd-run --user --scope --unit=casa-job-… -p
+MemoryMax=<job> -p MemorySwapMax=0 -p OOMPolicy=continue -- bash
+<data>/memcap/jobs/<unit>.sh`. The script runs the command and, on exit,
+records the scope's `memory.events`, `memory.peak` and exit code (a killed
+scope unloads at once; systemd's Result is gone). It runs in the same cwd and
+environment; a `cd` inside it does not carry to the next command. The heavy
+guard (slots) judges the command as written, never the wrapper.
+`ffmpeg -version`, `grep ffmpeg`, `python3 -c "import ffmpeg"` are not media.
+
+**MemoryHigh with no swap stalls; it does not kill.** Measured on CT105
+2026-12-17: a scope at its High with `MemorySwapMax=0` sat throttled just
+under High indefinitely (PSI full ~68 %), never reaching Max. So jobs have
+no High by default (they die at once at Max), and a **stall watch** (every
+5 s) kills a scope whose memory PSI `full avg10` stays at or above
+`stallPct` (50) for `stallSeconds` (20) while it is within 10 % of its High:
+a job scope whole, a session scope's biggest process (never its Claude Code
+process). It is reported like a cap kill.
+
+**Kills are told.** A kill (a new `oom_kill` in the scope's `memory.events`,
+or a stall kill) is:
+- the session's next tool result (PostToolUse / PostToolUseFailure
+  `additionalContext`): `[casa runner] killed: memory cap 6 GB (peak 6 GB)
+  running ffmpeg …`, with what to do instead;
+- a warn note on the session's stream (`Memory: killed: …`);
+- `load.memory.alert {id: mem-<sid8>-<cmdhash>}`: casa pushes Devon once per
+  id ("ct105: a job hit its memory cap"); `runner.log` `memory caps: …`.
+
+**Retry stop.** The same command (whitespace-insensitive hash) cap-killed
+twice in a session: a third run is DENIED with the reason and the last
+kill's numbers.
+
+**Pressure: "degraded", not "offline".** Every 5 s: `/proc/meminfo`
+MemAvailable and `/proc/pressure/memory` `full avg10`. Below
+`pressureAvailPct` (10) % available, or PSI at or above `pressurePsi` (20):
+`load.memory.pressure.state` `pressure`, sent at once (a `disk` frame). It
+clears after 3 calm samples. casa keeps a runner's last load: a runner that
+goes quiet within 6 h of saying `pressure` shows **Degraded: memory
+pressure** on the Machines card (and in "is offline" messages), not
+Offline; online it reads "Online · memory pressure".
+
+**No orphans.** Scopes are NOT in `casa-runner.service`'s cgroup, so a runner
+restart no longer kills what they hold. They are tracked by UNIT NAME:
+- a session's end stops its scopes (`systemctl --user stop --no-block`, then
+  `reset-failed`);
+- at runner start (before the link, before any session) every
+  `casa-sess-*` / `casa-job-*` unit is stopped: the previous process's
+  sessions are gone or orphaned, and the pause/update resume starts new ones;
+- every janitor pass stops every such unit whose session is not live in this
+  runner process; job scripts whose scope is gone are deleted.
+
+**Where.** Only Linux with a working `systemd --user` (linger on): at start a
+real 256 MB probe scope must read its own `memory.max` back (a tree without
+the memory controller delegated would accept the property and enforce
+nothing). The runner sets `XDG_RUNTIME_DIR=/run/user/<uid>` itself (the
+service has none). Windows, macOS, or no user systemd: NOTHING is capped and
+that is said, never silent: `WARNING memory caps OFF: <why>` in `runner.log`,
+`Not memory-capped: <why>` on the Machines card's Memory row, and once to a
+worker that runs a media command. On CT105 the memory and pids controllers
+are delegated to `app.slice`; cpu is not.
+
+**Config** (`memoryCaps` in config.jsonc; every key optional; sizes `"8G"`,
+`"6144M"`, `"40%"` of RAM, or a number of GB; bad values warn and fall back):
+
+| key | default | what |
+|---|---|---|
+| `enabled` | `true` | env `CASA_RUNNER_MEMCAP=off\|on` wins |
+| `worker.max` / `worker.high` | 40 % of RAM / max − 2 GB (0.8 × max under 4 GB) | each worker session's scope |
+| `manager.max` / `manager.high` | the worker's | managers and phone chats |
+| `job.max` / `job.high` | 30 % of RAM / none | a media (or `casa-capped`) job's own scope |
+| `jobKinds` | `["media"]` | also `test`, `build`, `dev` (heavy.mjs kinds) |
+| `stallPct`, `stallSeconds` | 50, 20 | the stall watch |
+| `pressureAvailPct`, `pressurePsi` | 10, 20 | "memory pressure" |
+
+RAM is the runner's own `os.totalmem()`, so a machine with no values gets
+sane caps (homepc). CT105 (24 GB, ~10 GB normal use; Homelab's numbers):
+`"memoryCaps": { "worker": { "high": "6G", "max": "8G" }, "manager": { "high": "6G", "max": "8G" }, "job": { "max": "6G" } }`.
+The load view: `load.memory {capped, why, caps, scopes, jobs, kills,
+learned, pressure {state, availPct, psiFull, since}, alert}`.
+
 ## Context control: compaction points, the manager nudge, idle compaction and rotation (`src/context.mjs`)
 
 Why (usage analysis, 2026-12): the average turn re-read 170K tokens of

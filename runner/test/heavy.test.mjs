@@ -173,3 +173,19 @@ test('slots: two holders racing for the last slot: exactly one wins (O_EXCL)', a
   const got = [s1.tryAcquire({ sid: 'a', owner: 'a', what: 'x' }), s2.tryAcquire({ sid: 'b', owner: 'b', what: 'y' })];
   assert.deepEqual(got, [0, null]);
 });
+
+test('classify: media renders, through scripts and wrappers; never mentions of ffmpeg', () => {
+  const dir = tmp();
+  writeFileSync(join(dir, 'build_clips.py'), 'import subprocess\nsubprocess.run(["ffmpeg", "-i", "a.mp4", "b.mp4"])\n');
+  writeFileSync(join(dir, 'tidy.py'), 'print("hello")\n');
+  const media = [
+    'python3 marketing/scripts/v1/assemble.py --out final.mp4', 'ffmpeg -i in.mp4 -c:v libx264 out.mp4', 'timeout 600 ffmpeg -i a b',
+    'find . -name "*.mov" -exec ffmpeg -i {} {}.mp4 \;', 'ls *.mov | xargs -n1 ffmpeg -i', 'bash -c "python3 render_cut.py"',
+    './assemble.py', 'uv run assemble.py', 'python3 build_clips.py', 'cd x && python video_encode.py',
+  ];
+  for (const cmd of media) assert.equal(classify(cmd, 0, { cwd: dir })?.kind, 'media', cmd);
+  const not = ['ffmpeg -version', 'ffmpeg -codecs', 'grep ffmpeg x', 'which ffmpeg', 'git commit -m "ffmpeg fix"', 'python3 tidy.py', 'python3 -c "import ffmpeg"', 'cat assemble.py'];
+  for (const cmd of not) assert.equal(classify(cmd, 0, { cwd: dir }), null, cmd);
+  // A script seen starting ffmpeg (memcap.mjs learn) is media next time.
+  assert.equal(classify('python3 tidy.py', 0, { cwd: dir, learned: new Set(['tidy.py']) })?.kind, 'media');
+});

@@ -25,9 +25,9 @@
  * (killguard's tokenizer), so `git commit -m "npm test"` or `grep vitest x`
  * are untouched. git, ls, grep, node scripts and the like never wait.
  */
-import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { tokenize } from './killguard.mjs';
 
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
@@ -81,7 +81,7 @@ const firstWord = (args, valueFlags = PM_VALUE_FLAGS) => {
 };
 
 /** Judge one segment's tokens from its command word: { kind, what } or null. */
-function judgeWords(seg, depth) {
+function judgeWords(seg, depth, opts = {}) {
   let i = 0;
   while (i < seg.length && (/^[A-Za-z_]\w*=/.test(seg[i]) || WRAPPERS.has(base(seg[i])) || /^\$env:\w+=/i.test(seg[i]) || (i > 0 && WRAPPERS.has(base(seg[i - 1])) && isFlag(seg[i])))) i++;
   if (base(seg[i] ?? '') === 'timeout') { i++; while (i < seg.length && (isFlag(seg[i]) || /^\d+[smhd]?$/.test(seg[i]))) i++; }
@@ -95,19 +95,19 @@ function judgeWords(seg, depth) {
   // Nested shells: look inside what they run.
   if (['bash', 'sh', 'zsh', 'dash'].includes(name)) {
     const k = args.findIndex((a) => /^-[a-z]*c[a-z]*$/i.test(a));
-    return k >= 0 && args[k + 1] ? classify(args[k + 1], depth + 1) : null;
+    return k >= 0 && args[k + 1] ? classify(args[k + 1], depth + 1, opts) : null;
   }
   if (name === 'cmd') {
     const k = args.findIndex((a) => /^\/{1,2}[ck]$/i.test(a));
-    return k >= 0 ? classify(args.slice(k + 1).join(' '), depth + 1) : null;
+    return k >= 0 ? classify(args.slice(k + 1).join(' '), depth + 1, opts) : null;
   }
   if (name === 'powershell' || name === 'pwsh') {
     const k = args.findIndex((a) => /^-c(ommand)?$/i.test(a));
-    return k >= 0 ? classify(args.slice(k + 1).join(' '), depth + 1) : null;
+    return k >= 0 ? classify(args.slice(k + 1).join(' '), depth + 1, opts) : null;
   }
   // Runners of another command: judge that command.
-  if (['npx', 'pnpx', 'bunx'].includes(name)) { const k = firstWord(args, new Set(['-p', '--package'])); return k >= 0 ? judgeWords(args.slice(k), depth) : null; }
-  if (['uv', 'poetry', 'pipenv', 'pdm', 'hatch', 'rye'].includes(name) && sub() === 'run') return judgeWords(args.slice(1).filter((a, k, all) => !(isFlag(a) && k < firstWord(all))), depth);
+  if (['npx', 'pnpx', 'bunx'].includes(name)) { const k = firstWord(args, new Set(['-p', '--package'])); return k >= 0 ? judgeWords(args.slice(k), depth, opts) : null; }
+  if (['uv', 'poetry', 'pipenv', 'pdm', 'hatch', 'rye'].includes(name) && sub() === 'run') return judgeWords(args.slice(1).filter((a, k, all) => !(isFlag(a) && k < firstWord(all))), depth, opts);
   if (['python', 'python3', 'py'].includes(name)) {
     const k = args.indexOf('-m');
     return k >= 0 && ['pytest', 'unittest', 'tox', 'nox'].includes(clean(args[k + 1] ?? '').toLowerCase()) ? { kind: 'test', what: `${name} -m ${clean(args[k + 1])}` } : null;
@@ -124,7 +124,7 @@ function judgeWords(seg, depth) {
       const kind = j >= 0 ? scriptKind(rest[j]) : null;
       return kind ? { kind, what: `${name} run ${clean(rest[j])}` } : null;
     }
-    if (['exec', 'x', 'dlx'].includes(w)) { const j = firstWord(rest); return j >= 0 ? judgeWords(rest.slice(j), depth) : null; }
+    if (['exec', 'x', 'dlx'].includes(w)) { const j = firstWord(rest); return j >= 0 ? judgeWords(rest.slice(j), depth, opts) : null; }
     // yarn/pnpm/bun run scripts by bare name; npm does not (npm build is not a script).
     if (name !== 'npm' && !['install', 'i', 'add', 'remove', 'ci', 'link', 'why', 'list', 'ls', 'outdated', 'audit', 'info', 'view', 'config', 'init', 'create', 'publish', 'pack', 'up', 'upgrade', 'update'].includes(w)) {
       const kind = scriptKind(w);
@@ -187,16 +187,95 @@ function judgeWords(seg, depth) {
 }
 
 /**
- * Is this shell command a known heavy, long run? { kind: 'test'|'build'|'dev', what } or null.
- * The first heavy segment wins (`cd app && npm test` is npm test).
+ * Is this shell command a known heavy, long run? { kind: 'test'|'build'|'dev'|'media', what } or null.
+ * The first heavy segment wins (`cd app && npm test` is npm test). With no
+ * test/build/dev hit, the MEDIA pass (classifyMedia) looks further than the
+ * command word: a media tool anywhere it runs (xargs/find -exec/parallel), a
+ * script whose name says render/encode, one this runner has SEEN start
+ * ffmpeg (`opts.learned`, src/memcap.mjs), or whose source mentions ffmpeg
+ * (`opts.cwd` + `opts.read`). 2026-12-17: `python3 assemble.py` passed the
+ * command-word check while the ffmpeg inside it froze CT105.
  */
-export function classify(cmd, depth = 0) {
+export function classify(cmd, depth = 0, opts = {}) {
   if (depth > 4 || typeof cmd !== 'string') return null;
   let pipes;
   try { pipes = tokenize(cmd); } catch { return null; }
   for (const pipe of pipes) for (const seg of pipe) {
-    const r = judgeWords(seg, depth);
+    const r = judgeWords(seg, depth, opts);
     if (r) return r.kind === 'test' && targeted(seg) ? { ...r, targeted: true } : r;
+  }
+  for (const pipe of pipes) for (const seg of pipe) {
+    const r = judgeMedia(seg, opts);
+    if (r) return r;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- media ---
+
+/** Programs whose one run can take many GB (decoded frames, scenes). */
+export const MEDIA_TOOLS = new Set(['ffmpeg', 'avconv', 'blender', 'handbrakecli', 'melt', 'gst-launch-1.0', 'x264', 'x265', 'vspipe', 'ffmpeg-normalize', 'demucs', 'whisper']);
+/** Runners that execute another program given as an argument. */
+const EXECUTORS = new Set(['xargs', 'parallel', 'find', 'watch', 'flock', 'systemd-run', 'chrt', 'taskset', 'stdbuf', 'setsid', 'unbuffer']);
+const INTERPRETERS = new Set(['python', 'python3', 'py', 'node', 'bun', 'deno', 'tsx', 'ts-node', 'bash', 'sh', 'zsh', 'ruby', 'perl', 'uv', 'poetry', 'pipenv']);
+const SCRIPT_FILE = /\.(py|js|mjs|cjs|ts|mts|sh|bash|rb|pl)$/i;
+/** A script's own name that says it renders media (`assemble.py`, `render-cut.mjs`, `make_video.py`). */
+const MEDIA_SCRIPT_NAME = /(^|[-_.])(render|assemble|encode|transcode|ffmpeg|video|mux)([-_.\d]|s?$)/i;
+/** A script's source that starts a media tool. */
+const MEDIA_SOURCE = /\bffmpeg\b|\bmoviepy\b|imageio[-_]ffmpeg|\bblender\b|HandBrakeCLI|\bmelt\b|\bav\.open\(|\bffmpeg-python\b/;
+const PEEK_BYTES = 256 * 1024;
+const MEDIA_INFO = /^-(version|codecs|formats|encoders|decoders|filters|buildconf|hide_banner)$/i;
+
+/** The first PEEK_BYTES of a file, or null. */
+export function peekFile(path) {
+  let fd = null;
+  try {
+    fd = openSync(path, 'r');
+    const b = Buffer.alloc(PEEK_BYTES);
+    const n = readSync(fd, b, 0, PEEK_BYTES, 0);
+    return b.subarray(0, n).toString('utf8');
+  } catch { return null; } finally { if (fd != null) try { closeSync(fd); } catch { /* closed */ } }
+}
+
+/** A script's basename, lower case (the key of the runner's learned set). */
+export const scriptKey = (p) => clean(p).split(/[\\/]/).pop().toLowerCase();
+
+function judgeMedia(seg, { cwd = null, learned = null, read = peekFile } = {}) {
+  let i = 0;
+  while (i < seg.length && (/^[A-Za-z_]\w*=/.test(seg[i]) || WRAPPERS.has(base(seg[i])) || base(seg[i]) === 'timeout' || (i > 0 && (WRAPPERS.has(base(seg[i - 1])) || base(seg[i - 1]) === 'timeout') && (isFlag(seg[i]) || /^\d+[smhd]?$/.test(seg[i]))))) i++;
+  if (i >= seg.length) return null;
+  const name = base(seg[i]);
+  const args = seg.slice(i + 1);
+  if (MEDIA_TOOLS.has(name)) return args.some((a) => INFO.test(a) || MEDIA_INFO.test(a)) ? null : { kind: 'media', what: name };
+  if (EXECUTORS.has(name)) {
+    const t = args.map(base).find((a) => MEDIA_TOOLS.has(a));
+    return t ? { kind: 'media', what: `${name} ${t}` } : null;
+  }
+  if (!INTERPRETERS.has(name)) {
+    // A script run directly (./assemble.py).
+    return SCRIPT_FILE.test(clean(seg[i])) ? judgeScript(seg[i], '', { cwd, learned, read }) : null;
+  }
+  // The interpreter's script: the first argument that is a script file, never what follows -c/-e/-m.
+  for (let k = 0; k < args.length; k++) {
+    const a = clean(args[k]);
+    if (/^-(c|e|m|-eval|-command)$/i.test(a)) return null;
+    if (isFlag(a)) continue;
+    if (a === 'run' && ['uv', 'poetry', 'pipenv', 'deno', 'bun'].includes(name)) continue;
+    if (SCRIPT_FILE.test(a)) return judgeScript(a, name, { cwd, learned, read });
+    return null;
+  }
+  return null;
+}
+
+function judgeScript(path, runner, { cwd, learned, read }) {
+  const key = scriptKey(path);
+  const what = `${runner ? `${runner} ` : ''}${clean(path).split(/[\\/]/).pop()}`.slice(0, 80);
+  if (learned?.has?.(key)) return { kind: 'media', what, why: 'seen running a media tool before' };
+  if (MEDIA_SCRIPT_NAME.test(key.replace(SCRIPT_FILE, ''))) return { kind: 'media', what, why: 'its name says it renders' };
+  if (cwd && read) {
+    let src = null;
+    try { src = read(isAbsolute(clean(path)) ? clean(path) : resolve(cwd, clean(path))); } catch { src = null; }
+    if (src && MEDIA_SOURCE.test(src)) return { kind: 'media', what, why: 'its source starts a media tool' };
   }
   return null;
 }
@@ -311,8 +390,8 @@ const sleep = (ms, signal) => new Promise((res) => {
  * `turnEnded()`, `ended()`. `owner` labels the session in logs and messages.
  */
 export class HeavyGuard {
-  constructor({ slots, sid, owner = sid, waitMs = DEFAULT_WAIT_S * 1000, pollMs = 2000, log = () => {} }) {
-    Object.assign(this, { slots, sid, owner, waitMs, pollMs, log });
+  constructor({ slots, sid, owner = sid, waitMs = DEFAULT_WAIT_S * 1000, pollMs = 2000, log = () => {}, learned = null, cwd = null }) {
+    Object.assign(this, { slots, sid, owner, waitMs, pollMs, log, learned, cwd });
     this.slot = null;       // the index this session holds
     this.keys = new Map();  // tool_use_id -> { what, kind, bg, task }
     this.bgSeen = new Set();
@@ -328,7 +407,7 @@ export class HeavyGuard {
     const allow = { continue: true };
     if (!SHELL_TOOLS.has(input.tool_name)) return allow;
     const cmd = input.tool_input?.command;
-    const c = classify(cmd);
+    const c = classify(cmd, 0, { cwd: input.cwd ?? this.cwd ?? null, learned: this.learned });
     if (!c || c.targeted) return allow;
     const key = input.tool_use_id ?? toolUseId ?? `t${Date.now()}`;
     const rec = { what: c.what, kind: c.kind, bg: !!input.tool_input?.run_in_background, task: null };
@@ -359,7 +438,7 @@ export class HeavyGuard {
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse', permissionDecision: 'deny',
-        permissionDecisionReason: `Denied by the casa runner heavy guard: machine busy: ${held.length} heavy run${held.length === 1 ? '' : 's'} in progress (${who || 'unknown owners'}) and this machine allows ${this.slots.slots} at a time; waited ${Math.round(this.waitMs / 1000)} s. \`${c.what}\` is a ${c.kind === 'dev' ? 'dev server' : c.kind === 'build' ? 'full build' : 'test/e2e run'}. Run only the targeted tests you need (one file or a name filter), do other work and retry later, or say in your report that it still needs a full run.`,
+        permissionDecisionReason: `Denied by the casa runner heavy guard: machine busy: ${held.length} heavy run${held.length === 1 ? '' : 's'} in progress (${who || 'unknown owners'}) and this machine allows ${this.slots.slots} at a time; waited ${Math.round(this.waitMs / 1000)} s. \`${c.what}\` is a ${c.kind === 'dev' ? 'dev server' : c.kind === 'build' ? 'full build' : c.kind === 'media' ? 'media render' : 'test/e2e run'}. Run only the targeted tests you need (one file or a name filter), do other work and retry later, or say in your report that it still needs a full run.`,
       },
     };
   }

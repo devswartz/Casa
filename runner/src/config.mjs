@@ -110,6 +110,11 @@ export function parseConfig(text) {
     heavySlots: c.heavySlots ?? null,
     heavyWaitSeconds: c.heavyWaitSeconds ?? null,
     heavyDir: c.heavyDir ? normalize(String(c.heavyDir)) : null,
+    // Memory caps (src/memcap.mjs; Linux with systemd --user only): every
+    // session in its own scope, media jobs in their own. Read by memcapConfig;
+    // absent = the defaults (worker/manager Max 40 % of RAM, High Max - 2 GB;
+    // job Max 30 %). Env CASA_RUNNER_MEMCAP=off|on wins over "enabled".
+    memoryCaps: c.memoryCaps && typeof c.memoryCaps === 'object' ? c.memoryCaps : null,
     // Context control (src/context.mjs; README "Context control"):
     // { workerAt, managerAt, phoneAt, nudgeAt, nudgeEvery } in tokens, 0 =
     // Claude Code's default / never. Env CASA_COMPACT_* / CASA_MANAGER_NUDGE_* win.

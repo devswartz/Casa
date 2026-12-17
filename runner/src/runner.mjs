@@ -21,6 +21,7 @@ import { Worktrees, slug as wtSlug } from './worktree.mjs';
 import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, CLEANUP_DIR, DiskGuard, FINISHED, JANITOR_START_DELAY_MS, Janitor, fmtGB, hygieneTiming, janitorMode, releaseWorktree } from './hygiene.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { HeavyGuard, HeavySlots, heavyConfig } from './heavy.mjs';
+import { MemCaps, MemGuard, memcapConfig } from './memcap.mjs';
 import { LoadMonitor } from './load.mjs';
 import { listProcesses, makeSpawner, reapWorker, workerPriority } from './procguard.mjs';
 import { ancestorPids } from './killguard.mjs';
@@ -333,6 +334,17 @@ export class Runner {
       } catch (e) { warn(`heavy guard off: ${e.message}`); this.heavy = null; }
     }
     this.workerPids = new Map();   // sid -> pid of its Claude Code process (workers only)
+    // Memory caps (src/memcap.mjs): probed in startHygiene. Under `node --test`
+    // never a real probe or sweep (it would stop the live runner's scopes).
+    const mc = memcapConfig(this.o.parentEnv, this.c, { warn });
+    const realProbe = !process.env.NODE_TEST_CONTEXT;
+    this.memcaps = this.o.memCaps ?? new MemCaps({
+      config: mc, stateDir: dataDir ? join(dataDir, 'memcap') : null, log: this.log, env: this.o.parentEnv,
+      emit: (sid, e) => { try { this.emitFor(sid)(e); } catch { /* bookkeeping only */ } },
+      onChange: () => this.sendDisk(),
+      ...(realProbe ? {} : { probe: async () => ({ ok: false, why: 'under node --test' }) }),
+      ...(this.o.memCapsOpts ?? {}),
+    });
     this.loadMon = new LoadMonitor({ log: this.log, onChange: () => this.sendDisk(), onSample: () => this.sendDisk(), ...(this.o.loadMonitor ?? {}) });
     this.log(`worker processes: priority ${this.workerPriority}; heavy slots ${this.heavy ? `${hc.slots} (wait ${Math.round(hc.waitMs / 1000)} s)` : 'off'}`);
   }
@@ -343,9 +355,9 @@ export class Runner {
     return n && n.parent && n.role !== 'manager' ? n : null;
   }
 
-  /** For the hello and `disk` frames: CPU, load, node processes, heavy slots, worker priority. */
+  /** For the hello and `disk` frames: CPU, load, node processes, heavy slots, worker priority, memory caps and pressure. */
   loadView() {
-    return { ...this.loadMon.view(), heavy: this.heavy?.view() ?? null, priority: this.workerPriority };
+    return { ...this.loadMon.view(), heavy: this.heavy?.view() ?? null, priority: this.workerPriority, memory: this.memcaps?.view() ?? null };
   }
 
   /**
@@ -433,6 +445,9 @@ export class Runner {
   /** Measure now and every DISK_TICK_MS; the janitor at start (after a delay) and every hour (CASA_RUNNER_JANITOR_EVERY_MIN). */
   async startHygiene() {
     this.hygieneOn = true;
+    // Memory caps first: the probe, and the sweep of scopes a previous runner
+    // process left, before any session starts (main.mjs: before the link).
+    try { await this.memcaps?.start(); } catch (e) { this.log(`WARNING memory caps: start failed: ${e.message}`); }
     await this.diskTick();
     this.diskTimer = setInterval(() => { this.diskTick(); }, this.o.diskTickMs ?? DISK_TICK_MS);
     this.diskTimer.unref?.();
@@ -445,7 +460,7 @@ export class Runner {
     this.loadMon.start(this.o.loadSampleMs);
   }
 
-  stopHygiene() { clearInterval(this.diskTimer); clearTimeout(this.janitorTimer); clearInterval(this.janitorTimer); this.loadMon?.stop(); this.hygieneOn = false; }
+  stopHygiene() { clearInterval(this.diskTimer); clearTimeout(this.janitorTimer); clearInterval(this.janitorTimer); this.loadMon?.stop(); this.memcaps?.stop(); this.hygieneOn = false; }
 
   /** One measurement: low disk starts an aggressive janitor; critical warns every live manager once. */
   async diskTick() {
@@ -471,9 +486,18 @@ export class Runner {
   }
 
   runJanitor(reason, aggressive = false) {
+    // Memory scopes are not in this process's cgroup: any whose session is not live here is stopped by unit name.
+    this.memSweep(reason);
     return this.janitor.run({ reason, aggressive })
       .then((r) => { this.sendDisk(); return r; })
       .catch((e) => { this.log(`janitor failed: ${e?.stack ?? e}`); return null; });
+  }
+
+  /** Stop every casa-sess-* / casa-job-* scope whose session is not live in this process. */
+  memSweep(reason) {
+    if (!this.memcaps?.active) return Promise.resolve([]);
+    const live = new Set([...this.sessions.entries()].filter(([, s]) => !s.closed).map(([sid]) => String(sid).replace(/-/g, '').slice(0, 8).toLowerCase()));
+    return this.memcaps.sweep(reason, (sid8) => live.has(sid8)).catch((e) => { this.log(`memory caps: sweep failed: ${e.message}`); return []; });
   }
 
   /**
@@ -767,7 +791,18 @@ export class Runner {
     this.team?.setAccount?.(sid, acct, pick.reason);
     // A worker: lower priority, its pid known to the reaper, the heavy guard on its shell commands.
     const wn = extras === WRITER_EXTRAS ? null : this.workerNode(sid);
-    const spawner = wn && !this.o.noSpawner ? makeSpawner({ level: this.workerPriority, log: this.log, onSpawn: (pid) => { s.pid = pid; this.workerPids.set(sid, pid); }, onProc: (info) => { s.proc = info; } }) : null;
+    // Every session (worker, manager, phone chat) in its own memory-cap scope (src/memcap.mjs).
+    const role = wn ? 'worker' : 'manager';
+    const owner = wn ? `${wn.project ?? 'worker'} ${sid.slice(0, 8)}` : `${this.team?.get(sid)?.role ?? 'session'} ${sid.slice(0, 8)}`;
+    const capped = !!this.memcaps?.active;
+    const wrap = capped ? () => this.memcaps.wrapSession(sid, role, owner) : null;
+    const onSpawn = (pid, w) => {
+      if (wn) { s.pid = pid; this.workerPids.set(sid, pid); }
+      if (w) this.memcaps.sessionPid(w.unit, pid, role);
+    };
+    const spawner = (wn || capped) && !this.o.noSpawner
+      ? makeSpawner({ level: wn ? this.workerPriority : 'normal', detach: !!wn, wrap, log: this.log, onSpawn, onProc: (info) => { s.proc = info; } })
+      : null;
     // A team node with a parent (a worker or sub-manager): its worktree is
     // made sure of before its process spawns (team.mjs prepareLaunch: waits
     // for an in-flight release, restores a released one). Registered NOW,
@@ -777,9 +812,12 @@ export class Runner {
     if (!model && tn?.role === 'manager') model = DEFAULT_MANAGER_MODEL;
     const prepare = tn?.parent ? () => this.team.prepareLaunch(tn, { resume: !!resume }) : null;
     const compactAt = this.compactAt(sid, extras);
-    const heavy = wn && this.heavy ? new HeavyGuard({ slots: this.heavy, sid, owner: `${wn.project ?? 'worker'} ${sid.slice(0, 8)}`, waitMs: this.heavyWaitMs, log: this.log }) : null;
+    const heavy = wn && this.heavy ? new HeavyGuard({ slots: this.heavy, sid, owner, waitMs: this.heavyWaitMs, log: this.log, learned: this.memcaps?.learned ?? null, cwd }) : null;
+    // The memory guard: job scopes and kill reports for workers; for others the
+    // kill report and retry stop only (no job scopes: worker: false).
+    const mem = this.memcaps && (wn || capped) ? new MemGuard({ caps: this.memcaps, sid, owner, cwd, worker: !!wn }) : null;
     const s = new RunnerSession({
-      spawner, heavy, prepare, retryMs: this.o.launchRetryMs,
+      spawner, heavy, mem, prepare, retryMs: this.o.launchRetryMs,
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z, log: this.log,
@@ -807,6 +845,8 @@ export class Runner {
       if (current) { this.sessions.delete(sid); this.vault?.revoke(sid); }
       this.noteBusy();
       if (current) this.team?.sessionEnded(sid, s.status, { fault: s.faulted ?? null, detail: s.statusDetail ?? null });
+      // Its memory scopes go (whatever the reap below misses inside them).
+      if (current) this.memcaps?.sessionEnded(sid)?.catch?.(() => {});
       // A worker's process is gone: what it left running in its process tree
       // or group goes too; its worktree as well once the worker is finished.
       const pid = s.pid ?? null;

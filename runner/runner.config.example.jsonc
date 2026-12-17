@@ -104,6 +104,22 @@
   // servers) share "heavySlots" per machine (default max(1, cpus/4); 0 = off;
   // env CASA_RUNNER_HEAVY_SLOTS) and wait up to "heavyWaitSeconds" (90) for one.
   // "workerPriority": "belownormal", "heavySlots": 2, "heavyWaitSeconds": 90
+  // Memory caps (Linux with systemd --user only; elsewhere the Machines card
+  // says "not memory-capped"). Each session runs in its own systemd --user
+  // scope (MemoryHigh/MemoryMax, MemorySwapMax=0); a worker's media command
+  // (ffmpeg, a render/assemble script, or anything prefixed "casa-capped ")
+  // gets its own job scope. Sizes: "8G", "6144M", "40%" (of RAM), or a number
+  // of GB. Every key is optional; the defaults: worker max 40% of RAM, high
+  // max - 2G; manager = worker; job max 30%, no high. CASA_RUNNER_MEMCAP=off
+  // turns it off. CT105 (24 GB):
+  // "memoryCaps": {
+  //   "worker":  { "high": "6G", "max": "8G" },
+  //   "manager": { "high": "6G", "max": "8G" },
+  //   "job":     { "max": "6G" },
+  //   "jobKinds": ["media"],          // also "test", "build", "dev"
+  //   "stallPct": 50, "stallSeconds": 20,   // kill a scope stuck at its High
+  //   "pressureAvailPct": 10, "pressurePsi": 20   // "degraded: memory pressure"
+  // },
   // Context control (README "Context control"): where sessions auto-compact,
   // in tokens (0 = Claude Code's own default, ~967K on a 1M-window model),
   // and when a manager is told its context is large. Env CASA_COMPACT_*_AT,
