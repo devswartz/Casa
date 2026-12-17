@@ -364,10 +364,10 @@ test('typing at home (409) and no typing (503) show the plain sentence; success 
   }
 });
 
-test('wiring: More lists TV for the media surface; #tv is a lazy view under More', () => {
+test('wiring: Home shows the TV card for the media surface (not More); #tv is a lazy view', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
-  assert.match(app, /\['tv', 'TV', 'tv', 'media'/);
-  assert.match(app, /UNDER_MORE = new Set\(\[[^\]]*'tv'/);
+  assert.match(app, /data-go="tv"/);
+  assert.doesNotMatch(app, /\['tv', 'TV', 'tv', 'media'/);
   assert.match(app, /import\('\.\/tv-view\.js\?v=\d+'\)/);
   assert.match(readFileSync(new URL('../web/index.html', import.meta.url), 'utf8'), /id="view-tv"[^]*|tv\.css/);
 });

@@ -274,6 +274,11 @@ function renderHome() {
   // No title and no status line: the card below says "locked / closed / all
   // off" better than a sentence repeating it, and the temperature is in the
   // climate row. `bits` is still computed for the document title.
+  // The TV remote (#tv) is a Home card, not a More entry (Devon, 2026-12-17). Same gate as Play on TV
+  // (the `media` surface: Devon and Vida, src/tv-routes.ts), so Vida sees it too.
+  const tvCard = (S.me?.surfaces || []).some((x) => x.name === 'media')
+    ? `<button class="climate glass tvcard" data-go="tv" type="button"><span class="chip">${svg('tv')}</span>
+      <span class="ct"><b>TV</b><s>Power, apps and remote</s></span>${svg('chevron_right')}</button>` : '';
   document.title = 'Casa — ' + bits.filter(Boolean).join(' · ');
   $('view-home').innerHTML = `
     <div class="house glass">
@@ -286,6 +291,7 @@ function renderHome() {
       <button class="hc lights" data-act="alloff" type="button">
         <span class="chip">${svg('lightbulb')}</span><b>All off</b><s>Lights</s></button>
     </div>
+    ${tvCard}
     ${climate ? `<section class="climate glass" data-thing="${esc(climate.entity_id)}">
       <span class="chip warm">${svg('thermostat')}</span>
       <span class="ct"><b>${now != null ? Math.round(now) : '—'}<i>°F</i></b>
@@ -458,6 +464,8 @@ function wire() {
     if (ev.target.closest('[data-back]')) return history.back();
     // A thing's own page is a different set of controls entirely.
     if (String(S.route).includes('/')) return thingClick(ev);
+    const tvc = ev.target.closest('[data-go="tv"]');
+    if (tvc) { show_('tv'); return; }
     const hc = ev.target.closest('[data-act]');
     if (hc) return houseAction(hc.dataset.act);
     // The climate card opens its page; its +/− steppers are handled above and
@@ -4111,12 +4119,10 @@ function imBadgePaint() {
   b.querySelector('.tabbadge')?.remove();
   b.insertAdjacentHTML('beforeend', imBadgeHtml(IMB.count, IMB.fault));
 }
-const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv', 'library', 'lab', 'docs']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'library', 'lab', 'docs']);
 const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
                     ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending'],
-                    // Same gate as Play on TV (the media surface): src/tv-routes.ts.
-                    ['tv', 'TV', 'tv', 'media', 'Power, apps and remote'],
                     // Lab (Devon, 2026-12-17) moved here from the tab bar; Kitchen took its slot. Same gate as before.
                     ['lab', 'Lab', 'monitoring', 'metrics', 'Metrics, docs and tools']];
 // Place alerts (Devon, 2026-12-03) live inside the Map tab: #map/alerts, opened
@@ -4137,7 +4143,7 @@ function renderTabs() {
     || (k === 'imessage' && imDesktop()));
   imBadgeSync();
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
-    `<button class="${k === S.view || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov, CL.agents)) : k === 'imessage' ? imBadgeHtml(IMB.count, IMB.fault) : ''}</button>`).join('');
+    `<button class="${k === S.view || (k === 'home' && S.view === 'tv') || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov, CL.agents)) : k === 'imessage' ? imBadgeHtml(IMB.count, IMB.fault) : ''}</button>`).join('');
   // ONE listener on the stable #tabs (renderTabs and sideUsagePaint rewrite its
   // children, so nothing is bound to them). The usage block is checked FIRST and
   // the tab test is `button[data-view]`: <body> carries data-view too (the

@@ -369,7 +369,7 @@ export function createTv({ host, api, go, now = Date.now, store = globalThis.loc
     root.onclick = (ev) => {
       const t = ev.target.closest('button');
       if (!t) return;
-      if (t.dataset.back !== undefined) return go('apps');
+      if (t.dataset.back !== undefined) return go('home');
       if (t.dataset.retry !== undefined) { S.statusErr = null; S.status = null; S.checking = false; paint(); return void refresh(); }
       if (t.dataset.retryJob !== undefined || t.dataset.retryNote !== undefined) return void S.retry?.();
       if (t.dataset.kb !== undefined) { S.kb = !S.kb; paint(); if (S.kb) el().querySelector('[data-text] input')?.focus?.(); return; }
