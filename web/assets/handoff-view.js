@@ -8,8 +8,8 @@
  *   handoffDocHtml     one handoff document.
  *   archivedHtml       the list's Archived filter.
  */
-import { svg } from './icons.js?v=99';
-import { esc } from './parts.js?v=99';
+import { svg } from './icons.js?v=100';
+import { esc } from './parts.js?v=100';
 
 const machineOf = (r) => r?.machine || r?.id || '';
 const short = (id) => String(id ?? '').slice(0, 8);

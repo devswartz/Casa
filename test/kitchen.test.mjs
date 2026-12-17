@@ -474,10 +474,11 @@ test('web: quantities, units, editor lines, week start', () => {
 test('web: wiring (More link, view, stylesheet, cache version)', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/kitchen-view\.js\?v=99'\)/);
-  assert.match(app, /\['kitchen', 'Kitchen', 'restaurant', 'kitchen'/);
+  assert.match(app, /import\('\.\/kitchen-view\.js\?v=100'\)/);
+  assert.match(app, /\['kitchen', 'Kitchen', 'restaurant'\]/, 'Kitchen is a primary tab');
+  assert.match(app, /\['lab', 'Lab', 'monitoring', 'metrics'/, 'Lab lives under More');
   assert.match(app, /S\.me\.kitchen === true/);
   assert.match(html, /<section id="view-kitchen" class="view panelui">/);
-  assert.match(html, /kitchen\.css\?v=99/);
+  assert.match(html, /kitchen\.css\?v=100/);
   assert.doesNotMatch(html, /\?v=9[234]\b/);
 });
