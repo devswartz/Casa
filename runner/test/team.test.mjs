@@ -1829,6 +1829,75 @@ test('disk guard: below the floor a new session and a new worker are refused ver
   } finally { h.r.stopHygiene(); for (const s of h.r.sessions.values()) s.close(); }
 });
 
+test('disk gate: a normal worker is refused and told a cleanup worker may start; a cleanup worker starts with no worktree or branch, cannot be merged; below the hard floor it is refused too', async () => {
+  let free = 50 * GiB;
+  const h = diskSetup(async () => ({ free, total: 200 * GiB }));
+  await h.r.startHygiene();
+  try {
+    await h.startManager();
+    free = 10 * GiB;
+    await h.r.diskTick();
+    // Normal block, and the message says what IS allowed.
+    const w = await h.call(MGR, 'start_worker', { task: 'write a.txt AAA', scope: { paths: ['a.txt'] } });
+    assert.match(w.error, /^disk low: 10\.0 GB free on .*, need 20\.0 GB; clean worktrees/);
+    assert.match(w.error, /A cleanup worker is still allowed: start_worker \{"purpose":"cleanup","task":"\.\.\."\}.*down to 2\.0 GB free/);
+    assert.equal([...h.r.team.nodes.values()].filter((n) => n.parent).length, 0);
+    // Cleanup above the floor: started, in a scratch dir under the worktree root, no worktree, no branch.
+    await until(() => h.r.live(MGR)?.status === 'idle');
+    const c = await h.call(MGR, 'start_worker', { purpose: 'cleanup', task: 'free disk space', title: 'cleanup' });
+    assert.equal(c.error, null, c.error);
+    assert.equal(c.data.purpose, 'cleanup');
+    assert.equal(c.data.branch, null);
+    assert.equal(c.data.worktree, null);
+    assert.match(c.data.cwd, /[\\/]\.cleanup[\\/][0-9a-f]{8}$/);
+    assert.ok(existsSync(c.data.cwd));
+    const brief = h.sdk.calls.queries.find((q) => q.options.sessionId === c.data.sid);
+    assert.ok(brief, 'launched');
+    const n = h.r.team.get(c.data.sid);
+    assert.equal(n.purpose, 'cleanup');
+    assert.equal(n.repo, null);
+    await until(() => h.sdk.calls.prompts.some((p) => JSON.stringify(p).includes('CLEANUP worker')), 4000, 'the brief');
+    const said = h.sdk.calls.prompts.map((p) => p?.message?.content?.map?.((c) => c.text).join('') ?? '').find((t) => t.includes('CLEANUP worker'));
+    assert.equal(brief.options.cwd, c.data.cwd, 'it runs in the scratch dir');
+    assert.match(said, /^\[casa: CLEANUP worker\].*NO git worktree and NO branch/);
+    assert.match(said, /never delete uncommitted, untracked or unmerged work/);
+    assert.match(said, /\n---\n\nfree disk space$/);
+    // It can never be merged.
+    await until(() => h.r.live(MGR)?.status === 'idle');
+    const m = await h.call(MGR, 'merge_worker', { id: c.data.id });
+    assert.match(m.error, /cleanup worker: it has no branch and is never merged/);
+    // Only "cleanup" is a purpose; a cleanup worker is never a manager.
+    assert.match((await h.call(MGR, 'start_worker', { purpose: 'cleanup', role: 'manager', task: 'x' })).error, /plain worker/);
+    // Below the hard floor: refused with the reason.
+    free = 1.5 * GiB;
+    await h.r.diskTick();
+    const low = await h.call(MGR, 'start_worker', { purpose: 'cleanup', task: 'free disk space' });
+    assert.match(low.error, /disk too low even for a cleanup worker: 1\.5 GB free on .*, hard floor 2\.0 GB/);
+    const plain = await h.call(MGR, 'start_worker', { task: 'write a.txt AAA', scope: { paths: ['a.txt'] } });
+    assert.match(plain.error, /below the 2\.0 GB hard floor even a cleanup worker is refused/);
+    assert.doesNotMatch(plain.error, /is still allowed/);
+  } finally { h.r.stopHygiene(); for (const s of h.r.sessions.values()) s.close(); }
+});
+
+test('disk gate: the floor is configurable (CASA_RUNNER_CLEANUP_MIN_FREE_GB); the hello carries the alert once per trip', async () => {
+  let free = 50 * GiB;
+  const h = setup({ parentEnv: { PATH: process.env.PATH, HOME: tmpdir(), CASA_RUNNER_CLEANUP_MIN_FREE_GB: '5' }, runnerOpts: { measureDisk: async () => ({ free, total: 200 * GiB }), janitorDelayMs: 3_600_000, aggressiveGapMs: 3_600_000, diskAlertFile: null } });
+  await h.r.startHygiene();
+  try {
+    await h.startManager();
+    assert.equal(h.r.hello().disk.alert, null);
+    free = 4 * GiB;
+    await h.r.diskTick();
+    const a = h.r.hello().disk.alert;
+    assert.equal(a.level, 'gate');
+    assert.match(a.text, /4\.0 GB free .*cleanup worker can still be started .*down to 5\.0 GB/);
+    const c = await h.call(MGR, 'start_worker', { purpose: 'cleanup', task: 'free disk space' });
+    assert.match(c.error, /hard floor 5\.0 GB/);
+    await h.r.diskTick();
+    assert.equal(h.r.hello().disk.alert.id, a.id, 'same trip, same alert');
+  } finally { h.r.stopHygiene(); for (const s of h.r.sessions.values()) s.close(); }
+});
+
 test('disk guard: a failed measurement warns visibly (log, hello, the new worker\'s warnings) and does not refuse', async () => {
   const logs = [];
   const h = diskSetup(async () => { throw new Error('statfs: EPERM'); }, { log: (m) => logs.push(m) });

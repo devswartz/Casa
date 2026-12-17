@@ -1195,7 +1195,7 @@ export class Team {
     if (old.branch && old.repo && this.o.wt?.ahead) commits = await this.o.wt.ahead(old.repo, old.target ?? old.base, old.branch).catch(() => null);
     if (wt && this.o.wt?.dirtyAll) dirty = await this.o.wt.dirtyAll(wt).catch(() => null);
     const n = {
-      sid, parent: old.parent, root: old.root, depth: old.depth, role: old.role, project: old.project, cwd: old.cwd,
+      sid, parent: old.parent, root: old.root, depth: old.depth, role: old.role, ...(old.purpose ? { purpose: old.purpose } : {}), project: old.project, cwd: old.cwd,
       repo: old.repo ?? null, sub: old.sub ?? '', checkout: old.checkout ?? null, branch: old.branch ?? null, base: old.base ?? null, worktree: old.worktree ?? null,
       lockCwd: old.lockCwd ?? null, target: old.target ?? null, targetCheckout: old.targetCheckout ?? null,
       scope: old.scope, task: old.task, title: old.title, model: old.model, modelReason: old.modelReason ?? null, budget: old.budget,
@@ -1697,8 +1697,15 @@ export class Team {
     // The runner is draining for an update (op drain): no new workers; the ones running carry on.
     const drain = this.o.draining?.();
     if (drain) throw new Error(drain);
+    // purpose "cleanup": a worker that frees disk space. Exempt from the disk
+    // gate down to a hard floor, runs in a scratch dir with no worktree and no
+    // branch (so it can never be merged), one per team even above the cap.
+    const purpose = a.purpose ?? null;
+    if (purpose != null && purpose !== 'cleanup') throw new Error(`purpose must be "cleanup" or absent, not ${purpose}`);
+    const cleanup = purpose === 'cleanup';
+    if (cleanup && a.role && a.role !== 'worker') throw new Error('a cleanup worker is a plain worker: leave role out');
     // The disk guard (src/hygiene.mjs): below the floor, no new worker; an unmeasured disk is a warning, never a silent pass.
-    const disk = this.o.diskCheck ? await this.o.diskCheck() : null;
+    const disk = this.o.diskCheck ? await this.o.diskCheck({ cleanup }) : null;
     if (disk?.refuse) throw new Error(disk.refuse);
     const role = a.role ?? 'worker';
     if (!['worker', 'manager', 'deploy'].includes(role)) throw new Error(`role must be worker, manager or deploy, not ${role}`);
@@ -1709,7 +1716,8 @@ export class Team {
     const active = this.activeInTree(caller.root);
     // The tiered cap (src/projects.mjs workerCaps): up to selfMax freely, above it only under Devon's unexpired approval.
     const caps = workerCaps(L, this.now());
-    if (active.length >= caps.cap) {
+    const cleanupOverCap = cleanup && active.length >= caps.cap && !active.some((w) => w.purpose === 'cleanup');
+    if (active.length >= caps.cap && !cleanupOverCap) {
       const lapsed = caps.expired ? ` Devon's approval for ${caps.expired.ceiling} ended at ${new Date(caps.expired.until).toISOString().slice(11, 16)} UTC.` : '';
       const ask = caps.cap >= Math.max(...APPROVAL_CEILINGS) ? ''
         : caller.parent ? ' Only the top manager can ask Devon for more (request_more_workers): ask your manager if this team really needs more.'
@@ -1753,11 +1761,25 @@ export class Team {
     const title = clipText(a.title || task.split(/\r?\n/)[0], 80);
     const warnings = [...notes, ...collapseHints(this.overlapHints(scope, caller.repo ?? caller.path ?? caller.cwd, [caller, ...this.ancestors(caller)]))];
     if (disk?.warn) warnings.push(disk.warn);
+    if (cleanupOverCap) warnings.push(`started above the team cap (${active.length} active, cap ${caps.cap}) because it is a cleanup worker (one at a time)`);
     let worktree = null;
     let branch = null;
     let base = null;
     let cwd = caller.path ?? caller.cwd;
-    if (caller.repo) {
+    let brief = task;
+    if (cleanup) {
+      // A tiny scratch dir: creating a worktree could itself need the space that is missing.
+      const root = this.o.cleanupRoot?.() ?? null;
+      if (root) {
+        cwd = join(root, id);
+        try { await mkdir(cwd, { recursive: true }); } catch (e) { throw new Error(`the cleanup worker's scratch dir ${cwd} could not be made: ${e.message}`); }
+      }
+      const hint = this.o.diskHint?.() ?? null;
+      brief = `[casa: CLEANUP worker] Your job is to free disk space on this machine (see the task below). You run in ${root ? 'a scratch directory' : 'the project directory'} with NO git worktree and NO branch: nothing you do can be merged, so do not commit anything. ` +
+        `Rules: never delete uncommitted, untracked or unmerged work (check git status, and that a branch is merged or pushed, before removing anything); never touch a main checkout's files; ` +
+        `prefer deleting build outputs git ignores (node_modules, target, dist, .next, bin/obj beside a .NET project) and \`git worktree remove\` (never --force) of clean, merged or pushed worktrees of FINISHED workers; leave a worktree a live worker uses alone. ` +
+        `Report what you removed and how much space it freed.${caller.repo ? ` Project repository: ${caller.repo}.` : ''}${hint ? `\n\n${hint}` : ''}\n\n---\n\n${task}`;
+    } else if (caller.repo) {
       const fromBranch = caller.branch;
       if (!fromBranch) throw new Error(`${caller.checkout} is on a detached HEAD; there is no branch to start a worker from or merge into`);
       const w = await this.o.wt.create({ top: caller.repo, project: caller.project, id, task: title, fromBranch });
@@ -1774,7 +1796,8 @@ export class Team {
     }
     const n = {
       sid, parent: caller.sid, root: caller.root, depth, role, project: caller.project, cwd,
-      repo: caller.repo, sub: caller.sub ?? '', checkout: worktree, branch, base, worktree, lockCwd: caller.repo ? null : cwd,
+      ...(cleanup ? { purpose: 'cleanup' } : {}),
+      repo: cleanup ? null : caller.repo, sub: cleanup ? '' : caller.sub ?? '', checkout: worktree, branch, base, worktree, lockCwd: caller.repo && !cleanup ? null : cwd,
       target: caller.branch ?? null, targetCheckout: caller.checkout ?? null,
       scope, task, title, model, modelReason: clipText(a.model_reason ?? '', 300) || null, budget,
       account: acct.account, accountReason: acct.reason ? clipText(acct.reason, 300) : null,
@@ -1791,14 +1814,14 @@ export class Team {
     });
     this.armBudget(n);
     try {
-      this.o.launch(n, [{ type: 'text', text: task }], { resume: false, account: n.account });
+      this.o.launch(n, [{ type: 'text', text: brief }], { resume: false, account: n.account });
     } catch (e) {
       this.setState(n, 'failed', `did not start: ${e.message}`);
       throw new Error(`the worker did not start: ${e.message}`);
     }
-    this.o.emit(caller.sid, { k: 'note', text: `Started ${role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
+    this.o.emit(caller.sid, { k: 'note', text: `Started ${cleanup ? 'cleanup worker' : role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
     if (active.length + 1 > caps.soft) warnings.push(`${active.length + 1} workers are now active, above the normal ${caps.soft} (cap ${caps.cap}${caps.approval ? `, Devon's approval until ${new Date(caps.approval.until).toISOString().slice(11, 16)} UTC` : ''}): fine while the work really runs in parallel`);
-    return { id, sid, branch, worktree, base, scope, model, budget, account: n.account, account_reason: n.accountReason, warnings };
+    return { id, sid, ...(cleanup ? { purpose: 'cleanup', cwd } : {}), branch, worktree, base, scope, model, budget, account: n.account, account_reason: n.accountReason, warnings };
   }
 
   /** stop_worker / Devon's Stop / a blown budget. Children first. */
@@ -1954,6 +1977,7 @@ export class Team {
 
   async merge(caller, n) {
     if (n.parent !== caller.sid) throw new Error(`${n.sid.slice(0, 8)} is not your worker`);
+    if (n.purpose === 'cleanup') throw new Error(`${n.sid.slice(0, 8)} is a cleanup worker: it has no branch and is never merged`);
     if (!n.branch) throw new Error('this worker has no branch (not a git project): its changes are already in the shared directory');
     if (n.state === 'merged') throw new Error('already merged');
     if (ACTIVE.has(n.state)) throw new Error(`${n.sid.slice(0, 8)} is still ${n.state}; wait for its report (or stop it) before merging`);
@@ -1988,7 +2012,7 @@ export class Team {
     const s = this.o.live(n.sid);
     const idle = n.lastTs ? this.now() - n.lastTs : null;
     return {
-      id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, title: n.title, state: n.state, detail: n.detail ?? null,
+      id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, ...(n.purpose ? { purpose: n.purpose } : {}), title: n.title, state: n.state, detail: n.detail ?? null,
       process: s ? s.status : 'closed', model: n.model, model_reason: n.modelReason, scope: n.scope, branch: n.branch,
       account: n.account ?? null, account_reason: n.accountReason ?? null,
       context_tokens: n.ctx, compactions: n.compactions ?? 0, cache: idle == null ? null : idle < CACHE_WARM_MS ? 'warm' : 'cold',
@@ -2172,6 +2196,7 @@ export class Team {
           scope: z.object({ paths: z.array(z.string()) }).optional().describe('Repo-relative files/directories this worker may change; "." (default) = everything'),
           budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Optional time/usage budget'),
           role: z.enum(['worker', 'manager', 'deploy']).optional().describe('"manager" = it gets these tools for its own sub-workers; "deploy" = a deploy task'),
+          purpose: z.enum(['cleanup']).optional().describe('"cleanup" = a worker that frees disk space: allowed while the disk gate refuses other starts (down to a hard floor), runs with no worktree or branch, cannot be merged; one at a time, even above the team cap'),
           again: z.boolean().optional().describe('Retry your last refused start_worker call (casa kept it); fields given replace its own'),
         },
         wrap(async (a) => updates(await this.startWorker(self(), a))),

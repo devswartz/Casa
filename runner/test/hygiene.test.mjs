@@ -7,10 +7,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  DiskGuard, GB, Janitor, buildOutputs, dirSize, fmtGB, janitorMode, measureFree, releaseWorktree,
+  CLEANUP_DIR, DiskGuard, GB, Janitor, buildOutputs, dirSize, fmtGB, hygieneTiming, janitorMode, measureFree, releaseWorktree, sweepTmp,
 } from '../src/hygiene.mjs';
+import { tmpDir } from '../../test/tmp.mjs';
 import { samePath, WorktreeLocks } from '../src/worktree.mjs';
 import { git, makeRepo } from './git-repo.mjs';
 
@@ -149,6 +151,10 @@ function janitor(f, nodes, { live = [], liveDirs = [], mode = 'on', locks } = {}
   });
   return { j, released };
 }
+const setAge = (dir, ms) => {
+  const gd = git(dir, 'rev-parse', '--absolute-git-dir');
+  for (const p of [dir, join(gd, 'index'), join(gd, 'HEAD'), join(gd, 'logs', 'HEAD')]) { try { utimesSync(p, ms / 1000, ms / 1000); } catch { /* absent */ } }
+};
 const age = (dir) => {
   const gd = git(dir, 'rev-parse', '--absolute-git-dir');
   for (const p of [dir, join(gd, 'index'), join(gd, 'HEAD'), join(gd, 'logs', 'HEAD')]) { try { utimesSync(p, OLD / 1000, OLD / 1000); } catch { /* absent */ } }
@@ -180,7 +186,7 @@ test('janitor: finished+pushed released, live session skipped, recent skipped un
   assert.equal(by.live0001.action, 'skipped');
   assert.match(by.live0001.why, /session open/);
   assert.equal(by.rcnt0001.action, 'skipped');
-  assert.match(by.rcnt0001.why, /last 24 h/);
+  assert.match(by.rcnt0001.why, /touched in the last 30 min/);
   assert.ok(existsSync(join(recent.path, 'target/x')));
   assert.equal(by.orph0001.action, 'skipped');
   assert.match(by.orph0001.why, /orphan/);
@@ -256,9 +262,9 @@ test('measureFree: statfs, then the platform fallback, then a thrown reason', as
   const real = await measureFree(process.cwd());
   assert.ok(real.total > 0 && real.free >= 0);
   const df = await measureFree('/tmp', { statfsFn: async () => { throw Object.assign(new Error('x'), { code: 'ENOSYS' }); }, platform: 'linux', exec: async () => ({ code: 0, stdout: 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 1000 400 600 40% /\n', stderr: '' }) });
-  assert.deepEqual(df, { free: 600 * 1024, total: 1000 * 1024, how: 'df' });
+  assert.deepEqual(df, { free: 600 * 1024, total: 1000 * 1024, reserved: 0, how: 'df' });
   const ps = await measureFree('C:\\x', { statfsFn: async () => { throw new Error('nope'); }, platform: 'win32', exec: async () => ({ code: 0, stdout: '123 456\r\n', stderr: '' }) });
-  assert.deepEqual(ps, { free: 123, total: 456, how: 'powershell' });
+  assert.deepEqual(ps, { free: 123, total: 456, reserved: 0, how: 'powershell' });
   await assert.rejects(measureFree('/tmp', { statfsFn: async () => { throw Object.assign(new Error('x'), { code: 'EIO' }); }, platform: 'linux', exec: async () => ({ code: 127, stdout: '', stderr: 'df: not found' }) }), /could not measure free space .*statfs: EIO; df: df: not found/);
 });
 
@@ -313,4 +319,216 @@ test('janitor grace (Work PC 2026-12-09): never, aggressive or not, a worktree a
   const s4 = await j.run({ reason: 'disk low', aggressive: true });
   assert.equal(s4.items[0].action, 'removed', JSON.stringify(s4.items));
   assert.deepEqual(released, ['grce0001-x']);
+});
+
+// ------------------------------------------- disk gate: cleanup and alerts ---
+
+test('disk gate: normal start blocked below need; cleanup allowed above the hard floor; refused below it; env floor', async () => {
+  let free = 50 * GB;
+  const g = new DiskGuard({ paths: ['/x'], measure: async () => ({ free, total: 200 * GB }), env: {} });
+  await g.check();
+  assert.equal(g.refusal(), null);
+  assert.equal(g.refusal({ cleanup: true }), null);
+  free = 10 * GB;
+  await g.check();
+  assert.match(g.refusal(), /^disk low: 10\.0 GB free on \/x, need 20\.0 GB; clean worktrees/);
+  assert.match(g.refusal(), /A cleanup worker is still allowed: start_worker \{"purpose":"cleanup"/);
+  assert.equal(g.refusal({ cleanup: true }), null, 'cleanup allowed above the floor');
+  free = 2.5 * GB;
+  await g.check();
+  assert.equal(g.view.state, 'critical');
+  assert.equal(g.refusal({ cleanup: true }), null, 'critical but above 2 GB: cleanup still allowed');
+  free = 1.9 * GB;
+  await g.check();
+  assert.match(g.refusal({ cleanup: true }), /^disk too low even for a cleanup worker: 1\.9 GB free on \/x, hard floor 2\.0 GB/);
+  assert.match(g.refusal(), /below the 2\.0 GB hard floor even a cleanup worker is refused/);
+  const e = new DiskGuard({ paths: ['/x'], measure: async () => ({ free: 4 * GB, total: 200 * GB }), env: { CASA_RUNNER_CLEANUP_MIN_FREE_GB: '5' } });
+  await e.check();
+  assert.match(e.refusal({ cleanup: true }), /hard floor 5\.0 GB/);
+});
+
+test('disk alerts: early warning and gate each fire once per trip, re-arm only after recovering, survive a restart', async () => {
+  let free = 50 * GB;
+  const state = join(tmpDir('casa-diskalert-'), 'disk-alert.json');
+  const mk = () => new DiskGuard({ paths: ['/x'], measure: async () => ({ free, total: 200 * GB }), env: {}, statePath: state });
+  let g = mk();
+  await g.check();
+  assert.equal(g.alert(), null);
+  assert.equal(g.view.volumes[0].soft, 30 * GB, 'soft = max(30 GB, 1.5 x 20 GB)');
+  free = 28 * GB;
+  await g.check();
+  const w = g.alert();
+  assert.equal(w.level, 'warn');
+  assert.match(w.text, /^Disk filling: 28\.0 GB free on \/x\. Below 20\.0 GB new sessions and workers stop/);
+  await g.check(); await g.check();
+  assert.equal(g.alert().id, w.id, 'no new alert while the trip lasts');
+  free = 19 * GB;
+  await g.check();
+  const gate = g.alert();
+  assert.equal(gate.level, 'gate');
+  assert.notEqual(gate.id, w.id);
+  assert.match(gate.text, /a cleanup worker can still be started/);
+  // A restart: the same open trips, no new ids (casa would not push again).
+  g = mk();
+  await g.check();
+  assert.equal(g.alert().id, gate.id);
+  // Hovering just above the gate does not re-arm it (1 GB hysteresis).
+  free = 20.5 * GB;
+  await g.check();
+  assert.equal(g.alert().id, gate.id);
+  free = 19 * GB;
+  await g.check();
+  assert.equal(g.alert().id, gate.id, 'no second push for a flap');
+  // Recovered past the gate: the warning trip (still open) is what shows.
+  free = 22 * GB;
+  await g.check();
+  assert.equal(g.alert().id, w.id);
+  // Fully recovered: re-armed; a new trip is a new alert.
+  free = 40 * GB;
+  await g.check();
+  assert.equal(g.alert(), null);
+  free = 19 * GB;
+  await g.check();
+  assert.equal(g.alert().level, 'gate');
+  assert.notEqual(g.alert().id, gate.id);
+  // An unmeasured disk never re-arms (nor trips).
+  const u = new DiskGuard({ paths: ['/x'], measure: async () => { throw new Error('EIO'); }, env: {}, statePath: state });
+  await u.check();
+  assert.equal(u.alert().level, 'gate');
+});
+
+test('disk measurement: free is what this user can write (df Avail, GiB); root-reserved space and the time are in the message', async () => {
+  // CT105 2026-12-16: a worker read ~29 GB with another tool while the runner said 19.3 GB; statfs bavail vs bfree (5% reserved for root) and GiB vs GB.
+  const statfsFn = async () => ({ bsize: 4096, blocks: 30_882_854, bfree: 6_956_408, bavail: 5_583_941 });
+  const m = await measureFree('/', { statfsFn });
+  assert.equal(m.how, 'statfs');
+  assert.equal(m.free, 5_583_941 * 4096);
+  assert.equal(m.reserved, (6_956_408 - 5_583_941) * 4096);
+  assert.equal(fmtGB(m.free), '21.3 GB');
+  const g = new DiskGuard({ paths: ['/'], measure: () => measureFree('/', { statfsFn }), env: { CASA_RUNNER_MIN_FREE_GB: '25' }, now: () => Date.UTC(2026, 11, 16, 12, 3) });
+  await g.check();
+  const r = g.refusal();
+  assert.match(r, /^disk low: 21\.3 GB free on \/, need 25\.0 GB; clean worktrees \[free = available to this runner's user, as df -h "Avail" \(1 GB = 1024\^3 bytes\); 5\.2 GB more on \/ is reserved for root and not counted; measured 12:03Z\]/);
+  // df -Pk: size - used - avail is the reserve.
+  const df = await measureFree('/', { statfsFn: async () => { throw new Error('x'); }, platform: 'linux', exec: async () => ({ code: 0, stdout: 'F 1024-blocks Used Available Capacity Mounted\n/dev/x 1000 300 600 34% /\n', stderr: '' }) });
+  assert.equal(df.reserved, 100 * 1024);
+});
+
+// --------------------------------------------- housekeeping: reaping rules ---
+
+test('reaping: a finished worker merged into main and clean is released after 30 min (not 24 h); a recent one is not', async () => {
+  const f = await fixture('mrgd0001');
+  git(f.repo, 'merge', '-q', '--ff-only', f.w.branch);
+  const node = { sid: 'mrgd0001-x', state: 'done', worktree: f.w.path, branch: f.w.branch, target: 'main', repo: f.repo, updated: Date.now() - 5 * 60_000, lastTs: Date.now() - 5 * 60_000 };
+  const { j, released } = janitor(f, [node]);
+  const s1 = await j.run();
+  assert.equal(s1.items[0].action, 'skipped');
+  assert.match(s1.items[0].why, /touched in the last 30 min/);
+  node.updated = node.lastTs = Date.now() - 40 * 60_000;
+  setAge(f.w.path, Date.now() - 40 * 60_000);
+  const s2 = await j.run();
+  assert.equal(s2.items[0].action, 'removed', JSON.stringify(s2.items));
+  assert.equal(existsSync(f.w.path), false);
+  assert.deepEqual(released, ['mrgd0001-x']);
+});
+
+test('reaping safety: a finished worker that is DIRTY or UNMERGED is never removed; its build outputs go only after 6 h', async () => {
+  const f = await fixture('unmg0001');
+  const dirty = await f.wt.create({ top: f.repo, project: 'proj', id: 'drty0001', task: 'dirty', fromBranch: 'main' });
+  git(f.repo, 'push', '-q', 'origin', dirty.branch);
+  put(dirty.path, 'notes.txt', 'uncommitted work');
+  put(dirty.path, 'a.txt', 'edited\n');
+  put(dirty.path, 'node_modules/x/i.js', 'N'.repeat(5000));
+  const t1h = Date.now() - 3_600_000;
+  const nodes = [
+    { sid: 'unmg0001-x', state: 'done', worktree: f.w.path, branch: f.w.branch, target: 'main', repo: f.repo, updated: t1h, lastTs: t1h },
+    { sid: 'drty0001-x', state: 'stopped', worktree: dirty.path, branch: dirty.branch, target: 'main', repo: f.repo, updated: t1h, lastTs: t1h },
+  ];
+  for (const d of [f.w.path, dirty.path]) setAge(d, t1h);
+  const { j, released } = janitor(f, nodes);
+  const s1 = await j.run();
+  const by1 = Object.fromEntries(s1.items.map((i) => [i.dir.split(/[\\/]/).at(-1), i]));
+  assert.equal(by1.unmg0001.action, 'kept');
+  assert.match(by1.unmg0001.why, /unpushed/);
+  assert.match(by1.unmg0001.text, /build outputs left for now/);
+  assert.equal(by1.drty0001.action, 'kept');
+  assert.match(by1.drty0001.why, /dirty/);
+  assert.ok(existsSync(join(f.w.path, 'target/debug/big.bin')), 'build outputs kept before 6 h');
+  assert.ok(existsSync(join(dirty.path, 'node_modules/x/i.js')));
+  // 7 h later: build outputs go; source, edits, untracked files, commits and branches stay.
+  const t7h = Date.now() - 7 * 3_600_000;
+  for (const n of nodes) n.updated = n.lastTs = t7h;
+  for (const d of [f.w.path, dirty.path]) setAge(d, t7h);
+  const s2 = await j.run();
+  const by2 = Object.fromEntries(s2.items.map((i) => [i.dir.split(/[\\/]/).at(-1), i]));
+  assert.equal(by2.unmg0001.action, 'cleaned');
+  assert.equal(by2.drty0001.action, 'cleaned');
+  assert.equal(existsSync(join(f.w.path, 'target')), false);
+  assert.equal(existsSync(join(dirty.path, 'node_modules')), false);
+  assert.ok(existsSync(join(f.w.path, 'src/a.rs')));
+  assert.ok(existsSync(join(f.w.path, '.env')), 'ignored non-build files stay');
+  assert.equal(readFileSync(join(dirty.path, 'notes.txt'), 'utf8'), 'uncommitted work');
+  assert.equal(readFileSync(join(dirty.path, 'a.txt'), 'utf8'), 'edited\n');
+  assert.equal(git(f.repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${f.w.branch}`).length, 40, 'unmerged branch kept');
+  // Even aggressive (disk low) never removes them.
+  const s3 = await j.run({ aggressive: true, reason: 'disk low' });
+  for (const i of s3.items) assert.notEqual(i.action, 'removed', JSON.stringify(i));
+  assert.ok(existsSync(f.w.path) && existsSync(dirty.path));
+  assert.deepEqual(released, []);
+});
+
+test('reaping safety: orphans (no worker owns them) are removed only clean AND merged/pushed; dirty or unmerged ones are reported, untouched', async () => {
+  const f = await fixture('orun0001'); // unmerged orphan
+  const merged = await f.wt.create({ top: f.repo, project: 'proj', id: 'ormg0001', task: 'm', fromBranch: 'main' });
+  commitIn(merged.path, 'm.txt', 'm', 'merged work');
+  git(f.repo, 'merge', '-q', '--ff-only', merged.branch);
+  const dirty = await f.wt.create({ top: f.repo, project: 'proj', id: 'ordt0001', task: 'd', fromBranch: 'main' });
+  put(dirty.path, 'wip.txt', 'wip');
+  put(dirty.path, 'node_modules/x', 'X'.repeat(4000));
+  for (const d of [f.w.path, merged.path, dirty.path]) age(d);
+  const { j } = janitor(f, []);
+  const s = await j.run();
+  const by = Object.fromEntries(s.items.map((i) => [i.dir.split(/[\\/]/).at(-1), i]));
+  assert.equal(by.ormg0001.action, 'removed');
+  assert.equal(existsSync(merged.path), false);
+  assert.equal(by.orun0001.action, 'skipped');
+  assert.match(by.orun0001.why, /orphan, left alone: unmerged/);
+  assert.equal(by.ordt0001.action, 'skipped');
+  assert.match(by.ordt0001.why, /orphan, left alone: dirty/);
+  assert.ok(existsSync(join(f.w.path, 'target/debug/big.bin')), 'an unmerged orphan is not even build-cleaned');
+  assert.ok(existsSync(join(dirty.path, 'wip.txt')) && existsSync(join(dirty.path, 'node_modules/x')));
+  const v = j.view();
+  assert.deepEqual(v.last.orphans.map((o) => o.dir.split(/[\\/]/).at(-1)).sort(), ['ordt0001', 'orun0001']);
+  assert.ok(v.top.length >= 2 && v.top[0].bytes >= v.top[1].bytes, 'biggest worktrees, largest first');
+  assert.match(j.hint(), /Biggest worker worktrees[\s\S]*orun0001\s+\(orphan, stale\)[\s\S]*Orphans the janitor leaves alone/);
+});
+
+test('housekeeping: the runner sweeps only its own old temp entries; cleanup scratch dirs go when their worker is finished', async () => {
+  const dir = tmpDir('casa-tmpsweep-');
+  const old = Date.now() - 7 * 3_600_000;
+  for (const n of ['casa-init-old', 'casa-init-new', 'casa-wt-other', 'someone-else']) { mkdirSync(join(dir, n)); writeFileSync(join(dir, n, 'f'), 'x'.repeat(1000)); }
+  for (const n of ['casa-init-old', 'casa-wt-other', 'someone-else']) utimesSync(join(dir, n), old / 1000, old / 1000);
+  const r = await sweepTmp({ dir, prefixes: hygieneTiming({}).tmpPrefixes, maxAgeMs: 6 * 3_600_000 });
+  assert.equal(r.removed, 1);
+  assert.equal(existsSync(join(dir, 'casa-init-old')), false);
+  for (const n of ['casa-init-new', 'casa-wt-other', 'someone-else']) assert.ok(existsSync(join(dir, n)), n);
+  // Extra prefixes only by env; paths and too-short prefixes are ignored.
+  assert.deepEqual(hygieneTiming({ CASA_RUNNER_TMP_PREFIXES: 'casa-wt-, /etc, ab' }).tmpPrefixes, ['casa-init-', 'casa-wt-']);
+  assert.equal(hygieneTiming({}).everyMs, 3_600_000);
+  assert.equal(hygieneTiming({ CASA_RUNNER_BUILD_CLEAN_HOURS: '2', CASA_RUNNER_RELEASE_AFTER_MIN: '10' }).buildCleanAfterMs, 2 * 3_600_000);
+  const warns = [];
+  assert.equal(hygieneTiming({ CASA_RUNNER_JANITOR_EVERY_MIN: 'soon' }, (m) => warns.push(m)).everyMs, 3_600_000);
+  assert.match(warns[0], /CASA_RUNNER_JANITOR_EVERY_MIN=soon is not/);
+  // Scratch dirs under <root>/.cleanup: a finished worker's goes, a working one's stays; the scan never treats .cleanup as a project.
+  const f = await fixture('scr00001');
+  const root = join(f.base, 'worktrees');
+  const done = join(root, CLEANUP_DIR, 'aaaa0001');
+  const busy = join(root, CLEANUP_DIR, 'bbbb0001');
+  for (const d of [done, busy]) { mkdirSync(d, { recursive: true }); utimesSync(d, old / 1000, old / 1000); }
+  const nodes = [{ sid: 'aaaa0001-x', state: 'done', cwd: done, updated: old }, { sid: 'bbbb0001-x', state: 'working', cwd: busy, updated: old }];
+  const { j } = janitor(f, nodes);
+  const s = await j.run();
+  assert.equal(existsSync(done), false);
+  assert.ok(existsSync(busy));
+  assert.ok(!s.items.some((i) => i.dir.includes(CLEANUP_DIR)));
 });

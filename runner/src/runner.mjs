@@ -18,7 +18,7 @@ import { APPROVAL_CEILINGS, APPROVAL_MS, addProject, applyLimits, checkLimits, c
 import { listDirs, makeDir } from './browse.mjs';
 import { ACTIVE, DEFAULT_MANAGER_MODEL, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
 import { Worktrees, slug as wtSlug } from './worktree.mjs';
-import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, DiskGuard, FINISHED, JANITOR_EVERY_MS, JANITOR_START_DELAY_MS, Janitor, fmtGB, janitorMode, releaseWorktree } from './hygiene.mjs';
+import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, CLEANUP_DIR, DiskGuard, FINISHED, JANITOR_START_DELAY_MS, Janitor, fmtGB, hygieneTiming, janitorMode, releaseWorktree } from './hygiene.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { HeavyGuard, HeavySlots, heavyConfig } from './heavy.mjs';
 import { LoadMonitor } from './load.mjs';
@@ -404,11 +404,19 @@ export class Runner {
     this.worktreeRoot ??= root;
     const dataDir = this.o.configPath ? dirname(this.o.configPath) : this.c.teamStateFile ? dirname(String(this.c.teamStateFile)) : null;
     this.hygieneMode = janitorMode(this.o.parentEnv, this.c, (m) => this.log(`WARNING ${m}`));
-    this.disk = new DiskGuard({ paths: [root, dataDir].filter(Boolean), env: this.o.parentEnv, config: this.c, log: this.log, measure: this.o.measureDisk, platform: this.o.platform });
+    this.disk = new DiskGuard({
+      paths: [root, dataDir].filter(Boolean), env: this.o.parentEnv, config: this.c, log: this.log, measure: this.o.measureDisk, platform: this.o.platform,
+      // Which disk alerts were already raised (once per trip, also across restarts).
+      statePath: this.o.diskAlertFile !== undefined ? this.o.diskAlertFile : dataDir ? join(dataDir, 'disk-alert.json') : null,
+    });
+    this.hygieneTiming = hygieneTiming(this.o.parentEnv, (m) => this.log(`WARNING ${m}`));
     const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) });
     this.hygieneWt = wt;
     this.janitor = new Janitor({
-      root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, recentMs: this.o.janitorRecentMs, graceMs: this.o.janitorGraceMs,
+      root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, graceMs: this.o.janitorGraceMs,
+      releaseAfterMs: this.o.janitorRecentMs ?? this.hygieneTiming.releaseAfterMs, buildCleanAfterMs: this.hygieneTiming.buildCleanAfterMs,
+      // The runner's own temp entries in the shared temp dir (never anyone else's).
+      tmpDir: this.o.tmpDir !== undefined ? this.o.tmpDir : tmpdir(), tmpPrefixes: this.hygieneTiming.tmpPrefixes, tmpMaxAgeMs: this.hygieneTiming.tmpMaxAgeMs,
       // The team's per-worktree locks: a janitor release and a worker's launch never overlap.
       locks: this.team?.locks,
       nodes: () => (this.team ? [...this.team.nodes.values()] : []),
@@ -422,7 +430,7 @@ export class Runner {
     this.lastAggressive = 0;
   }
 
-  /** Measure now and every DISK_TICK_MS; the janitor at start (after a delay) and daily. */
+  /** Measure now and every DISK_TICK_MS; the janitor at start (after a delay) and every hour (CASA_RUNNER_JANITOR_EVERY_MIN). */
   async startHygiene() {
     this.hygieneOn = true;
     await this.diskTick();
@@ -430,7 +438,7 @@ export class Runner {
     this.diskTimer.unref?.();
     this.janitorTimer = setTimeout(() => {
       this.runJanitor('runner start');
-      this.janitorTimer = setInterval(() => this.runJanitor('daily'), JANITOR_EVERY_MS);
+      this.janitorTimer = setInterval(() => this.runJanitor('periodic'), this.hygieneTiming.everyMs);
       this.janitorTimer.unref?.();
     }, this.o.janitorDelayMs ?? JANITOR_START_DELAY_MS);
     this.janitorTimer.unref?.();
@@ -468,11 +476,14 @@ export class Runner {
       .catch((e) => { this.log(`janitor failed: ${e?.stack ?? e}`); return null; });
   }
 
-  /** The disk guard before a NEW session or worker: { refuse, warn }. */
-  async diskCheck() {
+  /**
+   * The disk guard before a NEW session or worker: { refuse, warn }.
+   * `cleanup`: a cleanup worker, refused only below the hard floor.
+   */
+  async diskCheck({ cleanup = false } = {}) {
     if (this.hygieneOn && (!this.disk.view || Date.now() - this.disk.view.at > 60_000)) await this.diskTick();
-    const refuse = this.disk.refusal();
-    if (refuse && this.hygieneMode !== 'off' && Date.now() - this.lastAggressive > (this.o.aggressiveGapMs ?? AGGRESSIVE_GAP_MS)) {
+    const refuse = this.disk.refusal({ cleanup });
+    if ((refuse || (cleanup && this.disk.refusal())) && this.hygieneMode !== 'off' && Date.now() - this.lastAggressive > (this.o.aggressiveGapMs ?? AGGRESSIVE_GAP_MS)) {
       this.lastAggressive = Date.now();
       this.runJanitor('disk low (a start was refused)', true).then(() => this.disk.check()).then(() => this.sendDisk()).catch(() => {});
     }
@@ -490,7 +501,12 @@ export class Runner {
   diskView() {
     const v = this.disk.view;
     if (!v) return null;
-    return { at: v.at, state: v.state, critical: v.critical, warning: v.warning, refusal: this.disk.refusal(), volumes: v.volumes.map(({ volume, free, total, need, state, error }) => ({ volume, free, total, need, state, error })) };
+    return {
+      at: v.at, state: v.state, critical: v.critical, cleanupFloor: this.disk.cleanupFloor(), warning: v.warning, refusal: this.disk.refusal(),
+      // The open disk alert: casa pushes Devon once per id.
+      alert: this.disk.alert(),
+      volumes: v.volumes.map(({ volume, free, total, need, soft, state, error }) => ({ volume, free, total, need, soft, state, error })),
+    };
   }
 
   sendDisk() {
@@ -523,7 +539,9 @@ export class Runner {
       draining: () => (this.drainState ? DRAINING_ERROR : null),
       // Disk hygiene (src/hygiene.mjs): a finished/stopped worker's worktree, and the guard before a new worker.
       release: (n, { cleanup } = {}) => this.releaseNode(n, cleanup),
-      diskCheck: () => this.diskCheck(),
+      diskCheck: (o) => this.diskCheck(o),
+      diskHint: () => this.janitor?.hint() ?? null,
+      cleanupRoot: () => join(this.worktreeRoot, CLEANUP_DIR),
       // A pause (op pause) holds a worker's turn end: never nudged, failed or finished; resumed after the update.
       updateHold: () => !!(this.pauseState || this.pauseRun),
       statePath: this.c.teamStateFile ?? null,

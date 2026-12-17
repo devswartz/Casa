@@ -1180,20 +1180,31 @@ Now:
   Code could not start in it`. The manager's `failed:` / fresh-session
   messages carry up to 2000 chars of it.
 
-**Janitor** (`Janitor`), 2 min after start and then daily: every directory
+**Janitor** (`Janitor`), 2 min after start and then **hourly**: every directory
 under `worktreeRoot/<project>/` that belongs to a FINISHED worker (`done`,
 `failed`, `stopped`, `merged`, `lost` once its restart decision is made) gets
 the release above. Skipped: a worker that is working, asking, blocked,
 paused or about to be resumed; one with an open session; any worktree a live
-session's cwd is inside; anything touched in the last 24 h (the worker's last
-activity, its HEAD and HEAD reflog) unless the disk is low; and, even when
-the disk is low, anything with a launch pending or messaged/resumed in the
-last 10 min. An **orphan**
-(no team node) is released only when pushed/merged and clean; when the disk is
-low its build outputs are cleaned too. Each pass measures bytes per project;
-the hello's `worktrees` carries `{mode, running, at, bytes, projects:
-[{project, worktrees, bytes}], last: {removed, cleaned, kept, skipped, freed,
-would, errors}}`, shown on casa's Machines card ("Disk").
+session's cwd is inside; anything touched in the last 30 min (the worker's
+last activity, its HEAD and HEAD reflog) unless the disk is low; and, even
+when the disk is low, anything with a launch pending or messaged/resumed in
+the last 10 min. So a finished worker whose branch is merged (or pushed) and
+whose tree is clean is reaped about half an hour after it finished, not only
+on `merge_worker`. A finished worker that is **dirty or unmerged is never
+removed**: its worktree, source, uncommitted files, commits and branch stay;
+only its build outputs (node_modules, target/, dist/ …) go, once it has been
+idle 6 h (or at once when the disk is low). An **orphan** (no team node) is
+removed only when clean AND pushed/merged; a dirty or unmerged orphan is left
+alone entirely (not even build-cleaned unless the disk is low) and listed in
+`last.orphans` with the reason. Each pass also removes finished cleanup
+workers' scratch dirs (`worktreeRoot/.cleanup/<id>`) and the runner's own
+old temp entries in the OS temp dir: only names with the runner's prefixes
+(`casa-init-`), owned by its user, untouched for 6 h; nobody else's files.
+Each pass measures bytes per project; the hello's `worktrees` carries
+`{mode, running, at, bytes, projects: [{project, worktrees, bytes}], top:
+[{dir, project, bytes, sid, state, branch}] (5 biggest), last: {removed,
+cleaned, kept, skipped, freed, would, errors, orphans: [{dir, why}], tmp}}`,
+shown on casa's Machines card ("Disk").
 
 **Disk guard** (`DiskGuard`): free space on the volume(s) holding
 `worktreeRoot` and the config directory, measured at start (before the link
@@ -1216,11 +1227,45 @@ total, need, state, error}], refusal, warning}`.
   `start_worker`'s `warnings`, and a red line on the card. Starts are not
   refused on an unmeasured disk.
 
+- **Cleanup workers** are exempt from the floor: `start_worker
+  {"purpose":"cleanup","task":"..."}` starts a plain worker in a scratch dir
+  (`worktreeRoot/.cleanup/<id>`) with NO worktree and NO branch; it cannot be
+  merged (`merge_worker` refuses), gets the biggest-worktrees hint in its
+  brief, and may start one over the worker cap. Below the hard floor
+  (default **2 GB**, `CASA_RUNNER_CLEANUP_MIN_FREE_GB`) even it is refused
+  with `disk too low even for a cleanup worker: ...`. The normal refusal says
+  a cleanup worker is still allowed.
+- **Alerts, once per trip**: below the soft threshold (`soft`, default
+  max(30 GB, 1.5 x need), `CASA_RUNNER_DISK_WARN_GB`) and again below `need`,
+  the hello/`disk` frame carry `alert {id, level: warn|gate, at, text}`; casa
+  pushes Devon once per new id. A level re-arms only when every volume is
+  measured and 1 GB above it; open trips persist in `disk-alert.json` so a
+  restart does not push again.
+- **What "free" is**: `statfs` bavail, i.e. df "Avail" for the runner's
+  (non-root) user, in GB of 1024^3 bytes as `df -h`. Tools that show decimal
+  GB (`df -H`) read ~7% more, and ones that show blocks free to root (`stat
+  -f` "Free", a root shell's view) add the reserved blocks (5% of ext4 by
+  default, ~5 GB on CT105). The refusal says so: `[free = available to this
+  runner's user, as df -h "Avail" (...); 5.2 GB more on / is reserved for
+  root and not counted; measured 12:03Z]`. Readings are at most 60 s old at a
+  start (5 min on the card).
+
 Settings: env `CASA_RUNNER_MIN_FREE_GB` (GB; beats config `minFreeGB`),
 config `criticalFreeGB`, env `CASA_RUNNER_JANITOR=off|dry|on` (beats config
 `janitor`; default `on`). `dry` measures and logs what would go and deletes
 nothing; `off` never scans and adds nothing to the existing stop/merge
-cleanup. The disk guard runs in every mode.
+cleanup. The disk guard runs in every mode. Housekeeping (bad values warn and
+fall back to the default):
+
+| env | default | what |
+|---|---|---|
+| `CASA_RUNNER_CLEANUP_MIN_FREE_GB` | 2 | hard floor for a cleanup worker |
+| `CASA_RUNNER_DISK_WARN_GB` | max(30, 1.5 x need) | early-warning push |
+| `CASA_RUNNER_JANITOR_EVERY_MIN` | 60 | janitor interval |
+| `CASA_RUNNER_RELEASE_AFTER_MIN` | 30 | idle time before a finished worktree is reaped |
+| `CASA_RUNNER_BUILD_CLEAN_HOURS` | 6 | idle time before a kept worktree's build outputs go |
+| `CASA_RUNNER_TMP_MAX_AGE_HOURS` | 6 | age of the runner's own temp entries before removal |
+| `CASA_RUNNER_TMP_PREFIXES` | (none) | extra temp-name prefixes (comma list, 4+ chars, no `/`) beside `casa-init-` |
 
 ## Viewing and deleting (`library_*`)
 

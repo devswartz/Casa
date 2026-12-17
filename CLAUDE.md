@@ -62,7 +62,7 @@ resumed", not counted against the crash cap). `{"on":false}` cancels. The strict
 `/drain {"update":true}` (refuses new sessions/workers, waits with no deadline,
 never interrupts) is still there as "Drain (strict)". ct105's runner hosts the
 manager's own session (idle sessions close; it resumes on the next message).
-Offline/asleep runners update when they return. Live team limits per project:
+Offline/asleep runners update when they return. Disk: below the gate (20 GB) only `start_worker {"purpose":"cleanup"}` starts (no worktree/branch, unmergeable, down to 2 GB); the janitor reaps clean merged worktrees hourly, never dirty/unmerged ones; Devon is pushed once per trip at ~30 GB and at the gate (runner README "Disk hygiene"). Live team limits per project:
 `PATCH /api/v1/claude/runners/<r>/projects/<p>/limits {"selfMax":8}` (null
 drops a value; kept in `project-limits.json`, never config.jsonc). Worker cap
 is TIERED (2026-12-15): `maxWorkers` 6 is the soft cap (normal size, not

@@ -16,22 +16,28 @@
  *             build-output directory names (BUILD_DIRS; bin/ and obj/ only
  *             beside a .NET project file). Source and non-ignored files are
  *             never touched, and the main checkout never is.
- *   Janitor   at runner start and daily: every worktree under the runner's
+ *   Janitor   at runner start and hourly: every worktree under the runner's
  *             worktree root that belongs to a finished worker (or to no known
  *             session) gets `release`. Skipped: anything a live session uses,
- *             and anything touched in the last 24 h unless the disk is low
+ *             and anything touched in the last 30 min unless the disk is low
  *             (aggressive). Never, aggressive or not: one a session is
  *             starting in, or whose worker was messaged or resumed in the last
  *             GRACE_MS (10 min). Each worktree is decided and released under
  *             its lock (WorktreeLocks, shared with the team's launches), so a
- *             release and a launch never overlap. An orphan is released only
- *             when pushed/merged (aggressive: its build outputs are cleaned too). Also a size
- *             report per project for the runner's hello.
+ *             release and a launch never overlap. A kept (dirty/unmerged)
+ *             worktree's build outputs go only after 6 h idle (at once when
+ *             aggressive). An orphan is removed only when clean and
+ *             pushed/merged; otherwise it is left alone and reported (aggressive:
+ *             its build outputs are cleaned). Also: cleanup workers' scratch
+ *             dirs, the runner's own old temp entries (sweepTmp), and a size
+ *             report (per project, biggest worktrees) for the runner's hello.
  *   DiskGuard free space on the volume(s) holding the worktree root and the
  *             runner's data. Below `need` (default max(20 GB, 8% of the
  *             volume); CASA_RUNNER_MIN_FREE_GB) new sessions and workers are
  *             refused with a message the manager reads verbatim; below
- *             `critical` (5 GB) every live manager is warned once. A failed
+ *             `critical` (5 GB) every live manager is warned once. A cleanup
+ *             worker is exempt down to a hard floor (2 GB). Alerts (soft
+ *             ~30 GB, and the gate) trip once and re-arm after recovery. A failed
  *             measurement is a visible warning, never a silent pass.
  *
  * Modes (config "janitor", env CASA_RUNNER_JANITOR=off|dry|on, default on):
@@ -39,8 +45,8 @@
  * nothing to the existing stop/merge cleanup and never scans.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
-import { lstat, readdir, stat, statfs } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 
@@ -51,14 +57,38 @@ export const BUILD_DIRS = Object.freeze(['target', 'node_modules', 'dist', 'buil
 export const DOTNET_DIRS = Object.freeze(['bin', 'obj']);
 const DOTNET_PROJ = /\.(cs|fs|vb)proj$/i;
 /** A worktree touched more recently than this is left alone unless the disk is low. */
-export const RECENT_MS = 24 * 3_600_000;
+export const RECENT_MS = 24 * 3_600_000; // the old janitor's window; kept for importers
 /**
  * A worktree whose worker was messaged or resumed (or any session launched
  * in it) this recently is never released, aggressive or not: a manager's
  * message_worker or a resume may be on its way into it (Work PC 2026-12-09).
  */
 export const GRACE_MS = 10 * 60_000;
-export const JANITOR_EVERY_MS = 24 * 3_600_000;
+/** The janitor's period (CASA_RUNNER_JANITOR_EVERY_MIN, default hourly). */
+export const JANITOR_EVERY_MS = 60 * 60_000;
+/**
+ * A finished worker's (or orphan's) worktree that is clean and pushed/merged
+ * is released once nothing touched it for this long (CASA_RUNNER_RELEASE_AFTER_MIN).
+ */
+export const RELEASE_AFTER_MS = 30 * 60_000;
+/**
+ * A finished worker's worktree that must be KEPT (dirty, unmerged) loses its
+ * build outputs once untouched this long (CASA_RUNNER_BUILD_CLEAN_HOURS).
+ * Its turn-end hygiene usually cleaned them already; this catches the rest.
+ */
+export const BUILD_CLEAN_AFTER_MS = 6 * 3_600_000;
+/** Below this, even a cleanup worker is refused (CASA_RUNNER_CLEANUP_MIN_FREE_GB). */
+export const DEFAULT_CLEANUP_FLOOR_GB = 2;
+/** Devon is pushed early at max(this, 1.5 x the gate) free (CASA_RUNNER_DISK_WARN_GB). */
+export const DEFAULT_WARN_GB = 30;
+/** A tripped disk alert re-arms only once free space is this far above its threshold (no flapping pushes). */
+export const REARM_BYTES = 1024 ** 3;
+/** The runner's own temp entries (os.tmpdir()) the janitor sweeps; CASA_RUNNER_TMP_PREFIXES adds more. */
+export const TMP_PREFIXES = Object.freeze(['casa-init-']);
+/** ... once untouched this long (CASA_RUNNER_TMP_MAX_AGE_HOURS). */
+export const TMP_MAX_AGE_MS = 6 * 3_600_000;
+/** Cleanup workers' scratch directories live under <worktree root>/CLEANUP_DIR/<id> (no worktree, no branch). */
+export const CLEANUP_DIR = '.cleanup';
 export const JANITOR_START_DELAY_MS = 2 * 60_000;
 export const DISK_TICK_MS = 5 * 60_000;
 /** Low disk triggers an aggressive janitor at most this often. */
@@ -70,12 +100,66 @@ export const DEFAULT_CRITICAL_GB = 5;
 export const FINISHED = Object.freeze(['done', 'failed', 'stopped', 'merged', 'rotated', 'lost']);
 const IN_PROGRESS = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
 
+/** "30 min", "6 h". */
+export function fmtDur(ms) {
+  return ms >= 3_600_000 && ms % 3_600_000 === 0 ? `${ms / 3_600_000} h` : `${Math.round(ms / 60_000)} min`;
+}
+
 /** "3.2 GB" (one decimal under 100 GB; under 0.1 GB in MB, so a small clean does not read "0.0 GB"). */
 export function fmtGB(bytes) {
   const b = Math.max(0, Number(bytes) || 0);
   if (b < 0.1 * GB) return `${Math.round(b / 1024 ** 2)} MB`;
   const g = b / GB;
   return `${g >= 100 ? Math.round(g) : g.toFixed(1)} GB`;
+}
+
+/**
+ * A non-negative number from env `name` (in `unit`s, multiplied by `mult`), else `dflt`.
+ * A value that is not one is a warning, never a silent default.
+ */
+export function envNum(env, name, dflt, mult = 1, warn = () => {}) {
+  const e = env?.[name];
+  if (e == null || String(e).trim() === '') return dflt;
+  const n = Number(e);
+  if (Number.isFinite(n) && n >= 0) return n * mult;
+  warn(`${name}=${e} is not a non-negative number; using the default`);
+  return dflt;
+}
+
+/** The janitor's timing from env (see the constants above). */
+export function hygieneTiming(env = {}, warn = () => {}) {
+  return {
+    everyMs: envNum(env, 'CASA_RUNNER_JANITOR_EVERY_MIN', JANITOR_EVERY_MS, 60_000, warn) || JANITOR_EVERY_MS,
+    releaseAfterMs: envNum(env, 'CASA_RUNNER_RELEASE_AFTER_MIN', RELEASE_AFTER_MS, 60_000, warn),
+    buildCleanAfterMs: envNum(env, 'CASA_RUNNER_BUILD_CLEAN_HOURS', BUILD_CLEAN_AFTER_MS, 3_600_000, warn),
+    tmpMaxAgeMs: envNum(env, 'CASA_RUNNER_TMP_MAX_AGE_HOURS', TMP_MAX_AGE_MS, 3_600_000, warn),
+    tmpPrefixes: [...new Set([...TMP_PREFIXES, ...String(env.CASA_RUNNER_TMP_PREFIXES ?? '').split(',').map((x) => x.trim()).filter((x) => x.length >= 4 && !/[\\/]/.test(x))])],
+  };
+}
+
+/**
+ * The runner's own temp entries: names starting with one of `prefixes` in
+ * `dir` (os.tmpdir()), owned by this user, untouched for `maxAgeMs`. Nothing
+ * else in the shared temp dir is touched; `others` reports the biggest
+ * foreign entries so a full /tmp can be explained, never cleaned.
+ */
+export async function sweepTmp({ dir, prefixes = TMP_PREFIXES, maxAgeMs = TMP_MAX_AGE_MS, now = Date.now(), dry = false, uid = process.getuid?.() ?? null, log = () => {} } = {}) {
+  const out = { dir, removed: 0, freed: 0, would: 0, kept: 0, errors: [] };
+  let names = [];
+  try { names = await readdir(dir); } catch (e) { out.errors.push(`${dir}: ${e.code ?? e.message}`); return out; }
+  for (const name of names) {
+    if (!prefixes.some((p) => name.startsWith(p))) continue;
+    const p = join(dir, name);
+    let s;
+    try { s = await lstat(p); } catch { continue; }
+    if (uid != null && s.uid !== uid) { out.kept += 1; continue; }
+    if (now - s.mtimeMs < maxAgeMs) { out.kept += 1; continue; }
+    const size = s.isDirectory() ? await dirSize(p) : s.size;
+    if (dry) { out.would += size; out.removed += 1; continue; }
+    try { await rm(p, { recursive: true, force: true }); out.removed += 1; out.freed += size; } catch (e) { out.errors.push(`${name}: ${e.code ?? e.message}`); }
+  }
+  if (out.removed && !dry) log(`hygiene: removed ${out.removed} old runner temp entr${out.removed === 1 ? 'y' : 'ies'} from ${dir} (${fmtGB(out.freed)})`);
+  return out;
 }
 
 /** The janitor mode: env CASA_RUNNER_JANITOR, then config, then on. An unknown value is a warning and means on. */
@@ -141,9 +225,11 @@ export async function measureFree(path, { statfsFn = statfs, exec = run, platfor
   const why = [];
   try {
     const s = await statfsFn(at);
+    // free = what a non-root user can write (df "Avail"); root's reserved blocks are reported apart, never counted.
     const free = Number(s.bavail) * Number(s.bsize);
     const total = Number(s.blocks) * Number(s.bsize);
-    if (Number.isFinite(free) && Number.isFinite(total) && total > 0) return { free, total, how: 'statfs' };
+    const reserved = Math.max(0, (Number(s.bfree) - Number(s.bavail)) * Number(s.bsize)) || 0;
+    if (Number.isFinite(free) && Number.isFinite(total) && total > 0) return { free, total, reserved, how: 'statfs' };
     why.push('statfs: no usable numbers');
   } catch (e) { why.push(`statfs: ${e.code ?? e.message}`); }
   if (platform === 'win32') {
@@ -151,12 +237,12 @@ export async function measureFree(path, { statfsFn = statfs, exec = run, platfor
     const ps = `$d=[System.IO.DriveInfo]::new('${root.replace(/'/g, "''")}'); "$($d.AvailableFreeSpace) $($d.TotalSize)"`;
     const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps]);
     const m = /(\d+)\s+(\d+)/.exec(r.stdout);
-    if (r.code === 0 && m && Number(m[2]) > 0) return { free: Number(m[1]), total: Number(m[2]), how: 'powershell' };
+    if (r.code === 0 && m && Number(m[2]) > 0) return { free: Number(m[1]), total: Number(m[2]), reserved: 0, how: 'powershell' };
     why.push(`powershell: ${(r.stderr || r.stdout || r.error?.message || `exit ${r.code}`).trim().slice(0, 160)}`);
   } else {
     const r = await exec('df', ['-Pk', at]);
     const f = r.stdout.trim().split('\n')[1]?.trim().split(/\s+/) ?? [];
-    if (r.code === 0 && Number(f[1]) > 0 && Number.isFinite(Number(f[3]))) return { free: Number(f[3]) * 1024, total: Number(f[1]) * 1024, how: 'df' };
+    if (r.code === 0 && Number(f[1]) > 0 && Number.isFinite(Number(f[3]))) return { free: Number(f[3]) * 1024, total: Number(f[1]) * 1024, reserved: Math.max(0, (Number(f[1]) - Number(f[2]) - Number(f[3])) * 1024) || 0, how: 'df' };
     why.push(`df: ${(r.stderr || r.error?.message || `exit ${r.code}`).trim().slice(0, 160)}`);
   }
   throw new Error(`could not measure free space at ${at} (${why.join('; ')})`);
@@ -233,7 +319,7 @@ export async function cleanBuildOutputs(wt, dir, { dry = false } = {}) {
  * Returns { action: 'removed'|'cleaned'|'kept'|'skipped', why, freed, would,
  *           dry, branch, cleanup, text }.
  */
-export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, log = () => {} }) {
+export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, cleanBuild = true, log = () => {} }) {
   const result = (r) => ({ dir, freed: 0, would: 0, dry, ...r });
   // Kill what the worker left running in it first (src/procguard.mjs): dev
   // servers and test runners eat CPU and, on Windows, hold files open so the
@@ -268,6 +354,7 @@ export async function releaseWorktree(wt, { dir, branch = null, targets = [], to
     const b = await cleanBuildOutputs(wt, dir).catch((e) => ({ freed: 0, paths: [], errors: [e.message] }));
     return result({ action: 'kept', why: `removal failed: ${(c.kept ?? []).join('; ')}`, freed: size - left + b.freed, text: `worktree kept (removal failed: ${(c.kept ?? []).join('; ').slice(0, 200)}); build outputs cleaned: ${fmtGB(size - left + b.freed)}` });
   }
+  if (!cleanBuild) return result({ action: 'kept', why, text: `worktree kept because ${why}; build outputs left for now` });
   let b;
   try { b = await cleanBuildOutputs(wt, dir, { dry }); } catch (e) { return result({ action: 'kept', why, text: `worktree kept because ${why}; build outputs NOT cleaned: ${e.message}` }); }
   const what = b.paths.length ? `${b.paths.length} build-output dir(s)` : 'no build outputs found';
@@ -331,7 +418,8 @@ export class Janitor {
   async scan() {
     const out = [];
     let projects = [];
-    try { projects = (await readdir(this.o.root, { withFileTypes: true })).filter((e) => e.isDirectory()); } catch { return out; }
+    // Dot folders are not projects (CLEANUP_DIR holds cleanup workers' scratch dirs).
+    try { projects = (await readdir(this.o.root, { withFileTypes: true })).filter((e) => e.isDirectory() && !e.name.startsWith('.')); } catch { return out; }
     for (const p of projects) {
       let ids = [];
       try { ids = (await readdir(join(this.o.root, p.name), { withFileTypes: true })).filter((e) => e.isDirectory()); } catch { continue; }
@@ -349,7 +437,7 @@ export class Janitor {
 
   async pass({ aggressive = false, reason = 'scheduled' } = {}) {
     const mode = this.o.mode();
-    const sum = { at: this.now(), reason, mode, aggressive, removed: 0, cleaned: 0, kept: 0, skipped: 0, freed: 0, would: 0, items: [], errors: [] };
+    const sum = { at: this.now(), reason, mode, aggressive, removed: 0, cleaned: 0, kept: 0, skipped: 0, freed: 0, would: 0, items: [], orphans: [], errors: [] };
     if (mode === 'off') { this.last = { ...sum, off: true }; return this.last; }
     const dry = mode === 'dry';
     const nodes = this.o.nodes();
@@ -363,6 +451,12 @@ export class Janitor {
         sum.errors.push(`${dir}: ${e.message}`);
         sum.items.push({ ...item, action: 'error', why: e.message });
       }
+    }
+    await this.sweepScratch(sum, dry);
+    if (this.o.tmpDir) {
+      const t = await sweepTmp({ dir: this.o.tmpDir, prefixes: this.o.tmpPrefixes, maxAgeMs: this.o.tmpMaxAgeMs, now: this.now(), dry, log: this.log });
+      sum.tmp = { removed: t.removed, freed: t.freed, would: t.would, errors: t.errors.slice(0, 3) };
+      sum.freed += t.freed; sum.would += t.would;
     }
     await this.measure();
     this.last = sum;
@@ -383,15 +477,20 @@ export class Janitor {
     if (this.now() - last < (this.o.graceMs ?? GRACE_MS)) return skip(`its worker was messaged or resumed in the last ${Math.round((this.o.graceMs ?? GRACE_MS) / 60_000)} min`);
     // Nothing works here any more: whatever still runs in it is a leftover (dev servers, test runners, browsers).
     if (this.o.reap) { try { await this.o.reap(dir, node); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
-    const touched = await this.lastTouched(dir, node);
-    if (!aggressive && this.now() - touched < (this.o.recentMs ?? RECENT_MS)) return skip('touched in the last 24 h');
+    const age = this.now() - await this.lastTouched(dir, node);
+    const releaseAfter = this.o.releaseAfterMs ?? RELEASE_AFTER_MS;
+    if (!aggressive && age < releaseAfter) return skip(`touched in the last ${fmtDur(releaseAfter)}`);
     if (!node && !aggressive) {
-      // An orphan: released only when nothing on it can be lost.
+      // An orphan: released only when nothing on it can be lost; otherwise left exactly as it is and reported.
       let info;
       try { info = await inspect(this.o.wt, dir); } catch (e) { return skip(e.message); }
-      if (info.isMain || info.dirty.length || info.busy || info.locked || (!info.pushed.length && !info.merged)) return skip('orphan, not pushed/merged or not clean');
+      const why = info.isMain ? 'the main checkout' : info.dirty.length ? `dirty: ${info.dirty.length} uncommitted/untracked file(s)` : info.busy ? `a ${info.busy} is in progress`
+        : info.locked ? 'locked' : (!info.pushed.length && !info.merged) ? 'unmerged: its commits are on no remote branch and not merged' : null;
+      if (why) { sum.orphans.push({ dir, project: item.project, why }); return skip(`orphan, left alone: ${why}`); }
     }
-    const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, log: this.log });
+    // Kept worktrees (dirty, unmerged) lose their build outputs only after buildCleanAfterMs, or when the disk is low.
+    const cleanBuild = aggressive || age >= (this.o.buildCleanAfterMs ?? BUILD_CLEAN_AFTER_MS);
+    const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, cleanBuild, log: this.log });
     sum.items.push({ ...item, action: r.action, why: r.why ?? null, freed: r.freed, would: r.would, text: r.text });
     if (r.action === 'removed') { sum.removed += 1; if (!dry && node) this.o.onReleased?.(node, r); }
     else if (r.action === 'cleaned') sum.cleaned += 1;
@@ -404,16 +503,57 @@ export class Janitor {
   /** Bytes per project folder under the root. */
   async measure() {
     const byProject = new Map();
+    const dirs = [];
+    const nodes = this.o.nodes();
+    const names = new Map((this.o.projects?.() ?? []).map((p) => [this.o.slug ? this.o.slug(p.name) : p.name, p.name]));
     for (const { dir, project } of await this.scan()) {
       const e = byProject.get(project) ?? { project, worktrees: 0, bytes: 0 };
+      const bytes = await dirSize(dir);
       e.worktrees += 1;
-      e.bytes += await dirSize(dir);
+      e.bytes += bytes;
       byProject.set(project, e);
+      const n = nodes.find((x) => x.worktree && samePath(x.worktree, dir));
+      dirs.push({ dir, project: names.get(project) ?? project, bytes, sid: n?.sid ?? null, state: n ? n.state : 'orphan', branch: n?.branch ?? null });
     }
-    const names = new Map((this.o.projects?.() ?? []).map((p) => [this.o.slug ? this.o.slug(p.name) : p.name, p.name]));
     const projects = [...byProject.values()].map((e) => ({ ...e, project: names.get(e.project) ?? e.project })).sort((a, b) => b.bytes - a.bytes);
-    this.sizes = { at: this.now(), projects, bytes: projects.reduce((s, p) => s + p.bytes, 0) };
+    this.sizes = { at: this.now(), projects, bytes: projects.reduce((s, p) => s + p.bytes, 0), top: dirs.sort((a, b) => b.bytes - a.bytes).slice(0, 10) };
     return this.sizes;
+  }
+
+  /**
+   * Cleanup workers' scratch dirs (<root>/CLEANUP_DIR/<id>): removed once
+   * their worker is finished (or unknown) and nothing touched them for
+   * releaseAfterMs. They hold no git work: a cleanup worker has no branch.
+   */
+  async sweepScratch(sum, dry) {
+    const base = join(this.o.root, CLEANUP_DIR);
+    let ids = [];
+    try { ids = (await readdir(base, { withFileTypes: true })).filter((e) => e.isDirectory()); } catch { return; }
+    const nodes = this.o.nodes();
+    for (const e of ids) {
+      const dir = join(base, e.name);
+      const n = nodes.find((x) => x.cwd && samePath(x.cwd, dir));
+      if (n && (!FINISHED.includes(n.state) || this.o.isLive(n.sid))) continue;
+      if (this.o.liveDirs().some((d) => samePath(d, dir))) continue;
+      let s;
+      try { s = await stat(dir); } catch { continue; }
+      if (this.now() - Math.max(s.mtimeMs, Number(n?.updated) || 0) < (this.o.releaseAfterMs ?? RELEASE_AFTER_MS)) continue;
+      if (dry) continue;
+      try { await rm(dir, { recursive: true, force: true }); } catch (err) { sum.errors.push(`${dir}: ${err.code ?? err.message}`); }
+    }
+  }
+
+  /**
+   * A short read-only hint for a cleanup worker: free space and the biggest
+   * worker worktrees with their state (finished and orphan ones are the
+   * candidates). From the last measurement; null before the first one.
+   */
+  hint(limit = 8) {
+    const top = this.sizes?.top ?? [];
+    if (!top.length) return null;
+    const lines = top.slice(0, limit).map((d) => `- ${fmtGB(d.bytes)}  ${d.dir}  (${d.state}${d.branch ? `, branch ${d.branch}` : ''}${FINISHED.includes(d.state) || d.state === 'orphan' ? ', stale' : ''})`);
+    const orph = (this.last?.orphans ?? []).slice(0, 5).map((o) => `- ${o.dir}: ${o.why}`);
+    return `Biggest worker worktrees on this runner (measured ${new Date(this.sizes.at).toISOString().slice(0, 16)}Z):\n${lines.join('\n')}${orph.length ? `\nOrphans the janitor leaves alone (it never removes dirty or unmerged work):\n${orph.join('\n')}` : ''}`;
   }
 
   /** For the hello: mode, sizes per project, the last run in brief. */
@@ -421,8 +561,8 @@ export class Janitor {
     const l = this.last;
     return {
       mode: this.o.mode(), running: !!this.running,
-      ...(this.sizes ? { at: this.sizes.at, bytes: this.sizes.bytes, projects: this.sizes.projects.slice(0, 50) } : { at: null, bytes: null, projects: [] }),
-      last: l ? { at: l.at, reason: l.reason, aggressive: l.aggressive, dry: l.mode === 'dry', removed: l.removed, cleaned: l.cleaned, kept: l.kept, skipped: l.skipped, freed: l.freed, would: l.would, errors: (l.errors ?? []).slice(0, 5) } : null,
+      ...(this.sizes ? { at: this.sizes.at, bytes: this.sizes.bytes, projects: this.sizes.projects.slice(0, 50), top: (this.sizes.top ?? []).slice(0, 5).map(({ dir, project, bytes, state }) => ({ dir, project, bytes, state })) } : { at: null, bytes: null, projects: [], top: [] }),
+      last: l ? { at: l.at, reason: l.reason, aggressive: l.aggressive, dry: l.mode === 'dry', removed: l.removed, cleaned: l.cleaned, kept: l.kept, skipped: l.skipped, freed: l.freed, would: l.would, errors: (l.errors ?? []).slice(0, 5), orphans: (l.orphans ?? []).slice(0, 10) } : null,
     };
   }
 }
@@ -443,7 +583,25 @@ export class DiskGuard {
     this.log = o.log ?? (() => {});
     this.view = null;
     this.warned = new Set();
+    // Open alert trips: { warn, gate } each { id, at, text } or null. Kept in o.statePath so a runner restart does not re-push.
+    this.trips = { warn: null, gate: null };
+    if (o.statePath) {
+      try { const t = JSON.parse(readFileSync(o.statePath, 'utf8')); for (const k of ['warn', 'gate']) if (t?.[k]?.id) this.trips[k] = t[k]; } catch { /* none yet */ }
+    }
   }
+
+  /** The hard floor for cleanup workers, in bytes (CASA_RUNNER_CLEANUP_MIN_FREE_GB, default 2). */
+  cleanupFloor() {
+    return envNum(this.o.env, 'CASA_RUNNER_CLEANUP_MIN_FREE_GB', DEFAULT_CLEANUP_FLOOR_GB, 1, (m) => this.warnOnce('cleanup', m)) * GB;
+  }
+
+  /** The early-warning level for a volume whose gate is `need` (CASA_RUNNER_DISK_WARN_GB, default max(30 GB, 1.5 x need)); never below need. */
+  softFor(need) {
+    const e = envNum(this.o.env, 'CASA_RUNNER_DISK_WARN_GB', null, 1, (m) => this.warnOnce('warn', m));
+    return Math.max(need, e != null ? e * GB : Math.max(DEFAULT_WARN_GB * GB, Math.round(need * 1.5)));
+  }
+
+  warnOnce(k, m) { if (!this.warned.has(k)) { this.warned.add(k); this.log(m); } }
 
   /** The configured floor in bytes, or null for the default (max(20 GB, 8%)). */
   floor() {
@@ -480,13 +638,14 @@ export class DiskGuard {
         key = platform === 'win32' ? DiskGuard.label(p, platform).toUpperCase() : String((await stat(existing(p))).dev);
       } catch { key = p; }
       if (vols.has(key)) { vols.get(key).paths.push(p); continue; }
-      const v = { volume: DiskGuard.label(p, platform), paths: [p], free: null, total: null, need: null, state: 'unknown', error: null };
+      const v = { volume: DiskGuard.label(p, platform), paths: [p], free: null, total: null, need: null, soft: null, state: 'unknown', error: null };
       vols.set(key, v);
       try {
         const m = await measure(p);
-        v.free = m.free; v.total = m.total;
+        v.free = m.free; v.total = m.total; v.reserved = Number(m.reserved) || 0; v.how = m.how ?? null;
         const floor = this.floor();
         v.need = floor ?? Math.max(DEFAULT_MIN_FREE_GB * GB, Math.round(m.total * DEFAULT_MIN_FREE_PCT / 100));
+        v.soft = this.softFor(v.need);
         v.state = m.free < this.critical() ? 'critical' : m.free < v.need ? 'low' : 'ok';
       } catch (e) { v.error = String(e?.message ?? e).slice(0, 300); errors.push(`${v.volume}: ${v.error}`); }
     }
@@ -496,14 +655,82 @@ export class DiskGuard {
     const warning = errors.length ? `disk free space NOT measured (${errors.join('; ')}); new sessions are allowed but nothing guards the disk` : null;
     if (warning && warning !== this.view?.warning) this.log(`WARNING ${warning}`);
     this.view = { at: this.now(), state, critical: this.critical(), volumes, warning };
+    this.updateTrips(volumes);
     return this.view;
   }
 
-  /** The refusal for a new session or worker, or null. Verbatim for the manager. */
-  refusal() {
-    const low = (this.view?.volumes ?? []).filter((v) => v.state === 'low' || v.state === 'critical');
+  /**
+   * Once per trip: a level (warn = below the soft threshold, gate = below
+   * need) trips when any measured volume falls under it, and re-arms only when
+   * every volume is measured and REARM_BYTES above it again. Casa pushes Devon
+   * once per new alert id (src/claude.ts diskPush).
+   */
+  updateTrips(volumes) {
+    const measured = volumes.filter((v) => v.free != null && v.need != null);
+    const all = measured.length === volumes.length && volumes.length > 0;
+    let changed = false;
+    for (const level of ['warn', 'gate']) {
+      const lim = (v) => (level === 'gate' ? v.need : v.soft);
+      const under = measured.filter((v) => v.free < lim(v));
+      if (under.length && !this.trips[level]) {
+        const at = this.now();
+        const where = under.map((v) => `${fmtGB(v.free)} free on ${v.volume}`).join(', ');
+        const floor = fmtGB(this.cleanupFloor());
+        const text = level === 'gate'
+          ? `Disk low: ${where} (below ${fmtGB(under[0].need)}). New sessions and workers are refused; a cleanup worker can still be started (start_worker purpose "cleanup", down to ${floor} free).`
+          : `Disk filling: ${where}. Below ${fmtGB(under[0].need)} new sessions and workers stop; clean up now (a cleanup worker works down to ${floor}).`;
+        // The id must differ from every earlier trip's (casa pushes once per new id), even within one millisecond.
+        this.trips[level] = { id: `${level}-${at}-${Math.random().toString(36).slice(2, 8)}`, at, text };
+        this.log(`disk alert (${level}): ${text}`);
+        changed = true;
+      } else if (!under.length && this.trips[level] && all && measured.every((v) => v.free >= lim(v) + REARM_BYTES)) {
+        this.trips[level] = null;
+        this.log(`disk alert (${level}) re-armed: space recovered`);
+        changed = true;
+      }
+    }
+    if (changed && this.o.statePath) {
+      try { writeFileSync(this.o.statePath, JSON.stringify(this.trips)); } catch (e) { this.warnOnce('state', `disk alert state not saved to ${this.o.statePath}: ${e.message}`); }
+    }
+  }
+
+  /**
+   * What "free" means, so a reading never looks wrong next to df: bytes a
+   * non-root user can write (df "Avail", statfs bavail), in GB of 1024^3
+   * bytes (df -h; df -H and "GB" in decimal read about 7% higher), root's
+   * reserved blocks apart, and when it was measured.
+   */
+  measured(vols) {
+    const res = vols.filter((v) => v.reserved > 0).map((v) => `${fmtGB(v.reserved)} more on ${v.volume} is reserved for root`);
+    const at = this.view?.at ? new Date(this.view.at).toISOString().slice(11, 16) + 'Z' : 'not yet';
+    return `free = available to this runner's user, as df -h "Avail" (1 GB = 1024^3 bytes)${res.length ? `; ${res.join(', ')} and not counted` : ''}; measured ${at}`;
+  }
+
+  /** The open alert for casa to push (the gate's over the early warning), or null. */
+  alert() {
+    const t = this.trips.gate ? { level: 'gate', ...this.trips.gate } : this.trips.warn ? { level: 'warn', ...this.trips.warn } : null;
+    return t ? { id: t.id, level: t.level, at: t.at, text: t.text } : null;
+  }
+
+  /**
+   * The refusal for a new session or worker, or null. Verbatim for the
+   * manager. `cleanup`: a cleanup worker, refused only below the hard floor.
+   */
+  refusal({ cleanup = false } = {}) {
+    const vols = this.view?.volumes ?? [];
+    const floor = this.cleanupFloor();
+    const under = vols.filter((v) => v.free != null && v.free < floor);
+    if (cleanup) {
+      if (!under.length) return null;
+      return under.map((v) => `disk too low even for a cleanup worker: ${fmtGB(v.free)} free on ${v.volume}, hard floor ${fmtGB(floor)}`).join('; ')
+        + ' (nothing new starts on this runner; free space by hand or ask Devon; running sessions continue)';
+    }
+    const low = vols.filter((v) => v.state === 'low' || v.state === 'critical');
     if (!low.length) return null;
     return low.map((v) => `disk low: ${fmtGB(v.free)} free on ${v.volume}, need ${fmtGB(v.need)}; clean worktrees`).join('; ')
-      + ' (this runner starts no new sessions or workers until there is room; running sessions continue)';
+      + ` [${this.measured(low)}]`
+      + ' (this runner starts no new sessions or workers until there is room; running sessions continue)'
+      + (under.length ? `; below the ${fmtGB(floor)} hard floor even a cleanup worker is refused`
+        : `. A cleanup worker is still allowed: start_worker {"purpose":"cleanup","task":"..."} (no worktree, no branch, cannot be merged; allowed down to ${fmtGB(floor)} free)`);
   }
 }

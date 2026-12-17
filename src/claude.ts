@@ -835,13 +835,19 @@ export interface RunnerLoad {
  */
 export interface RunnerDisk {
   at: number | null; state: 'ok' | 'low' | 'critical' | 'unknown'; warning: string | null; refusal: string | null;
-  volumes: { volume: string; free: number | null; total: number | null; need: number | null; state: string; error: string | null }[];
+  /** Below this free space even a cleanup worker is refused (bytes); null from an older runner. */
+  cleanupFloor: number | null;
+  /** The open disk alert (early warning or the gate); casa pushes Devon once per id (diskPush). */
+  alert: { id: string; level: 'warn' | 'gate'; at: number | null; text: string } | null;
+  volumes: { volume: string; free: number | null; total: number | null; need: number | null; soft: number | null; state: string; error: string | null }[];
 }
 /** Worker worktrees under a runner's worktree root, per project, and the janitor's last pass. */
 export interface RunnerWorktrees {
   mode: 'off' | 'dry' | 'on'; running: boolean; at: number | null; bytes: number | null;
   projects: { project: string; worktrees: number; bytes: number }[];
-  last: { at: number; reason: string; aggressive: boolean; dry: boolean; removed: number; cleaned: number; kept: number; skipped: number; freed: number; would: number; errors: string[] } | null;
+  /** The biggest worker worktrees (state: the worker's, or orphan). */
+  top: { dir: string; project: string; bytes: number; state: string }[];
+  last: { at: number; reason: string; aggressive: boolean; dry: boolean; removed: number; cleaned: number; kept: number; skipped: number; freed: number; would: number; errors: string[]; orphans: { dir: string; why: string }[] } | null;
 }
 
 const finite = (x: unknown): number | null => (typeof x === 'number' && Number.isFinite(x) ? x : null);
@@ -852,10 +858,12 @@ export function checkDisk(v: unknown): RunnerDisk | null {
   if (!v || typeof v !== 'object') return null;
   const d = v as Record<string, any>;
   const state = ['ok', 'low', 'critical', 'unknown'].includes(d.state) ? d.state : 'unknown';
+  const a = d.alert && typeof d.alert === 'object' && typeof d.alert.id === 'string' && d.alert.id ? d.alert : null;
   return {
-    at: finite(d.at), state, warning: str(d.warning, 600), refusal: str(d.refusal, 600),
+    at: finite(d.at), state, warning: str(d.warning, 600), refusal: str(d.refusal, 800), cleanupFloor: finite(d.cleanupFloor),
+    alert: a ? { id: String(a.id).slice(0, 80), level: a.level === 'gate' ? 'gate' : 'warn', at: finite(a.at), text: String(a.text ?? '').slice(0, 400) } : null,
     volumes: (Array.isArray(d.volumes) ? d.volumes : []).slice(0, 8).map((x: any) => ({
-      volume: String(x?.volume ?? '').slice(0, 200), free: finite(x?.free), total: finite(x?.total), need: finite(x?.need),
+      volume: String(x?.volume ?? '').slice(0, 200), free: finite(x?.free), total: finite(x?.total), need: finite(x?.need), soft: finite(x?.soft),
       state: ['ok', 'low', 'critical', 'unknown'].includes(x?.state) ? x.state : 'unknown', error: str(x?.error, 300),
     })),
   };
@@ -887,10 +895,12 @@ export function checkWorktrees(v: unknown): RunnerWorktrees | null {
   return {
     mode: ['off', 'dry', 'on'].includes(w.mode) ? w.mode : 'on', running: w.running === true, at: finite(w.at), bytes: finite(w.bytes),
     projects: (Array.isArray(w.projects) ? w.projects : []).slice(0, 50).map((p: any) => ({ project: String(p?.project ?? '').slice(0, 120), worktrees: n(p?.worktrees), bytes: n(p?.bytes) })),
+    top: (Array.isArray(w.top) ? w.top : []).slice(0, 5).map((t: any) => ({ dir: String(t?.dir ?? '').slice(0, 300), project: String(t?.project ?? '').slice(0, 120), bytes: n(t?.bytes), state: String(t?.state ?? '').slice(0, 20) })),
     last: l ? {
       at: n(l.at), reason: String(l.reason ?? '').slice(0, 120), aggressive: l.aggressive === true, dry: l.dry === true,
       removed: n(l.removed), cleaned: n(l.cleaned), kept: n(l.kept), skipped: n(l.skipped), freed: n(l.freed), would: n(l.would),
       errors: (Array.isArray(l.errors) ? l.errors : []).slice(0, 5).map((e: unknown) => String(e).slice(0, 300)),
+      orphans: (Array.isArray(l.orphans) ? l.orphans : []).slice(0, 10).map((o: any) => ({ dir: String(o?.dir ?? '').slice(0, 300), why: String(o?.why ?? '').slice(0, 200) })),
     } : null,
   };
 }
@@ -1452,6 +1462,7 @@ export class ClaudeHub {
         // disk1: the runner measured its disk (every few minutes) or its janitor ran.
         if (!conn.hello) return;
         conn.hello.disk = checkDisk(f.disk);
+        void this.diskPush(conn.entry.id, conn.hello.disk);
         conn.hello.worktrees = checkWorktrees(f.worktrees);
         if (f.load !== undefined) conn.hello.load = checkLoad(f.load);
         const last = this.lastHello.get(conn.entry.id);
@@ -1681,6 +1692,7 @@ export class ClaudeHub {
     }
     if (acc?.ok) { h.accounts = acc.summary; void this.forecastPush(conn.entry.id, acc.summary.forecast); }
     conn.hello = h;
+    void this.diskPush(conn.entry.id, checkDisk(h.disk));
     this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
     // `usage` (legacy) is the hello account's reading; every account's rides the summary: a casa restart shows them at once.
     if (h.usage?.windows && (this.usage.get(claimed)?.at ?? 0) < h.usage.at) { this.usage.set(claimed, h.usage); this.persistWindows(conn, h.usage, claimed); }
@@ -2588,6 +2600,32 @@ export class ClaudeHub {
     } catch (err) {
       this.pushStats.failed += 1; this.pushStats.last_error = (err as Error).message.slice(0, 160);
       this.deps.log(`claude: forecast push for ${runner} failed: ${this.pushStats.last_error}`);
+    }
+  }
+
+  /**
+   * A NEW disk alert id from a runner (runner/src/hygiene.mjs DiskGuard: once
+   * per trip, re-armed when space recovers) is one push to Devon's phone,
+   * remembered in claude_notes before sending (a restart or repeated frame
+   * never re-fires). Early warning and the gate are separate trips.
+   */
+  async diskPush(runner: string, d: RunnerDisk | null | undefined): Promise<void> {
+    const a = d?.alert;
+    if (!a?.id) return;
+    const key = `disk_alert:${runner}`;
+    if (this.store.note(key) === a.id) return;
+    this.store.setNote(key, a.id);
+    const push = this.deps.push;
+    if (!push?.configured()) { this.deps.log(`claude: disk alert ${a.id} from ${runner} not pushed: APNs is not configured`); return; }
+    const to = process.env.CASA_CLAUDE_FORECAST_PUSH_TO?.trim() || 'devon';
+    const title = a.level === 'gate' ? `${runner}: disk low, new workers paused` : `${runner}: disk filling up`;
+    try {
+      const r = await push.sendToUser(to, { aps: { alert: { title, body: a.text.slice(0, 300) }, sound: 'default', 'thread-id': 'claude-disk' }, casa_url: 'casa://claude' });
+      this.pushStats.sent += r.sent; this.pushStats.failed += r.failed; this.pushStats.pruned += r.pruned;
+      if (r.failed) { this.pushStats.last_error = r.errors[0] ?? 'disk push failed'; this.deps.log(`claude: disk push for ${runner} failed: ${this.pushStats.last_error}`); }
+    } catch (err) {
+      this.pushStats.failed += 1; this.pushStats.last_error = (err as Error).message.slice(0, 160);
+      this.deps.log(`claude: disk push for ${runner} failed: ${this.pushStats.last_error}`);
     }
   }
 
