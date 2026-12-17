@@ -924,15 +924,22 @@ Wake-on-LAN is set up for them on a wired NIC: docs/ops/wake-homepc.md) with
 a Wake-on-LAN magic packet. casa runs in Docker on another box, so an
 always-on runner on the same LAN sends it (op `wake`, `src/wake.mjs`: node
 dgram to the broadcast, 255.255.255.255 and the machine's address, UDP 9 and
-7). In `/opt/casa/.env`:
+7). casa also sends it itself (casa's `src/wol.ts`; from Docker only the
+unicast can leave, so it is "unverified") and falls back through the relay
+runners in order: every wake (button, wake_pc, auto-wake, image/harness
+`wake: true`, the TV box) goes through casa's `ClaudeHub.sendMagic`, and when
+nothing is sent the error names each relay and why. In `/opt/casa/.env`:
 
 ```
-CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.179:ct105
+CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.122:ct105
+CASA_CLAUDE_WAKE_DIRECT=1        # default; 0 = casa does not send it itself
 ```
 
-`<runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<waker runner>`, comma
-separated. Bad entries are logged and shown on Usage → Machines. **Update the
-waker's runner first** (it must advertise `wake1`), then casa.
+`<runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<relay runner>[+relay…]`,
+comma separated (`…:ct105+lanbox` tries ct105, then lanbox). Bad entries are
+logged and shown on Usage → Machines. **Update the relays' runners first**
+(they must advertise `wake1`), then casa. docs/ops/wake-homepc.md "Relays"
+has what leaves CT117 and how to make casa's own packet reliable.
 
 Every casa-started manager and worker also has **`mcp__casa__wake_pc
 {machine, wait_s?}`** (`src/wakepc.mjs`, casa's `src/wake-agent.ts`): the same
@@ -945,7 +952,8 @@ not running" from "asleep or off" (docs/ops/wake-homepc.md). Without
 
 A message sent or a chat started while the machine is offline is queued AND
 wakes it automatically (audited as `<user> (auto)`; the same 10 s de-dupe as
-the button). The chat says "Queued: waking Home PC…", and says plainly if it
+the button; after a wake that did not come back, messages do not wake it
+again for 3 min and the chat says until when). The chat says "Queued: waking Home PC…", and says plainly if it
 did not come back.
 In `/opt/casa/config/policy.yaml`, under `surfaces:`:
 

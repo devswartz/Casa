@@ -128,7 +128,7 @@ test('AUTO WAKE: a machine that does not come back is said plainly in the chat; 
   const row = await sleptSession(h);
   await h.hub.send(h.store.get(row.id), { text: 'x', by: 'devon' });
   await until(() => wakeOf(h).state === 'failed');
-  await until(() => notes(h, row.id).some((n) => n.level === 'error' && /^Home PC didn't wake \(it may be shut down or hibernating\)/.test(n.text)));
+  await until(() => notes(h, row.id).some((n) => n.level === 'error' && /^Home PC didn't wake: homepc did not come back within \d+ min\b.*The message stays queued/.test(n.text)));
   assert.equal(h.store.queued('homepc').length, 1, 'still held');
   assert.ok(h.audits.some((x) => x.method === 'claude.runner_wake' && x.user === 'devon (auto)' && x.decision === 'deny'));
 });
@@ -138,7 +138,7 @@ test('AUTO WAKE: a waker that errors leaves a note saying why', async () => {
   await runner(h.url, 'ct105', { onReq: (f) => (f.op === 'wake' ? new Error('wake: no route to the LAN') : undefined) });
   const row = await sleptSession(h);
   await h.hub.send(h.store.get(row.id), { text: 'x', by: 'devon' });
-  await until(() => notes(h, row.id).some((n) => n.level === 'error' && /^Could not wake Home PC: wake: no route to the LAN\. The message stays queued/.test(n.text)));
+  await until(() => notes(h, row.id).some((n) => n.level === 'error' && /^Could not wake Home PC: could not wake homepc: nothing was sent; tried casa itself: off \(CASA_CLAUDE_WAKE_DIRECT=0\); ct105: wake: no route to the LAN\. The message stays queued/.test(n.text)));
   assert.equal(h.store.queued('homepc').length, 1);
 });
 

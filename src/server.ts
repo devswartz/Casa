@@ -61,6 +61,7 @@ import { registerLiveRoutes } from './live-routes.js';
 import { PersonAccents } from './person-accent.js';
 import { Avatars } from './avatars.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
+import { probeDirect, sendWakeDirect } from './wol.js';
 import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
 import { DriveSummaries } from './drive-summary.js';
@@ -1163,6 +1164,8 @@ const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtur
   ? new ClaudeHub(new ClaudeStore(env.dataDir), claudeRunners.entries, {
       push, audit, log: (m) => app.log.info(m), signingSecret: env.signingSecret, urlTtlSec: env.assetUrlTtlSec, tz: env.tz,
       defaultMode: env.claudeDefaultMode, build: loadBuildInfo(), wake: claudeWake.entries, wakeProblems: claudeWake.problems,
+      // casa's own magic packet and LAN probe (src/wol.ts): the path that still works with every relay runner down.
+      wakeDirect: env.claudeWakeDirect ? (a) => sendWakeDirect(a) : null, probeDirect: env.claudeWakeDirect ? (ip) => probeDirect(ip) : null,
     })
   : null;
 if (claude) app.log.info(`claude: built from ${claude.build.commit ? claude.build.commit.slice(0, 7) : 'an unknown commit (no build-info.json; runner versions are shown without a head)'}`);

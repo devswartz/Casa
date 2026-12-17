@@ -84,8 +84,10 @@ first probe. One round is:
 
 1. **From a runner on the LAN** (`ClaudeHub.sendWakePacket`, the PC Wake button's
    `wake` op): `tv.box_broadcast`, 255.255.255.255 and the box's address, UDP 9 and 7
-   (6 datagrams). The runner is `tv.box_waker`, else the waker of the first
-   `CASA_CLAUDE_WAKE` entry (ct105 today).
+   (6 datagrams). The runner is `tv.box_waker`, else the relays of the first
+   `CASA_CLAUDE_WAKE` entry in order (ct105 today). Since 2026-12-17 this goes
+   through the shared `ClaudeHub.sendMagic`, which also sends casa's own copy
+   first (docs/ops/wake-homepc.md "Relays").
 2. **From casa itself**: ONE directed packet to the box's address UDP 9 (with no
    box address, the broadcast on UDP 9; it only helps on a host-network install).
 

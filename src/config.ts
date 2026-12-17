@@ -257,6 +257,8 @@ export const env = {
   claudeRunners: process.env.CASA_CLAUDE_RUNNERS ?? '',
   /** Machines casa can Wake-on-LAN: runner:mac:broadcast:ip:waker, comma separated (src/claude.ts parseWake). */
   claudeWake: process.env.CASA_CLAUDE_WAKE ?? '',
+  /** casa sends the magic packet itself too (src/wol.ts), before the relay runners; '0' turns it off. */
+  claudeWakeDirect: (process.env.CASA_CLAUDE_WAKE_DIRECT ?? '1').trim() !== '0',
   /*
    * Permission mode for NEW phone sessions: full access, the same as this
    * box's own Claude Code (Devon, 2026-12-01: "it should be assumed claude

@@ -67,7 +67,7 @@ const wakeOf = (hub, id) => hub.runnerList().find((r) => r.id === id).wake;
 
 test('parseWake: the five fields, strictly; bad entries are reported and skipped', () => {
   const ids = ['ct105', 'homepc'];
-  assert.deepEqual(parseWake(WAKE, ids), { entries: [{ runner: 'homepc', mac: '08B4D2EC4F28', broadcast: '192.168.12.255', ip: '192.168.12.179', waker: 'ct105' }], problems: [] });
+  assert.deepEqual(parseWake(WAKE, ids), { entries: [{ runner: 'homepc', mac: '08B4D2EC4F28', broadcast: '192.168.12.255', ip: '192.168.12.179', waker: 'ct105', relays: ['ct105'] }], problems: [] });
   assert.equal(parseWake('homepc:08b4d2ec4f28:192.168.12.255:192.168.12.179:ct105').entries[0].mac, '08B4D2EC4F28');
   assert.deepEqual(parseWake('', ids), { entries: [], problems: [] });
   const bad = [
@@ -126,7 +126,7 @@ test('route: waker offline or without wake1, no wake entry, unknown runner, a se
   let r = await h.post('/api/v1/claude/runners/homepc/wake');
   assert.equal(r.statusCode, 409);
   assert.equal(r.json().error, 'wake_unavailable');
-  assert.match(r.json().detail, /ct105.*offline.*nothing was sent/);
+  assert.match(r.json().detail, /nothing was sent; tried .*ct105: offline/);
   const old = await runner(h.url, 'ct105', { features: ['accounts1'], onReq: okWaker });
   r = await h.post('/api/v1/claude/runners/homepc/wake');
   assert.equal(r.statusCode, 409);
@@ -138,8 +138,8 @@ test('route: waker offline or without wake1, no wake entry, unknown runner, a se
   await until(() => !h.hub.online('ct105'));
   const bad = await runner(h.url, 'ct105', { onReq: (f) => (f.op === 'wake' ? new Error('wake: the MAC must be 12 hex digits') : { ok: true }) });
   r = await h.post('/api/v1/claude/runners/homepc/wake');
-  assert.equal(r.statusCode, 422);
-  assert.match(r.json().detail, /12 hex/);
+  assert.equal(r.statusCode, 409, 'every relay failed: nothing was sent, each named');
+  assert.match(r.json().detail, /nothing was sent; tried .*ct105: wake: the MAC must be 12 hex/);
   assert.equal(wakeOf(h.hub, 'homepc').state, null);
   bad.ws.close();
   await until(() => !h.hub.online('ct105'));
@@ -229,11 +229,11 @@ test('UI: New session offers the sleeping machine; starting there wakes it (no b
 test('sendWakePacket (the TV box): the default waker sends it with the box address; offline / too old / no waker are plain refusals', async () => {
   const { hub, url } = await setup();
   const box = { mac: '6c:4b:90:b0:a3:57', broadcast: '192.168.12.255', ip: '192.168.12.112' };
-  await assert.rejects(hub.sendWakePacket(box), /ct105, which sends them on the LAN, is offline/);
+  await assert.rejects(hub.sendWakePacket(box), /nothing was sent; tried .*ct105: offline/);
   const ct = await runner(url, 'ct105', { onReq: okWaker });
   assert.deepEqual(await hub.sendWakePacket(box), { by: 'ct105', sent: 2 }, 'the waker of the first CASA_CLAUDE_WAKE entry');
   assert.deepEqual(ct.wakeReqs().at(-1).args, box, 'the box address goes with it, for the directed packet');
-  await assert.rejects(hub.sendWakePacket(box, 'homepc'), /homepc, which sends them on the LAN, is offline/);
+  await assert.rejects(hub.sendWakePacket(box, 'homepc'), /nothing was sent; tried .*homepc: offline/);
   const none = await setup({ wake: '' });
   await assert.rejects(none.hub.sendWakePacket(box), /no runner on the LAN is set to send them/);
   const old = await setup();

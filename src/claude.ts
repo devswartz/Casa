@@ -27,10 +27,11 @@
  * account is refused.
  *
  * A sleeping machine can be woken from casa's Wake button (Wake-on-LAN). The
- * packet must come from the LAN, so another, always-on runner sends it:
- *     CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.179:ct105
- * i.e. <runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<waker runner>, comma
- * separated. Bad entries are logged and ignored, never guessed at.
+ * packet must come from the LAN: casa sends it itself (src/wol.ts, unverified
+ * from Docker) AND asks an always-on runner on the LAN, then the next relay:
+ *     CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.179:ct105+workpc
+ * i.e. <runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<relay runner>[+relay…],
+ * comma separated. Bad entries are logged and ignored, never guessed at.
  *
  * Absent on the demo instance — no runners configured, and fixture mode
  * refuses on top — so the surface does not exist there at all.
@@ -84,28 +85,36 @@ export function parseRunners(spec: string): { entries: RunnerEntry[]; problems: 
   return { entries, problems };
 }
 
-/** A machine casa can wake, and the runner that sends the packet for it. */
-export interface WakeEntry { runner: string; mac: string; broadcast: string; ip: string; waker: string }
+/**
+ * A machine casa can wake, and the runners on its LAN that send the packet
+ * for it, in the order they are tried (`waker` = the first, kept for callers
+ * that name one).
+ */
+export interface WakeEntry { runner: string; mac: string; broadcast: string; ip: string; waker: string; relays: string[] }
 
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 
-/** `runner:mac:broadcast:ip:waker` entries, comma separated. `known` (the configured runner ids) is checked when given. */
+/** `runner:mac:broadcast:ip:relay[+relay…]` entries, comma separated. `known` (the configured runner ids) is checked when given. */
 export function parseWake(spec: string, known?: string[]): { entries: WakeEntry[]; problems: string[] } {
   const entries: WakeEntry[] = [];
   const problems: string[] = [];
   for (const raw of String(spec ?? '').split(',').map((x) => x.trim()).filter(Boolean)) {
     const f = raw.split(':');
-    if (f.length !== 5 || f.some((x) => !x)) { problems.push(`malformed wake entry (want runner:mac:broadcast:ip:waker): ${raw.slice(0, 40)}`); continue; }
+    if (f.length !== 5 || f.some((x) => !x)) { problems.push(`malformed wake entry (want runner:mac:broadcast:ip:relay[+relay…]): ${raw.slice(0, 40)}`); continue; }
     const [runner, mac, broadcast, ip, waker] = f as [string, string, string, string, string];
     if (!RUNNER_ID.test(runner)) { problems.push(`bad wake runner id ${runner}`); continue; }
     if (!/^[0-9a-fA-F]{12}$/.test(mac)) { problems.push(`wake ${runner}: the MAC must be 12 hex digits without separators`); continue; }
     if (!IPV4.test(broadcast) || !IPV4.test(ip)) { problems.push(`wake ${runner}: the broadcast and directed addresses must be IPv4`); continue; }
-    if (!RUNNER_ID.test(waker)) { problems.push(`wake ${runner}: bad waker runner id ${waker}`); continue; }
+    const relays = waker.split('+');
+    const badRelay = relays.find((x) => !RUNNER_ID.test(x));
+    if (badRelay !== undefined) { problems.push(`wake ${runner}: bad waker runner id ${badRelay}`); continue; }
+    if (new Set(relays).size !== relays.length) { problems.push(`wake ${runner}: a relay is listed twice`); continue; }
     if (known && !known.includes(runner)) { problems.push(`wake ${runner}: not a configured runner`); continue; }
-    if (known && !known.includes(waker)) { problems.push(`wake ${runner}: waker ${waker} is not a configured runner`); continue; }
-    if (waker === runner) { problems.push(`wake ${runner}: a machine cannot wake itself`); continue; }
+    const unknownRelay = known ? relays.find((x) => !known.includes(x)) : undefined;
+    if (unknownRelay) { problems.push(`wake ${runner}: waker ${unknownRelay} is not a configured runner`); continue; }
+    if (relays.includes(runner)) { problems.push(`wake ${runner}: a machine cannot wake itself`); continue; }
     if (entries.some((e) => e.runner === runner)) { problems.push(`duplicate wake entry for ${runner}`); continue; }
-    entries.push({ runner, mac: mac.toUpperCase(), broadcast, ip, waker });
+    entries.push({ runner, mac: mac.toUpperCase(), broadcast, ip, waker: relays[0]!, relays });
   }
   return { entries, problems };
 }
@@ -1167,9 +1176,22 @@ export function wakeFailText(runnerId: string, mins: number, host: { up: boolean
 export class UnknownMachineError extends Error {}
 
 /** A wake as the page sees it. `waiting` until the machine's runner says hello. */
-export interface RunnerWake { state: 'waiting' | 'done' | 'failed'; by: string; started: number; ended: number | null; error: string | null; sent: number }
+export interface RunnerWake {
+  state: 'waiting' | 'done' | 'failed'; by: string; started: number; ended: number | null; error: string | null; sent: number;
+  /** Who sent it ("casa", "ct105"); `tried`: one line per relay tried, sent or why not. */
+  via?: string[]; tried?: string[];
+  /** false when only casa itself sent it (from Docker: unverified, docs/ops/wake-homepc.md). */
+  verified?: boolean;
+}
+
+/** The magic packet's fields: the MAC (12 hex), the subnet broadcast and the machine's own address. */
+export type WakePacket = { mac: string; broadcast: string; ip: string };
+/** What sendMagic did: who sent it, how many packets, one line per relay tried. */
+export interface WakeSent { via: string[]; sent: number; tried: string[]; verified: boolean }
 /** A cold boot (from hibernate or off, when WOL is set up for those) takes well over 90 s; a resume from sleep ~10-30 s. */
 export const WAKE_TIMEOUT_MS = 5 * 60_000;
+/** After a wake that failed, a queued message does not wake the same machine again for this long (no wake loops). */
+export const AUTO_WAKE_GAP_MS = 3 * 60_000;
 
 /** An update with no word from the runner for this long is shown as failed. */
 export const UPDATE_SILENT_MS = 20 * 60_000;
@@ -1254,7 +1276,11 @@ export class ClaudeHub {
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo; duplicateProbeMs?: number; wake?: WakeEntry[]; wakeProblems?: string[]; wakeTimeoutMs?: number; queueTtlMs?: number; queueTickMs?: number },
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo; duplicateProbeMs?: number; wake?: WakeEntry[]; wakeProblems?: string[]; wakeTimeoutMs?: number; autoWakeGapMs?: number;
+      /** casa's own packet (src/wol.ts sendWakeDirect); absent or null = off (CASA_CLAUDE_WAKE_DIRECT=0, tests). */
+      wakeDirect?: ((a: WakePacket) => Promise<{ sent: unknown[] }>) | null;
+      /** casa's own TCP probe of a machine (src/wol.ts probeDirect), the fallback when no relay can probe. */
+      probeDirect?: ((ip: string) => Promise<{ up: boolean; open: number[]; refused: number[] }>) | null; queueTtlMs?: number; queueTickMs?: number },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -1937,22 +1963,60 @@ export class ClaudeHub {
 
   // ------------------------------------------------------------- wake ---
   /**
-   * A magic packet for something that is not a runner (the TV box,
-   * src/tv-control.ts): casa sits on a Docker bridge and its own broadcast never
-   * reaches the LAN, so a runner on the LAN sends it (op `wake`: the broadcast,
-   * 255.255.255.255 and `ip`, UDP 9 and 7). `waker` '' = the waker of the first
-   * CASA_CLAUDE_WAKE entry. Rejects with the plain reason when it cannot.
+   * THE one way casa sends a magic packet (the Wake button, wake_pc, a queued
+   * message's auto-wake, generate_image / comfy_run / harness `wake: true`,
+   * the TV box): casa itself first (src/wol.ts; from its Docker bridge only
+   * the unicast to `ip` can leave, so it is never taken as proof), then each
+   * relay runner on the LAN in order until one confirms. Throws a
+   * WakeUnavailableError naming every relay and why it failed when nothing
+   * was sent at all.
    */
-  async sendWakePacket(a: { mac: string; broadcast: string; ip: string }, waker = ''): Promise<{ by: string; sent: number }> {
-    const by = waker || (this.deps.wake ?? [])[0]?.waker || '';
-    if (!by) throw new WakeUnavailableError('no runner on the LAN is set to send them (tv.box_waker, or a CASA_CLAUDE_WAKE entry)');
-    const r = this.runners.get(by);
-    if (!r?.hello || r.ws.readyState !== 1) throw new WakeUnavailableError(`${by}, which sends them on the LAN, ${this.offlineWords(by)}`);
-    if (!(r.hello.features ?? []).includes('wake1')) throw new WakeUnavailableError(`${by}'s runner predates wake; update it first`);
-    const res = await this.request<any>(by, 'wake', { mac: a.mac, broadcast: a.broadcast, ip: a.ip }, 20_000);
-    const sent = Array.isArray(res?.sent) ? res.sent.length : 0;
-    if (!sent) throw new Error(`${by} reported no packet sent`);
-    return { by, sent };
+  async sendMagic(a: WakePacket, relays: string[]): Promise<WakeSent> {
+    const tried: string[] = [];
+    const via: string[] = [];
+    let sent = 0;
+    if (this.deps.wakeDirect) {
+      try {
+        const r = await this.deps.wakeDirect(a);
+        const n = Array.isArray(r?.sent) ? r.sent.length : 0;
+        if (n) { via.push('casa'); sent += n; tried.push(`casa itself: sent ${n} packet(s), unverified (from casa's Docker network only the one to ${a.ip} can reach the LAN)`); }
+        else tried.push('casa itself: sent nothing');
+      } catch (e) { tried.push(`casa itself: ${String((e as Error).message).slice(0, 160)}`); }
+    } else tried.push('casa itself: off (CASA_CLAUDE_WAKE_DIRECT=0)');
+    let verified = false;
+    for (const id of relays) {
+      const r = this.runners.get(id);
+      if (!r?.hello || r.ws.readyState !== 1) { tried.push(`${id}: ${this.offlineWords(id).replace(/^is /, '')}`); continue; }
+      if (!(r.hello.features ?? []).includes('wake1')) { tried.push(`${id}: its runner predates wake; update it first`); continue; }
+      try {
+        const res = await this.request<any>(id, 'wake', { mac: a.mac, broadcast: a.broadcast, ip: a.ip }, 20_000);
+        const n = Array.isArray(res?.sent) ? res.sent.length : 0;
+        if (!n) { tried.push(`${id}: reported no packet sent`); continue; }
+        via.push(id); sent += n; verified = true;
+        tried.push(`${id}: sent ${n} packet(s) on the LAN`);
+        break;
+      } catch (e) { tried.push(`${id}: ${String((e as Error).message).slice(0, 160)}`); }
+    }
+    if (!sent) throw new WakeUnavailableError(`nothing was sent; tried ${tried.join('; ')}${relays.length ? '' : '; no relay runner is set (CASA_CLAUDE_WAKE)'}`);
+    return { via, sent, tried, verified };
+  }
+
+  /** Could a wake be attempted at all right now: casa itself, or a relay connected with wake1. */
+  private wakePathReady(w: WakeEntry): boolean {
+    if (this.deps.wakeDirect) return true;
+    return w.relays.some((id) => { const r = this.runners.get(id); return !!r?.hello && r.ws.readyState === 1 && (r.hello.features ?? []).includes('wake1'); });
+  }
+
+  /**
+   * A magic packet for something that is not a runner (the TV box,
+   * src/tv-control.ts), through sendMagic. `waker` '' = the relays of the
+   * first CASA_CLAUDE_WAKE entry. Rejects with the plain reason when it cannot.
+   */
+  async sendWakePacket(a: WakePacket, waker = ''): Promise<{ by: string; sent: number }> {
+    const relays = waker ? [waker] : ((this.deps.wake ?? [])[0]?.relays ?? []);
+    if (!relays.length && !this.deps.wakeDirect) throw new WakeUnavailableError('no runner on the LAN is set to send them (tv.box_waker, or a CASA_CLAUDE_WAKE entry)');
+    const r = await this.sendMagic(a, relays);
+    return { by: r.via.join('+'), sent: r.sent };
   }
 
   wakeEntry(runnerId: string): WakeEntry | null { return (this.deps.wake ?? []).find((w) => w.runner === runnerId) ?? null; }
@@ -1978,13 +2042,14 @@ export class ClaudeHub {
     const cur = this.wakes.get(runnerId);
     // A second tap right after the first is the same wake, not another packet.
     if (cur?.state === 'waiting' && Date.now() - cur.started < 10_000) return { already_online: false, wake: cur };
-    const waker = this.runners.get(w.waker);
-    if (!waker?.hello || waker.ws.readyState !== 1) throw new WakeUnavailableError(`${w.waker}, which sends the wake packet for ${runnerId}, ${this.offlineWords(w.waker)}; nothing was sent`);
-    if (!(waker.hello.features ?? []).includes('wake1')) throw new WakeUnavailableError(`${w.waker}'s runner predates wake; update it first`);
-    const res = await this.request<any>(w.waker, 'wake', { mac: w.mac, broadcast: w.broadcast, ip: w.ip }, 20_000);
-    const sent = Array.isArray(res?.sent) ? res.sent.length : 0;
-    if (!sent) throw new Error(`${w.waker} reported no packet sent`);
-    const wake: RunnerWake = { state: 'waiting', by, started: Date.now(), ended: null, error: null, sent };
+    let r: WakeSent;
+    try { r = await this.sendMagic(w, w.relays); } catch (e) {
+      this.deps.log(`claude: wake of ${runnerId} could not be sent: ${(e as Error).message}`);
+      if (e instanceof WakeUnavailableError) throw new WakeUnavailableError(`could not wake ${runnerId}: ${e.message}`);
+      throw e;
+    }
+    if (!r.verified) this.deps.log(`claude: wake of ${runnerId}: only casa itself sent it (${r.tried.join('; ')})`);
+    const wake: RunnerWake = { state: 'waiting', by, started: Date.now(), ended: null, error: null, sent: r.sent, via: r.via, tried: r.tried, verified: r.verified };
     this.wakes.set(runnerId, wake);
     clearTimeout(this.wakeTimers.get(runnerId));
     const t = setTimeout(() => this.wakeFinish(runnerId, wake, 'failed'), this.deps.wakeTimeoutMs ?? WAKE_TIMEOUT_MS);
@@ -2000,13 +2065,18 @@ export class ClaudeHub {
    * its de-dupe). True when a wake is underway, so the chat can say so; an
    * attempt that fails says why under the message.
    */
-  private autoWake(row: SessionRow, by: string): boolean {
+  private autoWake(row: SessionRow, by: string): { waking: boolean; why?: string } {
     const w = this.wakeEntry(row.runner);
-    if (!w || this.online(row.runner)) return false;
+    if (!w || this.online(row.runner)) return { waking: false };
     const cur = this.wakes.get(row.runner);
-    if (cur?.state === 'waiting' || this.wakeSending.has(row.runner)) return true;
-    const waker = this.runners.get(w.waker);
-    if (!waker?.hello || waker.ws.readyState !== 1 || !(waker.hello.features ?? []).includes('wake1')) return false;
+    if (cur?.state === 'waiting' || this.wakeSending.has(row.runner)) return { waking: true };
+    if (!this.wakePathReady(w)) return { waking: false, why: `it cannot be woken now: ${w.relays.join(', ') || 'its relay'} offline and casa's own packet is off` };
+    // No wake loops: a machine that just failed to wake is not woken again by every message (Wake by hand still can).
+    const gap = this.deps.autoWakeGapMs ?? AUTO_WAKE_GAP_MS;
+    if (cur?.state === 'failed' && cur.ended && Date.now() - cur.ended < gap) {
+      const t = new Date(cur.ended + gap).toISOString().slice(11, 16);
+      return { waking: false, why: `it did not wake ${Math.max(1, Math.round((Date.now() - cur.ended) / 60_000))} min ago, so it is not woken again until ${t} UTC (Wake on Machines tries now)` };
+    }
     const who = `${by} (auto)`;
     this.deps.audit?.log({ user: who, role: 'admin', source: 'system', method: 'claude.runner_wake', target: row.runner, params: { auto: true, session: row.id }, decision: 'allow', reason: 'a message was queued for it while it was offline' });
     this.wakeRunner(row.runner, who).catch((e) => {
@@ -2015,7 +2085,7 @@ export class ClaudeHub {
       const r = this.store.get(row.id);
       if (r) this.ingest(r, null, Date.now(), { k: 'note', level: 'error', text: `Could not wake ${machine}: ${(e as Error).message}. The message stays queued until it reconnects.` });
     });
-    return true;
+    return { waking: true };
   }
 
   private machineOf(row: SessionRow): string {
@@ -2035,11 +2105,13 @@ export class ClaudeHub {
     wake.ended = Date.now();
     if (state === 'failed') {
       const mins = Math.round((this.deps.wakeTimeoutMs ?? WAKE_TIMEOUT_MS) / 60_000);
-      wake.error = wakeFailText(runnerId, mins, null);
+      // Only casa itself sent it: say so, it may never have reached the LAN (docs/ops/wake-homepc.md).
+      const unverified = wake.verified === false ? `. Only casa itself sent the packet, which may not reach the LAN from its Docker network (${(wake.tried ?? []).filter((t) => !t.startsWith('casa')).join('; ') || 'no relay runner set'})` : '';
+      wake.error = wakeFailText(runnerId, mins, null) + unverified;
       // Say which failure it was: the OS answering on the LAN means it IS awake and only its runner is missing.
       void this.probeHost(runnerId).then((h) => {
         if (!h || this.wakes.get(runnerId) !== wake || wake.state !== 'failed') return;
-        wake.error = wakeFailText(runnerId, mins, h);
+        wake.error = wakeFailText(runnerId, mins, h) + unverified;
         this.broadcastOverview();
       });
     }
@@ -2050,7 +2122,7 @@ export class ClaudeHub {
     if (state === 'failed') {
       for (const sid of new Set(this.store.queued(runnerId).map((q) => q.session_id))) {
         const row = this.store.get(sid);
-        if (row) this.ingest(row, null, Date.now(), { k: 'note', level: 'error', text: `${this.machineOf(row)} didn't wake (it may be shut down or hibernating). The message stays queued and delivers if it comes back.` });
+        if (row) this.ingest(row, null, Date.now(), { k: 'note', level: 'error', text: `${this.machineOf(row)} didn't wake: ${wake.error}. The message stays queued and delivers if it comes back.` });
       }
     }
     this.broadcastOverview();
@@ -2060,9 +2132,8 @@ export class ClaudeHub {
   private wakeView(runnerId: string) {
     const w = this.wakeEntry(runnerId);
     if (!w) return null;
-    const waker = this.runners.get(w.waker);
-    const ready = !!waker?.hello && waker.ws.readyState === 1 && (waker.hello.features ?? []).includes('wake1');
-    return { waker: w.waker, ready, ...(this.wakes.get(runnerId) ?? { state: null, by: null, started: null, ended: null, error: null, sent: 0 }) };
+    const relays = w.relays.map((id) => { const r = this.runners.get(id); return { id, online: !!r?.hello && r.ws.readyState === 1, wake1: !!(r?.hello?.features ?? []).includes('wake1') }; });
+    return { waker: [...(this.deps.wakeDirect ? ['casa'] : []), ...w.relays].join(' / '), relays, direct: !!this.deps.wakeDirect, ready: this.wakePathReady(w), ...(this.wakes.get(runnerId) ?? { state: null, by: null, started: null, ended: null, error: null, sent: 0 }) };
   }
 
   /**
@@ -2086,21 +2157,30 @@ export class ClaudeHub {
   }
 
   /**
-   * Is the machine's OS up on the LAN? Its waker runner tries a TCP handshake
-   * (op probe, runner/src/wake.mjs): asleep/off answers nothing, awake answers
-   * even with its casa runner dead. null when it cannot be asked (no entry,
-   * waker offline or predating probe1); `error` when asking failed.
+   * Is the machine's OS up on the LAN? A relay runner (op probe,
+   * runner/src/wake.mjs), else casa itself (src/wol.ts probeDirect), tries a
+   * TCP handshake: asleep/off answers nothing, awake answers even with its
+   * casa runner dead. null when nobody can ask (no entry, no relay with
+   * probe1 and casa's own probe off); `error` when asking failed.
    */
-  async probeHost(runnerId: string): Promise<{ up: boolean; open: number[]; refused: number[]; at: number } | { error: string } | null> {
+  async probeHost(runnerId: string): Promise<{ up: boolean; open: number[]; refused: number[]; at: number; by?: string } | { error: string } | null> {
     const w = this.wakeEntry(runnerId);
     if (!w || !w.ip) return null;
-    const waker = this.runners.get(w.waker);
-    if (!waker?.hello || waker.ws.readyState !== 1 || !(waker.hello.features ?? []).includes('probe1')) return null;
-    try {
-      const r = await this.request<any>(w.waker, 'probe', { ip: w.ip }, 15_000);
-      if (typeof r?.up !== 'boolean') return { error: `${w.waker} answered probe with no result` };
-      return { up: r.up, open: Array.isArray(r.open) ? r.open : [], refused: Array.isArray(r.refused) ? r.refused : [], at: Date.now() };
-    } catch (e) { return { error: `${w.waker} could not probe ${w.ip}: ${String((e as Error).message).slice(0, 200)}` }; }
+    const errors: string[] = [];
+    // A relay on the LAN first, then casa itself (TCP passes casa's Docker NAT fine).
+    for (const id of w.relays) {
+      const r = this.runners.get(id);
+      if (!r?.hello || r.ws.readyState !== 1 || !(r.hello.features ?? []).includes('probe1')) continue;
+      try {
+        const res = await this.request<any>(id, 'probe', { ip: w.ip }, 15_000);
+        if (typeof res?.up !== 'boolean') { errors.push(`${id} answered probe with no result`); continue; }
+        return { up: res.up, open: Array.isArray(res.open) ? res.open : [], refused: Array.isArray(res.refused) ? res.refused : [], at: Date.now(), by: id };
+      } catch (e) { errors.push(`${id} could not probe ${w.ip}: ${String((e as Error).message).slice(0, 200)}`); }
+    }
+    if (this.deps.probeDirect) {
+      try { return { ...(await this.deps.probeDirect(w.ip)), at: Date.now(), by: 'casa' }; } catch (e) { errors.push(`casa could not probe ${w.ip}: ${String((e as Error).message).slice(0, 200)}`); }
+    }
+    return errors.length ? { error: errors.join('; ') } : null;
   }
 
   /** wake_pc's view of one machine: its runner connected?, the wake underway, and whether its OS answers on the LAN. */
@@ -3020,8 +3100,9 @@ export class ClaudeHub {
     const machine = this.machineOf(row);
     const why = this.online(row.runner) ? `${machine} is updating its runner` : `${machine} ${this.offlineWords(row.runner)}`;
     // Offline and wakeable: woken now, so the message does not wait for Devon to notice.
-    const waking = !this.online(row.runner) && this.autoWake(row, m.by);
-    const text = waking ? `Queued: waking ${machine}… ${op === 'start' ? 'The chat starts' : 'It delivers'} when ${machine} is back.` : `Queued: delivers when ${machine} reconnects (${why})`;
+    const aw = this.online(row.runner) ? { waking: false } as { waking: boolean; why?: string } : this.autoWake(row, m.by);
+    const waking = aw.waking;
+    const text = waking ? `Queued: waking ${machine}… ${op === 'start' ? 'The chat starts' : 'It delivers'} when ${machine} is back.` : `Queued: delivers when ${machine} reconnects (${why}${aw.why ? `; ${aw.why}` : ''})`;
     this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'warn', text, queued: qid });
     this.deps.log(`claude: held ${op === 'start' ? 'start' : 'message'} ${qid} for ${row.id.slice(0, 8)} on ${row.runner} (${why}${waking ? '; waking it' : ''})`);
   }
