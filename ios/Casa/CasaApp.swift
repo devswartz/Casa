@@ -37,6 +37,8 @@ struct CasaApp: App {
              */
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
+                // A share the extension saved but could not open Casa for.
+                if let p = ShareHandoff.pendingPath() { router.path = p }
                 CollectorController.shared.applicationDidBecomeActive()
                 AppDelegate.refreshGlanceSurfaces()
             }
@@ -147,6 +149,13 @@ final class Router: ObservableObject {
 
     func handle(_ url: URL) {
         guard url.scheme == "casa" else { return }
+        // casa://share?… from the share extension: Kitchen -> Add recipe,
+        // a hash route rather than a path (ShareHandoff). Nil = already
+        // delivered or not a well-formed share: stay where we are.
+        if url.host == ShareLink.host {
+            if let p = ShareHandoff.path(for: url) { path = p }
+            return
+        }
         var p = "/" + (url.host ?? "")
         if !url.path.isEmpty { p += url.path }
         if let q = url.query, !q.isEmpty { p += "?" + q }

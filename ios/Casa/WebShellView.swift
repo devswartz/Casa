@@ -290,6 +290,22 @@ struct WebShellView: UIViewRepresentable {
             case "collectorStatus":
                 deliverCollectorStatus(CollectorController.shared.status())
 
+            /*
+             * Kitchen -> Add recipe, opened from the share sheet with
+             * `image=<id>` in its hash, asks for the photo:
+             *   { type: "sharedImage", id: "<id>" }
+             * and gets window.casaSharedImage({id, type, base64} | {id, error})
+             * plus a "casa:sharedimage" event (ShareHandoff.imageMessage).
+             * Same origin rule as the composer: only our own top frame.
+             */
+            case "sharedImage":
+                let host = message.frameInfo.securityOrigin.host
+                guard message.frameInfo.isMainFrame,
+                      host == URL(string: casaOrigin)?.host || host == "demo.devswartz.com" else { return }
+                let json = ShareHandoff.imageMessage(id: body["id"] as? String ?? "")
+                web?.evaluateJavaScript("window.casaSharedImage=\(json);"
+                    + "window.dispatchEvent(new Event(\"casa:sharedimage\"));")
+
             default:
                 break
             }

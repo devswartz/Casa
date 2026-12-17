@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Same standard keys as CasaNotifications/Info.plist, for the same
+       reasons (see the comments there): XcodeGen does not synthesise them
+       for a target with its own INFOPLIST_FILE, and an extension without
+       CFBundleIdentifier fails ValidateEmbeddedBinary. -->
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+  <key>CFBundlePackageType</key><string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>$(DEVELOPMENT_LANGUAGE)</string>
+  <!-- The name under the icon in the share sheet. -->
+  <key>CFBundleDisplayName</key><string>Casa</string>
+  <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+  <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+  <!-- Must equal the app's at upload. CI stamps only the app's and
+       CasaNotifications' plists; variant-share.yml's post-build script copies
+       the app's value into the built plist until ios.yml stamps this file too
+       (docs/ops/ios-share-extension.md, "Workflow patch"). -->
+  <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.share-services</string>
+    <key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).ShareViewController</string>
+    <key>NSExtensionAttributes</key>
+    <dict>
+      <!-- One link, some text, or one photo. Casa is offered for exactly
+           these and nothing else (no files, no movies). -->
+      <key>NSExtensionActivationRule</key>
+      <dict>
+        <key>NSExtensionActivationSupportsWebURLWithMaxCount</key><integer>1</integer>
+        <key>NSExtensionActivationSupportsText</key><true/>
+        <key>NSExtensionActivationSupportsImageWithMaxCount</key><integer>1</integer>
+      </dict>
+    </dict>
+  </dict>
+</dict>
+</plist>
