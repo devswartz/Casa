@@ -48,12 +48,29 @@ test('what needs Devon is never hidden', () => {
     wk('d', 'm', { team_state: 'blocked', status: 'done' }), wk('e', 'm', { status: 'lost' }), wk('f', 'm', { team_state: 'done', status: 'done' }),
   ];
   const quiet = [wk('g', 'm'), wk('h', 'm', { team_state: 'done', status: 'done' }), wk('i', 'm', { team_state: 'asking' })];
-  const { shown, hidden } = splitAgents([...keep, ...quiet], m, { on: true, scope: 'all', projects: [] }, [{ sid: 'f' }]);
+  const { shown, hidden } = splitAgents([...keep, ...quiet], m, { on: true, scope: 'all', projects: [] }, [{ sid: 'f' }], NOW);
   assert.deepEqual(shown.map((x) => x.id).sort(), ['a', 'b', 'c', 'd', 'e', 'f']);
   assert.deepEqual(hidden.map((x) => x.id).sort(), ['g', 'h', 'i']);
   // asking its manager is hidden only while the manager can answer
   assert.equal(needsDevon(wk('i', 'm', { team_state: 'asking' }), mgr('m', 'U', { status: 'lost' })), true);
   assert.equal(needsDevon(wk('i', 'm', { team_state: 'asking' }), mgr('m', 'U', { runner_offline: true })), true);
+});
+
+test('a stale failure does not need Devon: seen since, or over a day old (Suite › Presentations, 2026-12-17)', () => {
+  const m = mgr('m', 'U', { seen_at: NOW - 60_000 });   // he opened the manager a minute ago
+  const old = { team_state: 'failed', status: 'done', last_activity: NOW - 3_600_000 };
+  assert.equal(needsDevon(wk('a', 'm', old), m, new Set(), NOW), false, 'failed before he last looked');
+  assert.equal(needsDevon(wk('b', 'm', { ...old, team_state: 'blocked' }), m, new Set(), NOW), false);
+  assert.equal(needsDevon(wk('c', 'm', { ...old, status: 'lost' }), m, new Set(), NOW), false, 'a lost session that reported failed');
+  assert.equal(needsDevon(wk('d', 'm', { ...old, last_activity: NOW - 30_000 }), m, new Set(), NOW), true, 'failed after he looked: still news');
+  const never = mgr('m', 'U', { seen_at: null });
+  assert.equal(needsDevon(wk('e', 'm', { ...old, last_activity: NOW - 25 * 3_600_000 }), never, new Set(), NOW), false, 'over a day old');
+  // what is really waiting on him never ages out
+  assert.equal(needsDevon(wk('f', 'm', { ...old, pending: 1 }), m, new Set(), NOW), true);
+  assert.equal(needsDevon(wk('g', 'm', old), m, new Set(['g']), NOW), true, 'an item in Needs-you');
+  // a stale failure folds into the peek instead of standing on the row
+  const { shown, hidden } = splitAgents([wk('a', 'm', old)], m, { on: true, scope: 'all', projects: [] }, [], NOW);
+  assert.deepEqual([shown.length, hidden.map((x) => x.id)], [0, ['a']]);
 });
 
 test('setting off: nothing is hidden', () => {
@@ -139,6 +156,13 @@ test('Suite: a part that needs Devon folds too and says so on the lead; no live 
   assert.match(html, /Suite Lists<\/b><span class="tw wait">Needs you/);
   const failed = suiteSessions().map((s) => (s.id === 'm3w2' ? { ...s, team_state: 'failed' } : s));
   assert.match(listHtml({ ...ov(failed), project_leads: LEADS }, {}, NOW, {}, { agents: on }), /1 needs you/);
+  // The live case (2026-12-17): Presentations' "CI and push" worker failed yesterday, the manager retried it
+  // and Devon has opened Presentations since. Nothing waits on him: neither the lead's button nor the sub-row says so.
+  const settled = suiteSessions({ 'Suite Presentations': { seen_at: NOW - 60_000 } })
+    .map((s) => (s.id === 'm5w2' ? { ...s, team_state: 'failed', last_activity: NOW - 21 * 3_600_000 } : s));
+  const sh = listHtml({ ...ov(settled), project_leads: LEADS }, {}, NOW, {}, { agents: on, agentsOpen: { m0: true } });
+  assert.doesNotMatch(sh, /needs? you/);
+  assert.doesNotMatch(sh, /Suite Presentations<\/b><span class="tw wait">/);
   assert.deepEqual(rowsOf(listHtml({ ...ov(failed), project_leads: LEADS }, {}, NOW, {}, { agents: on })), ['m0']);
   const t = teams(suiteSessions());
   assert.equal(foldLeads(t.slice(1), [], on).length, 5, 'Suite archived: the parts show as before');

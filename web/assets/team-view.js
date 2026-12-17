@@ -12,9 +12,9 @@
  *     deploy" toggle and the team's total;
  *   - a worker's view is read-only: no composer, one Stop button.
  */
-import { svg } from './icons.js?v=103';
-import { esc } from './parts.js?v=103';
-import { ago } from './usage-view.js?v=103';
+import { svg } from './icons.js?v=104';
+import { esc } from './parts.js?v=104';
+import { ago } from './usage-view.js?v=104';
 
 /** Worker states, as words and a tone. `asking` reads from the manager's side. */
 export const STATE = {
@@ -286,6 +286,8 @@ export function crewWords(c) {
 export const STALE_CREW_MS = 6 * 3_600_000;
 /** A failed/blocked worker stays on the row at most this long, however long ago Devon looked. */
 export const FAILED_CREW_MS = 24 * 3_600_000;
+/** Since when a finished worker is "current" for this manager: when Devon last opened it, else the last 12 h. */
+export const crewSince = (manager, now = Date.now()) => manager?.seen_at ?? now - CREW_RECENT_MS;
 export function currentCrew(members, since = null, now = Date.now()) {
   if (since == null) return members;
   return members.filter((m) => {
@@ -374,7 +376,7 @@ export function activityLine(manager, members = [], machine = '') {
 export function projectRowHtml({ manager, members = [] }, { where = '', when = '', suffix = '', account = '', machine = '', now = Date.now() } = {}) {
   const name = manager.title || manager.project || 'Project';
   // Only the current crew: the row must not grow with every worker a project ever ran.
-  const crew = currentCrew(members, manager.seen_at ?? Date.now() - CREW_RECENT_MS, now);
+  const crew = currentCrew(members, crewSince(manager, now), now);
   const [line, tone] = activityLine(manager, crew, machine);
   // Its workers run, but the manager itself is idle: the line says so, the badge does not claim "Working".
   const working = tone === 'run' && !idleCrewLine(manager, crew);
