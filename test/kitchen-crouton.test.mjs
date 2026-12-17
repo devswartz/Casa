@@ -150,7 +150,7 @@ test('crouton routes: preview counts, import, photo saved, re-import is idempote
   assert.match(up.body.session, /^[a-f0-9]{24}$/);
   assert.equal(up.body.files, 5);
   // soup new; Toast and again-toast = existing + a second copy of the same key; empty and broken fail.
-  assert.deepEqual(up.body.summary, { recipes: 3, new: 1, existing: 2, duplicate: 0, failed: 2, with_photo: 1 });
+  assert.deepEqual(up.body.summary, { recipes: 3, new: 1, existing: 2, duplicate: 0, failed: 2, with_photo: 1, from_photo: 0 });
   assert.deepEqual(up.body.items.map((i) => [i.title, i.status]), [['Tomato Soup', 'new'], ['Toast', 'existing'], ['TOAST', 'existing'], ['empty.crumb', 'failed'], ['broken.crumb', 'failed']]);
   assert.equal(kitchen.listRecipes('devon').length, 1, 'preview imports nothing');
 
@@ -187,7 +187,7 @@ test('crouton routes: single .crumb files add to one session; duplicates inside 
   assert.equal(a.body.files, 1);
   const b = await call('POST', `${U}?session=${a.body.session}&name=toast-again.crumb`, fx('toast-again.crumb'), OCT);
   assert.equal(b.body.files, 2);
-  assert.deepEqual(b.body.summary, { recipes: 2, new: 1, existing: 0, duplicate: 1, failed: 0, with_photo: 0 });
+  assert.deepEqual(b.body.summary, { recipes: 2, new: 1, existing: 0, duplicate: 1, failed: 0, with_photo: 0, from_photo: 0 });
   const done = await call('POST', `${U}/${a.body.session}/commit`, {}, { 'content-type': 'application/json' });
   assert.equal(done.body.imported, 1);
   assert.equal(done.body.duplicate, 1);
@@ -420,4 +420,145 @@ test('rebuild: a dish photo is never a text source; unsure counts as a dish phot
   assert.equal(done.body.imported, 1);
   const r = kitchen.getRecipe(done.body.ids[0], 'devon');
   assert.ok(!r.image_url, 'the recipe-text picture is not the recipe photo');
+});
+
+/* ------------------------------------- recipes with no text, read from the photo */
+
+const bare = (name, photo, extra = {}) => JSON.stringify({ name, uuid: name, images: photo ? [photo] : [], ingredients: [], steps: [], ...extra });
+const noSteps = (name, photo) => crumb(name, { images: [photo], steps: [] });
+
+test('parseCrumb: no text is allowed when there is a picture; without one it still fails', async () => {
+  const photo = (await png()).toString('base64');
+  const c = parseCrumb(JSON.parse(bare('Butter Chicken', photo)));
+  assert.deepEqual(c.missing, ['ingredients', 'steps']);
+  assert.ok(c.warnings.includes('No text in the export; will read from the photo.'));
+  assert.equal(c.photo_b64, photo);
+  assert.deepEqual(parseCrumb(JSON.parse(noSteps('Half', photo))).missing, ['steps']);
+  assert.deepEqual(parseCrumb(JSON.parse(crumb('Whole'))).missing, []);
+  assert.throws(() => parseCrumb(JSON.parse(bare('Nothing', null))), /empty.*no picture/);
+});
+
+test('crouton: no-text recipe + recipe-text photo is read at import, keeps the photo, stays idempotent', async () => {
+  const f = fakes();
+  const { kitchen, call } = await app({ rebuild: f.rebuild, fetch: f.fetch });
+  const photo = (await png(3)).toString('base64');
+  const z = zip([['b.crumb', bare('Butter Chicken', photo)], ['w.crumb', crumb('Whole Cake')]]);
+  const up = await call('POST', U, z, OCT);
+  assert.equal(up.body.summary.failed, 0, 'not refused');
+  assert.equal(up.body.summary.from_photo, 1);
+  assert.deepEqual(up.body.items.map((i) => i.photo_fill), [['ingredients', 'steps'], []]);
+  const done = await call('POST', `${U}/${up.body.session}/commit`, {}, JSONH);
+  assert.equal(done.body.imported, 2);
+  assert.deepEqual(done.body.failed, []);
+  assert.deepEqual(f.calls.llm, ['image']);
+  const r = kitchen.listRecipes('devon').find((x) => x.title === 'Butter Chicken');
+  const full = kitchen.getRecipe(r.id, 'devon');
+  assert.equal(full.title, 'Butter Chicken', 'the export title is kept');
+  assert.equal(full.ingredients.length, 3);
+  assert.equal(full.steps.length, 2);
+  assert.ok(full.photo && existsSync(join(kitchen.photosDir, full.photo)), 'the photo stays as the picture');
+  assert.ok(!full.tags.includes('needs recipe'));
+  assert.ok(done.body.warnings.some((w) => /read from the photo/.test(w)));
+  const again = await call('POST', U, z, OCT);
+  assert.equal(again.body.summary.new, 0);
+  assert.equal(again.body.summary.existing, 2);
+});
+
+test('crouton: a dish photo with no text is imported flagged "needs a recipe", not refused', async () => {
+  const f = fakes();
+  f.answer.v = { type: 'dish_photo', confidence: 0.97 };
+  const { kitchen, call } = await app({ rebuild: f.rebuild, fetch: f.fetch });
+  const photo = (await png(4)).toString('base64');
+  const up = await call('POST', U, zip([['b.crumb', bare('Butter Chicken', photo)]]), OCT);
+  const done = await call('POST', `${U}/${up.body.session}/commit`, {}, JSONH);
+  assert.equal(done.body.imported, 1);
+  assert.deepEqual(f.calls.llm, [], 'no vision call for a dish photo');
+  const r = kitchen.getRecipe(done.body.ids[0], 'devon');
+  assert.ok(r.tags.includes('needs recipe'));
+  assert.match(r.notes, /^Needs a recipe: .*dish/);
+  assert.ok(r.photo);
+  assert.equal(r.ingredients.length + r.steps.length, 0);
+  // Retry on a dish photo says why and stays flagged.
+  const retry = await call('POST', `/api/v1/kitchen/recipes/${r.id}/read-photo`, {}, JSONH);
+  assert.equal(retry.body.state, 'dish');
+  assert.ok(retry.body.recipe.tags.includes('needs recipe'));
+});
+
+test('crouton: vision failure keeps a draft with the reason; Retry fills it and clears the flag; no key says so', async () => {
+  const f = fakes();
+  let fail = true;
+  const llm = async (i) => { if (fail) throw new Error('vision is down'); return f.rebuild.llm(i); };
+  const { kitchen, call } = await app({ rebuild: { ...f.rebuild, llm }, fetch: f.fetch });
+  const photo = (await png(5)).toString('base64');
+  const up = await call('POST', U, zip([['b.crumb', bare('Butter Chicken', photo, { notes: 'Mum\'s' })]]), OCT);
+  const done = await call('POST', `${U}/${up.body.session}/commit`, {}, JSONH);
+  assert.equal(done.body.imported, 1);
+  const id = done.body.ids[0];
+  let r = kitchen.getRecipe(id, 'devon');
+  assert.ok(r.tags.includes('needs recipe'));
+  assert.match(r.notes, /^Needs a recipe: .*vision is down/);
+  assert.match(r.notes, /Mum's/);
+  assert.ok(r.photo);
+  fail = false;
+  const retry = await call('POST', `/api/v1/kitchen/recipes/${id}/read-photo`, {}, JSONH);
+  assert.equal(retry.body.state, 'filled');
+  r = kitchen.getRecipe(id, 'devon');
+  assert.equal(r.ingredients.length, 3);
+  assert.equal(r.steps.length, 2);
+  assert.ok(!r.tags.includes('needs recipe'));
+  assert.equal(r.notes, "Mum's");
+  assert.ok(r.photo, 'the photo is kept');
+  assert.equal((await call('POST', `/api/v1/kitchen/recipes/${id}/read-photo`, {}, JSONH)).status, 400, 'nothing missing any more');
+
+  const none = await app({ fetch: f.fetch });
+  const u2 = await none.call('POST', U, zip([['b.crumb', bare('Butter Chicken', photo)]]), OCT);
+  const d2 = await none.call('POST', `${U}/${u2.body.session}/commit`, {}, JSONH);
+  assert.equal(d2.body.imported, 1);
+  assert.match(none.kitchen.getRecipe(d2.body.ids[0], 'devon').notes, /not set up/);
+});
+
+test('crouton: a recipe with no steps is filled from the photo (only the missing part) and compared like Rebuild', async () => {
+  const f = fakes();
+  const { kitchen, call } = await app({ rebuild: f.rebuild, fetch: f.fetch });
+  const photo = (await png(6)).toString('base64');
+  const z = zip([['n.crumb', noSteps('Half Recipe', photo)]]);
+  const up = await call('POST', U, z, OCT);
+  assert.deepEqual(up.body.items[0].photo_fill, ['steps']);
+  await call('POST', `${U}/${up.body.session}/rebuild`, {}, JSONH);
+  const p = await waitDone(call, up.body.session);
+  assert.equal(p.items[0].via, 'claude-vision');
+  assert.deepEqual(p.items[0].filled, ['steps']);
+  const item = await call('GET', `${U}/${up.body.session}/item/c1.crumb`);
+  assert.deepEqual(item.body.filled, ['steps']);
+  assert.deepEqual(item.body.original.steps, []);
+  assert.equal(item.body.rebuilt.steps.length, 2);
+  assert.deepEqual(item.body.rebuilt.ingredients.map((i) => i.name), ['flour', 'sugr', 'eggs'], 'existing text is never overwritten (the fake read says "1 cup flour"...)');
+  assert.ok(item.body.rebuilt.ingredients.every((i, n) => i.raw === item.body.original.ingredients[n].raw));
+  const done = await call('POST', `${U}/${up.body.session}/commit`, { accept_sane: true }, JSONH);
+  assert.equal(done.body.rebuilt, 1);
+  const r = kitchen.getRecipe(done.body.ids[0], 'devon');
+  assert.equal(r.steps.length, 2);
+  assert.deepEqual(r.ingredients.map((i) => i.name), ['flour', 'sugr', 'eggs']);
+  assert.ok(r.photo);
+  assert.ok(!r.tags.includes('needs recipe'));
+
+  // Picking the original keeps it as exported, flagged (no silent loss).
+  const up2 = await call('POST', U, zip([['n.crumb', noSteps('Half Two', photo)]]), OCT);
+  const d2 = await call('POST', `${U}/${up2.body.session}/commit`, { choices: { 'c1.crumb': 'original' } }, JSONH);
+  const r2 = kitchen.getRecipe(d2.body.ids[0], 'devon');
+  assert.equal(r2.steps.length, 0);
+  assert.ok(r2.tags.includes('needs recipe'));
+});
+
+test('rebuild: a no-text recipe whose picture is a dish fails visibly (nothing invented)', async () => {
+  const f = fakes();
+  f.answer.v = { type: 'dish_photo', confidence: 0.9 };
+  const { call } = await app({ rebuild: f.rebuild, fetch: f.fetch });
+  const photo = (await png(8)).toString('base64');
+  const up = await call('POST', U, zip([['b.crumb', bare('Dish Only', photo)]]), OCT);
+  await call('POST', `${U}/${up.body.session}/rebuild`, {}, JSONH);
+  const p = await waitDone(call, up.body.session);
+  assert.equal(p.items[0].state, 'failed');
+  assert.match(p.items[0].error, /nothing to tidy/);
+  assert.deepEqual(f.calls.cleanup, []);
 });

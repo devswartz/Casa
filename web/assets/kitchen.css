@@ -270,3 +270,6 @@
 @media (max-width:640px){#view-kitchen .kcmp .kcols{grid-template-columns:1fr}}
 #view-kitchen .kcmp h4{margin:0 0 4px}
 #view-kitchen .kcmp ul,#view-kitchen .kcmp ol{max-height:none;font-size:13px}
+#view-kitchen .kneeds{margin:10px 0;padding:10px 12px;border-radius:14px;background:rgba(220,150,40,.14)}
+#view-kitchen .kneeds p{margin:0 0 8px}
+#view-kitchen .kcrouton .kcrouton-photo{margin:6px 0}

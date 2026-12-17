@@ -9,7 +9,7 @@ import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { CATEGORIES, Kitchen, KitchenError, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
-import { CrumbError, DomainGate, RebuildFailed, compareDrafts, dedupeKey, ensureDir, extractCrumbs, parseCrumb, rebuildOne, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
+import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, dedupeKey, ensureDir, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
 import { registerCatalogRoutes, type CatalogRouteDeps } from './kitchen-catalog-routes.js';
 
@@ -181,8 +181,29 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     return j?.running.has(f) ? 'running' : j?.queue.includes(f) ? 'queued' : (saved?.state ?? null);
   };
   const rbBrief = (session: string, f: string, saved: any) => saved || jobs.get(session)?.running.has(f) || jobs.get(session)?.queue.includes(f)
-    ? { state: rbState(session, f, saved), via: saved?.via ?? null, error: saved?.error ?? null, flags: saved?.cmp?.flags ?? [], sane: !!saved?.cmp?.sane, cached: !!saved?.cached, image: saved?.image ?? null }
+    ? { state: rbState(session, f, saved), via: saved?.via ?? null, error: saved?.error ?? null, flags: saved?.cmp?.flags ?? [], filled: saved?.filled ?? [], sane: !!saved?.cmp?.sane, cached: !!saved?.cached, image: saved?.image ?? null }
     : null;
+
+  /** The picture classifier, cached by picture (null without Claude). */
+  const cachedClassify = () => rbCfg?.classify
+    ? async (small: string, original: string) => {
+      const ck = `cls:v1:${createHash('sha256').update(original).digest('hex')}`;
+      const hit = kitchen.cacheGet(ck);
+      if (hit) return hit;
+      const ans = await rbCfg!.classify!(small);
+      kitchen.cachePut(ck, ans);
+      return ans;
+    } : null;
+  const photoDeps = () => ({ llm: rbCfg?.llm ?? null, classify: cachedClassify(), budget: rbCfg?.budget ?? (() => true), cache: { get: (k: string) => kitchen.cacheGet(k), put: (k: string, v: unknown) => kitchen.cachePut(k, v) } });
+  /** A recipe saved without its text: tagged, and the first line of the notes says why. */
+  const flagNeeds = (input: RecipeInput, reason: string): RecipeInput => ({
+    ...input, tags: [...new Set([...((input.tags as string[]) ?? []), NEEDS_TAG])],
+    notes: `${NEEDS_PREFIX}${reason}${input.notes ? `\n\n${input.notes}` : ''}`.slice(0, 4000),
+  });
+  const unflag = (r: { tags: string[]; notes: string | null }) => ({
+    tags: r.tags.filter((t) => t !== NEEDS_TAG),
+    notes: (r.notes ?? '').replace(new RegExp(`^${NEEDS_PREFIX}.*(\\n\\n|$)`), '').trim() || null,
+  });
 
   /** Rebuild one staged recipe and save the outcome beside it (cached by content, so repeats are free). */
   const rebuildFile = async (session: string, f: string) => {
@@ -194,17 +215,9 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       let res = kitchen.cacheGet(key) as any;
       const cached = !!res;
       if (!res) {
-        const classify = rbCfg!.classify
-          ? async (small: string, original: string) => {
-            const ck = `cls:v1:${createHash('sha256').update(original).digest('hex')}`;
-            const hit = kitchen.cacheGet(ck);
-            if (hit) return hit;
-            const ans = await rbCfg!.classify!(small);
-            kitchen.cachePut(ck, ans);
-            return ans;
-          } : null;
+        const classify = cachedClassify();
         const r = await rebuildOne(parsed, { llm: rbCfg!.llm, cleanup: rbCfg!.cleanup, classify, fetch: deps.fetch, budget: rbCfg!.budget, gate });
-        res = { via: r.via, draft: r.draft, warnings: r.warnings, attempts: r.attempts, image: r.image };
+        res = { via: r.via, draft: r.draft, warnings: r.warnings, attempts: r.attempts, image: r.image, filled: r.filled ?? [] };
         kitchen.cachePut(key, res);
       }
       const cmp = compareDrafts(parsed.recipe, res.draft, res.via);
@@ -228,13 +241,14 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     return {
       recipes: items.length - n('failed'), new: n('new'), existing: n('existing'), duplicate: n('duplicate'), failed: n('failed'),
       with_photo: items.filter((i) => i.status === 'new' && i.has_photo).length,
+      from_photo: items.filter((i) => i.status === 'new' && i.photo_fill.length).length,
     };
   };
   const previewOf = async (session: string) => {
     const dir = join(stageRoot, session);
     const items = await reviewStage(dir, existingKeys());
-    const shown = await Promise.all(items.slice(0, 500).map(async ({ file, title, status, reason, warnings }) => ({
-      file, title, status, reason, warnings, rebuild: rbBrief(session, file, await readRb(dir, file)),
+    const shown = await Promise.all(items.slice(0, 500).map(async ({ file, title, status, reason, warnings, photo_fill }) => ({
+      file, title, status, reason, warnings, photo_fill, rebuild: rbBrief(session, file, await readRb(dir, file)),
     })));
     return { session, files: items.length, summary: summarise(items), items: shown, rebuild_available: !!rbCfg };
   };
@@ -341,7 +355,7 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     let parsed;
     try { parsed = parseCrumb(JSON.parse(await readFile(join(dir, f), 'utf8'))); } catch { return notFound(reply); }
     const saved = await readRb(dir, f);
-    return { file: f, original: parsed.recipe, has_photo: !!parsed.photo_b64, rebuilt: saved?.state === 'done' ? saved.draft : null, rebuild: rbBrief(s, f, saved), warnings: saved?.warnings ?? [], attempts: saved?.attempts ?? [], image: saved?.image ?? null };
+    return { file: f, original: parsed.recipe, has_photo: !!parsed.photo_b64, missing: parsed.photo_b64 ? parsed.missing : [], filled: saved?.filled ?? [], rebuilt: saved?.state === 'done' ? saved.draft : null, rebuild: rbBrief(s, f, saved), warnings: saved?.warnings ?? [], attempts: saved?.attempts ?? [], image: saved?.image ?? null };
   }));
 
   /** Import what is new. Safe to repeat: the same title + source is never added twice. */
@@ -365,14 +379,26 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
         const choice = req.body?.choices?.[it.file] ?? (req.body?.accept_sane && rb?.state === 'done' && rb.cmp?.sane ? 'rebuilt' : 'original');
         let input: RecipeInput = it.parsed.recipe;
         let remotePhoto: string | null = null;
+        const fillable = it.photo_fill.length > 0;
         if (choice === 'rebuilt') {
           if (rb?.state !== 'done') { failed.push({ title: it.title, reason: 'There is no rebuilt version of this recipe.' }); continue; }
           const d = rb.draft, o = it.parsed.recipe;
           input = { ...d, source_url: d.source_url ?? o.source_url, notes: [d.notes, o.notes].filter(Boolean).join('\n\n') || null, tags: [...new Set([...(d.tags ?? []), ...(o.tags as string[] ?? [])])] };
-          // A picture of the recipe text is a source, never the recipe's picture.
-          const textPic = rb.image?.type === 'recipe_text';
+          // A picture of the recipe text is a source, never the recipe's picture (but a recipe the export had no text for keeps it).
+          const textPic = rb.image?.type === 'recipe_text' && !fillable;
           if (textPic) it.parsed.photo_b64 = null;
           if (!it.parsed.photo_b64) remotePhoto = d.image_url ?? null;
+          if (fillable && !(d.ingredients?.length && d.steps?.length)) input = flagNeeds(input, 'the rebuilt version is still missing ingredients or steps.');
+        } else if (fillable) {
+          // No text in the export, but a picture: read it (and say so when it cannot be, never refuse).
+          let why: string | null = null;
+          if (choice === 'original' && req.body?.choices?.[it.file] === 'original') why = 'you chose the Crouton original, which has no recipe text.';
+          else {
+            const rd = await readPhotoRecipe(it.parsed.photo_b64!, it.parsed.recipe, photoDeps());
+            if (rd.state === 'filled') { input = { ...rd.draft }; warnings.push(`${it.title}: ${rd.filled.join(' and ')} read from the photo; check the quantities.`); }
+            else why = rd.reason;
+          }
+          if (why) { input = flagNeeds(input, why); warnings.push(`${it.title}: saved as "${NEEDS_TAG}" (${why}) Open it and press Read the photo again to retry.`); }
         }
         try { id = kitchen.createRecipe(input, p.user); kitchen.markCrouton(dedupeKey(it.title, it.parsed.recipe.source_url as string | null), id); if (choice === 'rebuilt') rebuiltCount++; } catch (e) {
           failed.push({ title: it.title, reason: e instanceof KitchenError ? e.message : String((e as Error)?.message ?? e).slice(0, 200) });
@@ -393,6 +419,31 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       log(p, 'POST /api/v1/kitchen/import/crouton/:session/commit', s, { imported: out.imported, existing: out.existing, duplicate: out.duplicate, failed: failed.length });
       return out;
     } finally { committing.delete(s); }
+  }));
+
+  /**
+   * "Read the photo again": for a recipe saved without ingredients or steps (tagged
+   * "needs recipe"). Reads its picture; fills only the empty parts, never touching text.
+   */
+  app.post('/api/v1/kitchen/recipes/:id/read-photo', guard(async (req, reply, p) => {
+    const id = idOf(req.params.id);
+    const r = id ? kitchen.getRecipe(id, p.user) : null;
+    if (!id || !r) return notFound(reply);
+    if (r.ingredients.length && r.steps.length) return reply.code(400).send({ error: 'This recipe already has ingredients and steps; nothing to read.' });
+    if (!r.photo || !/^[\w-]+\.jpg$/.test(r.photo)) return reply.code(400).send({ error: 'This recipe has no picture to read. Add a photo of the recipe first.' });
+    let b64: string;
+    try { b64 = (await readFile(join(kitchen.photosDir, r.photo))).toString('base64'); } catch { return reply.code(404).send({ error: 'The recipe picture file is missing.' }); }
+    const rd = await readPhotoRecipe(b64, r as any, photoDeps());
+    log(p, 'POST /api/v1/kitchen/recipes/:id/read-photo', String(id), { state: rd.state });
+    if (rd.state === 'filled') {
+      const u = unflag(r);
+      kitchen.updateRecipe(id, { ...rd.draft, tags: u.tags, notes: u.notes } as RecipeInput, p.user);
+      return { state: 'filled', filled: rd.filled, reason: null, recipe: kitchen.getRecipe(id, p.user) };
+    }
+    // Still not readable: keep it flagged, with the newest reason.
+    const u = unflag(r);
+    kitchen.updateRecipe(id, flagNeeds({ ...(r as any), tags: u.tags, notes: u.notes }, rd.reason), p.user);
+    return { state: rd.state, filled: [], reason: rd.reason, recipe: kitchen.getRecipe(id, p.user) };
   }));
 
   /* --------------------------------------------------------- shopping */

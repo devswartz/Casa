@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { open, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -33,11 +34,17 @@ export interface CrumbRecipe {
   photo_b64: string | null;
   /** Things that came through imperfectly (not failures). */
   warnings: string[];
+  /** Parts the export has none of (ingredients and/or steps). With a photo they are read from it (readPhotoRecipe). */
+  missing: Missing[];
   /** Crouton's own folder ids: the export carries no folder names, so they cannot become tags. */
   folders: number;
 }
 
+export type Missing = 'ingredients' | 'steps';
 export class CrumbError extends Error {}
+/** A recipe saved without its text is tagged and says why in the first line of its notes. */
+export const NEEDS_TAG = 'needs recipe';
+export const NEEDS_PREFIX = 'Needs a recipe: ';
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const text = (v: unknown, max = 4000): string | null => {
@@ -102,9 +109,13 @@ export function parseCrumb(data: unknown): CrumbRecipe {
     if (s.isSection === true) sgrp = t.slice(0, 100); else steps.push({ text: t, grp: sgrp });
   }
 
-  if (!ings.length && !steps.length) throw new CrumbError('The recipe is empty (no ingredients and no steps).');
-  if (!ings.length) warnings.push('No ingredients in the export.');
-  if (!steps.length) warnings.push('No steps in the export.');
+  const img = (Array.isArray(data.images) ? data.images : []).find((x) => typeof x === 'string' && x.length > 100)
+    ?? (typeof data.sourceImage === 'string' && data.sourceImage.length > 100 ? data.sourceImage : null);
+  const missing: Missing[] = [...(ings.length ? [] : ['ingredients' as const]), ...(steps.length ? [] : ['steps' as const])];
+  // No text at all is only a failure with no picture to read it from (the picture may be the recipe itself).
+  if (missing.length === 2 && !img) throw new CrumbError('The recipe is empty (no ingredients and no steps) and has no picture to read it from.');
+  if (missing.length === 2) warnings.push('No text in the export; will read from the photo.');
+  else if (missing.length) warnings.push(`No ${missing[0]} in the export${img ? `; will read ${missing[0]} from the photo` : ''}.`);
 
   let source: string | null = text(data.webLink, 2000);
   let notes = text(data.notes, 3000);
@@ -120,8 +131,6 @@ export function parseCrumb(data: unknown): CrumbRecipe {
   const servings = typeof data.serves === 'number' && data.serves > 0 && data.serves <= 1000 ? data.serves : null;
   const tags = (Array.isArray(data.tags) ? data.tags : []).map((t) => (typeof t === 'string' ? t : isObj(t) ? String(t.name ?? '') : '')).filter(Boolean);
 
-  const img = (Array.isArray(data.images) ? data.images : []).find((x) => typeof x === 'string' && x.length > 100)
-    ?? (typeof data.sourceImage === 'string' && data.sourceImage.length > 100 ? data.sourceImage : null);
 
   return {
     recipe: {
@@ -130,6 +139,7 @@ export function parseCrumb(data: unknown): CrumbRecipe {
       tags, notes, ingredients: ings, steps,
     },
     photo_b64: img ?? null,
+    missing,
     warnings,
     folders: Array.isArray(data.folderIDs) ? data.folderIDs.length : 0,
   };
@@ -257,7 +267,7 @@ export async function stageFiles(dir: string): Promise<string[]> {
 export async function ensureDir(dir: string): Promise<void> { await mkdir(dir, { recursive: true }); }
 
 export type CrumbStatus = 'new' | 'existing' | 'duplicate' | 'failed';
-export interface CrumbReview { file: string; title: string; status: CrumbStatus; reason?: string; warnings: string[]; has_photo: boolean; parsed?: CrumbRecipe }
+export interface CrumbReview { file: string; title: string; status: CrumbStatus; reason?: string; warnings: string[]; has_photo: boolean; /** Parts to read from the photo (empty when none are missing or there is no photo). */ photo_fill: Missing[]; parsed?: CrumbRecipe }
 
 /**
  * Read and classify every staged file. `have` is the set of dedupe keys already
@@ -278,9 +288,9 @@ export async function reviewStage(dir: string, have: Set<string>, keep = false):
       const key = dedupeKey(title, c.recipe.source_url as string | null);
       const status: CrumbStatus = have.has(key) ? 'existing' : seen.has(key) ? 'duplicate' : 'new';
       seen.add(key);
-      out.push({ file, title, status, warnings: c.warnings, has_photo: !!c.photo_b64, ...(keep ? { parsed: c } : {}) });
+      out.push({ file, title, status, warnings: c.warnings, has_photo: !!c.photo_b64, photo_fill: c.photo_b64 ? c.missing : [], ...(keep ? { parsed: c } : {}) });
     } catch (e) {
-      out.push({ file, title, status: 'failed', reason: e instanceof CrumbError ? e.message : String((e as Error)?.message ?? e).slice(0, 200), warnings: [], has_photo: false });
+      out.push({ file, title, status: 'failed', reason: e instanceof CrumbError ? e.message : String((e as Error)?.message ?? e).slice(0, 200), warnings: [], has_photo: false, photo_fill: [] });
     }
   }
   return out;
@@ -416,7 +426,7 @@ export interface RebuildDeps {
   budget: () => boolean;
   gate: DomainGate;
 }
-export interface Rebuilt { via: 'json-ld' | 'claude' | 'claude-vision' | 'claude-cleanup'; draft: Draft; warnings: string[]; attempts: Array<{ via: string; error: string }>; image: ImageKind | null }
+export interface Rebuilt { via: 'json-ld' | 'claude' | 'claude-vision' | 'claude-cleanup'; draft: Draft; warnings: string[]; attempts: Array<{ via: string; error: string }>; image: ImageKind | null; /** Parts filled in from the photo (never overwriting text the export had). */ filled?: Missing[] }
 
 const reasonOf = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 240);
 
@@ -450,8 +460,19 @@ export async function rebuildOne(c: CrumbRecipe, deps: RebuildDeps): Promise<Reb
   if (c.photo_b64 && image?.type === 'recipe_text') {
     try {
       const r = await importFromPhoto(Buffer.from(c.photo_b64, 'base64'), { llm: guarded });
+      if (c.missing.length) {
+        // Only the missing parts come from the photo; the export's own text is never replaced.
+        const m = mergeMissing(c.recipe, r.draft);
+        if (!m.filled.length) throw new KitchenError(502, `the photo has no ${c.missing.join(' or ')} to read`);
+        return { via: 'claude-vision', draft: m.draft, warnings: [...r.warnings, `Filled from the photo: ${m.filled.join(' and ')}. The rest is the Crouton text.`], attempts, image, filled: m.filled };
+      }
       return { via: 'claude-vision', draft: { ...r.draft, source_url: url }, warnings: r.warnings, attempts, image };
     } catch (e) { attempts.push({ via: 'photo', error: reasonOf(e) }); }
+  }
+  if (c.missing.length) {
+    // Nothing to tidy: Claude would have to invent the missing part.
+    attempts.push({ via: 'cleanup', error: `no ${c.missing.join(' or ')} in the export${c.photo_b64 ? '' : ' and no picture'}: nothing to tidy it from` });
+    throw new RebuildFailed(attempts, image);
   }
   if (!deps.cleanup) { attempts.push({ via: 'cleanup', error: 'Claude is not set up (ANTHROPIC_API_KEY).' }); throw new RebuildFailed(attempts, image); }
   try {
@@ -461,6 +482,64 @@ export async function rebuildOne(c: CrumbRecipe, deps: RebuildDeps): Promise<Reb
     draft.source_type = url ? 'url' : 'manual';
     return { via: 'claude-cleanup', draft, warnings: ['Tidied by Claude from the Crouton text: compare it with the original.'], attempts, image };
   } catch (e) { attempts.push({ via: 'cleanup', error: reasonOf(e) }); throw new RebuildFailed(attempts, image); }
+}
+
+/** The export's recipe with only its empty parts (and empty fields) filled from a read of the photo. Never overwrites. */
+export function mergeMissing(orig: CrumbRecipe['recipe'], read: Draft): { draft: Draft; filled: Missing[] } {
+  const filled: Missing[] = [];
+  const o = orig as any;
+  let ingredients: Ingredient[] = orig.ingredients, steps = orig.steps;
+  if (!ingredients.length && read.ingredients.length) { ingredients = read.ingredients; filled.push('ingredients'); }
+  if (!steps.length && read.steps.length) { steps = read.steps; filled.push('steps'); }
+  const draft: Draft = {
+    title: orig.title, description: o.description ?? read.description ?? null, servings: o.servings ?? read.servings ?? null,
+    yield_text: o.yield_text ?? read.yield_text ?? null, source_url: o.source_url ?? null, source_type: o.source_url ? 'url' : 'manual', image_url: null,
+    tags: o.tags ?? [], prep_min: o.prep_min ?? read.prep_min ?? null, cook_min: o.cook_min ?? read.cook_min ?? null, total_min: o.total_min ?? read.total_min ?? null,
+    ingredients, steps, notes: o.notes ?? null,
+  };
+  return { draft, filled };
+}
+
+export type PhotoRead =
+  | { state: 'filled'; draft: Draft; filled: Missing[]; image: ImageKind }
+  | { state: 'dish'; reason: string; image: ImageKind }
+  | { state: 'failed'; reason: string; image: ImageKind | null };
+
+export interface PhotoDeps {
+  llm: RecipeLlm | null;
+  /** Classify the picture (small jpeg, original base64); null = Claude is not set up. */
+  classify: ((jpegBase64: string, original: string) => Promise<unknown>) | null;
+  budget: () => boolean;
+  /** Optional result cache (by picture), so a retry or a second pass costs nothing. */
+  cache?: { get: (k: string) => unknown | null; put: (k: string, v: unknown) => void };
+}
+
+/**
+ * A recipe with no ingredients and/or no steps, read from its picture: classify it,
+ * and only a picture of recipe text is read (vision). Missing parts are filled; text
+ * that exists is kept. A dish photo is "dish" (the caller flags it), a model or
+ * budget failure is "failed" with the reason (the caller keeps a draft with Retry).
+ */
+export async function readPhotoRecipe(photoB64: string, orig: CrumbRecipe['recipe'], deps: PhotoDeps): Promise<PhotoRead> {
+  if (!deps.llm || !deps.classify) return { state: 'failed', reason: 'Claude is not set up (ANTHROPIC_API_KEY), so the picture cannot be read.', image: null };
+  let image: ImageKind;
+  try {
+    if (!deps.budget()) throw new KitchenError(429, "Today's Claude token budget for Kitchen is used up.");
+    image = imageKindOf(await deps.classify(await smallJpeg(photoB64), photoB64));
+  } catch (e) { return { state: 'failed', reason: `Could not look at the picture: ${reasonOf(e)}`, image: null }; }
+  if (image.type !== 'recipe_text') return { state: 'dish', reason: `${image.unsure ? image.note : 'The picture is a photo of the dish, with no recipe text to read.'}`, image };
+  try {
+    const ck = `vis:v1:${createHash('sha256').update(photoB64).digest('hex')}`;
+    let draft = deps.cache?.get(ck) as Draft | null | undefined;
+    if (!draft) {
+      if (!deps.budget()) throw new KitchenError(429, "Today's Claude token budget for Kitchen is used up.");
+      draft = (await importFromPhoto(Buffer.from(photoB64, 'base64'), { llm: deps.llm })).draft;
+      deps.cache?.put(ck, draft);
+    }
+    const m = mergeMissing(orig, draft);
+    if (!m.filled.length) return { state: 'failed', reason: `Claude read the picture but found no ${[!orig.ingredients.length ? 'ingredients' : '', !orig.steps.length ? 'steps' : ''].filter(Boolean).join(' or ')} in it.`, image };
+    return { state: 'filled', draft: m.draft, filled: m.filled, image };
+  } catch (e) { return { state: 'failed', reason: `Could not read the recipe from the picture: ${reasonOf(e)}`, image }; }
 }
 
 export class RebuildFailed extends Error {
