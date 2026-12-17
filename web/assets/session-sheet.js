@@ -4,10 +4,10 @@
  * composer chips (model · mode · context) and a worker's read-along bar.
  * Pure functions from data to HTML; app.js owns the clicks and the fetches.
  */
-import { svg } from './icons.js?v=104';
-import { esc } from './parts.js?v=104';
-import { MODES, accountLabel, accountUsageLine, archivable, handoffable, limitNote, machineName } from './claude-view.js?v=104';
-import { ktok, meterHtml } from './usage-view.js?v=104';
+import { svg } from './icons.js?v=105';
+import { esc } from './parts.js?v=105';
+import { MODES, accountLabel, accountUsageLine, archivable, handoffable, limitNote, machineName } from './claude-view.js?v=105';
+import { ktok, meterHtml } from './usage-view.js?v=105';
 
 const tokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n ?? 0));
 const runnerOf = (ov, id) => (ov?.runners || []).find((r) => r.id === id) || null;

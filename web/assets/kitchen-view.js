@@ -6,11 +6,14 @@
  *   #kitchen              recipes (search, favourites, tags, import, new)
  *   #kitchen/r/<id>       one recipe (scale servings, add to list, plan it)
  *   #kitchen/edit/<id>    edit; #kitchen/edit/new a new one (or an imported draft)
- *   #kitchen/add[?url=&text=&title=&photo=1]
+ *   #kitchen/add[?url=&text=&title=&photo=1|image=<id>&share=<id>]
  *                         Add recipe: paste a link or text, pick or paste a
  *                         photo/screenshot. The share sheet (manifest
  *                         share_target → /share/kitchen) and Shortcuts land
  *                         here with the shared link, which is read at once.
+ *                         The CasaHub share extension adds image=<id>: the
+ *                         photo comes over the shell's `sharedImage` bridge
+ *                         (docs/ops/ios-share-extension.md).
  *   #kitchen/shop         the shopping list: per-store tabs with estimated
  *                         totals, a "check these" card for items the
  *                         catalogue could not place (Claude only suggests),
@@ -23,9 +26,9 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=104';
-import { svg } from './icons.js?v=104';
-import { createReceipts } from './receipts-view.js?v=104';
+import { esc } from './parts.js?v=105';
+import { svg } from './icons.js?v=105';
+import { createReceipts } from './receipts-view.js?v=105';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -661,7 +664,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
         S.add = { busy: null, err: null, attempts: [], manual: false, link: null, lost: params.get('photo') === 'lost' };
         const { link, text } = sharedInput({ url: params.get('url') || '', text: params.get('text') || '', title: params.get('title') || '' });
         paint();
-        if (params.get('photo') === '1') void sharedPhoto(link);
+        if (params.get('image')) void nativePhoto(params.get('image'), link);
+        else if (params.get('photo') === '1') void sharedPhoto(link);
         else if (link) void addLink(link);
         else if (text) void addText(text, null);
       } else paint();
@@ -695,6 +699,27 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const q = url ? `?url=${encodeURIComponent(url)}` : '';
     try { toEditor(await call(`/api/v1/kitchen/import/photo${q}`, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file })); } catch (e) { addFailed(e, url); }
   }
+  /** A photo shared through the CasaHub share extension: the app hands it over its `casa` bridge. */
+  async function nativePhoto(id, link) {
+    const bridge = globalThis.webkit?.messageHandlers?.casa;
+    if (!bridge) { S.add = { ...S.add, lost: true }; paint(); if (link) void addLink(link); return; }
+    S.add = { ...S.add, busy: 'Getting the shared photo…' }; paint();
+    const got = await new Promise((resolve) => {
+      const done = (v) => { clearTimeout(t); removeEventListener('casa:sharedimage', on); resolve(v); };
+      const on = () => { const m = globalThis.casaSharedImage; if (m && m.id === id) done(m); };
+      const t = setTimeout(() => done({ id, error: 'The app did not hand over the photo in time.' }), 10_000);
+      addEventListener('casa:sharedimage', on);
+      try { bridge.postMessage({ type: 'sharedImage', id }); } catch (e) { done({ id, error: String(e?.message || e) }); }
+    });
+    if (!got.base64) {
+      S.add = { ...S.add, busy: null, err: `The shared photo could not be read: ${got.error || 'the app sent nothing'}. Pick it again below.`, attempts: [] };
+      paint();
+      return;
+    }
+    const bytes = Uint8Array.from(atob(got.base64), (c) => c.charCodeAt(0));
+    await addPhoto(new File([bytes], 'shared.jpg', { type: got.type || 'image/jpeg' }), link);
+  }
+
   /** A picture shared into casa: the service worker kept it in the share inbox (web/sw.js). */
   async function sharedPhoto(link) {
     let res = null;

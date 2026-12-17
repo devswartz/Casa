@@ -222,8 +222,11 @@ drops the "needs recipe" tag and note line once it has both. Without
   that needs casa's session cookie, which a Shortcut does not hold; opening
   the page uses the browser's sign-in, so nothing secret goes in the
   Shortcut.)
-- **CasaHub native share extension**: not built (needs an App Store release).
-  It would hand the shared URL to the same deep link.
+- **CasaHub share extension** (`ios/CasaShare`, docs/ops/ios-share-extension.md;
+  reaches phones only with an App Store release): opens the same page with
+  `url`, `text`, and `image=<id>` for a photo, which the page fetches over the
+  app's `sharedImage` bridge and reads like a picked photo. Until that release
+  ships, the Shortcut above is the iPhone way.
 
 ### Setting up the optional steps (ops choices)
 

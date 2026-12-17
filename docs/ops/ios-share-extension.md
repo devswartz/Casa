@@ -46,14 +46,15 @@ values are percent-encoded with RFC 3986 unreserved characters only, so
 `URLSearchParams` decodes them. Because the route is a fragment, the server
 needs nothing new.
 
-**Images: what is still needed.** The native side is complete: the photo is
-written, the id is routed, and the bridge answers. The web add screen still
-has to (a) read `image=<id>`, (b) post `{type:"sharedImage", id}` to the
-`casa` handler and listen for `casa:sharedimage`, and (c) send the bytes to
-the existing `POST /api/v1/kitchen/import/photo` (raw body,
-`Content-Type: image/jpeg`; it returns a draft). Until the web route does
-this, a shared photo opens the add screen with nothing filled in. Links and
-text need only the `url`/`text` handling.
+**Images: done on the web side** (web/assets/kitchen-view.js `nativePhoto`).
+The add screen reads `image=<id>`, posts `{type:"sharedImage", id}` to the
+`casa` handler, waits up to 10 s for `casa:sharedimage` with a matching id,
+and sends the bytes to `POST /api/v1/kitchen/import/photo` (with `?url=` when
+a link came too, so the link is kept as the source). A missing bridge, an
+`error` answer or the timeout is shown on the screen ("The shared photo could
+not be read: … Pick it again below."), never an empty screen. Links and text
+go through the add screen's link chain or text import (docs/kitchen.md
+"Adding a recipe").
 
 ## Files
 
@@ -162,8 +163,8 @@ stamping literal and adds a check that the extension is actually in the ipa.
 2. Instagram post → Share → Casa (or Copy link → share from Messages): the
    link is lifted from the caption and the caption arrives as text.
 3. Notes → select a recipe's text → Share → Casa: text only.
-4. Photos → a recipe card photo → Share → Casa. Once the web side reads
-   `image=`, the photo is imported. Before that, the add screen opens empty.
+4. Photos → a recipe card photo → Share → Casa: the photo is read into a
+   draft (Claude vision).
 5. Kill Casa first, then share: a cold launch lands on the add screen.
 6. Airplane mode: the add screen shows the web layer's own error.
    The extension needs no network.

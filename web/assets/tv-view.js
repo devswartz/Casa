@@ -18,8 +18,8 @@
  * request instead of sending more requests. It stops the moment a finger lifts,
  * and on a 429 it stops, pauses, and carries on at the next press.
  */
-import { esc } from './parts.js?v=104';
-import { svg } from './icons.js?v=104';
+import { esc } from './parts.js?v=105';
+import { svg } from './icons.js?v=105';
 
 const POLL_MS = 1000;
 const STATUS_MS = 10_000;

@@ -315,6 +315,9 @@ test('web: wiring (Add button, route keeps case, manifest share target, sign-in 
   const view = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
   assert.match(view, /data-go="kitchen\/add"/);
   assert.match(view, /on_duplicate = onDup/);
+  assert.match(view, /params\.get\('image'\)/, 'the CasaHub share extension\'s image=<id>');
+  assert.match(view, /postMessage\(\{ type: 'sharedImage', id \}\)/);
+  assert.match(view, /'casa:sharedimage'/);
   const appJs = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const routeKey = new Function(`${/const routeKey = [\s\S]*?;\n/.exec(appJs)[0]} return routeKey;`)();
   assert.equal(routeKey('Kitchen/add?url=https%3A%2F%2Fx.example%2FAbC'), 'kitchen/add?url=https%3A%2F%2Fx.example%2FAbC');
