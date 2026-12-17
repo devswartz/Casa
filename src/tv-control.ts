@@ -242,6 +242,11 @@ const sendWol: Wol = async (mac, targets) => {
 
 let seq = 0;
 
+/** Waits before each retry of the TV's input switch, ms (so up to 4 tries). */
+const INPUT_RETRY_MS = [3_000, 6_000, 10_000];
+/** HA's words for a TV that was not ready for the input switch (a standby or just-waking Roku). */
+const TRANSIENT_ROKU = /Invalid response from Roku API|Roku[^.]{0,40}(time(d)? ?out|timeout)|time(d)? ?out[^.]{0,40}Roku/i;
+
 export class TvControl {
   readonly jobs = new Map<string, PowerJob>();
   private navHits = new Map<string, Array<[number, number]>>();
@@ -874,7 +879,52 @@ export class TvControl {
       this.addStep(job, 'tv_input', 'Switching the TV to the box');
       this.set(job, 'tv_input');
       if (this.cfg.haInputScript === '' || !this.capabilities().input) this.note(job, "The TV's input isn't set up: pick the TV box on the TV yourself.");
-      else await this.haScript(this.cfg.haInputScript, { source: this.cfg.haInput }, "Couldn't switch the TV to the TV box");
+      else await this.selectInput(job);
+    }
+  }
+
+  /**
+   * The TV's input through HA's input script, retried on the transient class
+   * ("Invalid response from Roku API", a Roku timeout: a TV still waking or just
+   * back in standby). Up to INPUT_RETRY_MS.length more tries with backoff; the TV
+   * is woken again between tries if HA still reads it off. Anything else fails at
+   * once. When every try fails the error carries EVERY attempt's reason. After a
+   * success HA's reading is checked: a TV that reads on with another input is a failure.
+   * (casa has no Roku address, so there is no direct-ECP fallback from here.)
+   */
+  private async selectInput(job: PowerJob): Promise<void> {
+    const what = "Couldn't switch the TV to the TV box";
+    const reasons: string[] = [];
+    for (let i = 0; i <= INPUT_RETRY_MS.length; i++) {
+      try {
+        await this.haScript(this.cfg.haInputScript, { source: this.cfg.haInput }, what);
+        break;
+      } catch (e) {
+        const reason = (e as Error).message;
+        reasons.push(`try ${i + 1}: ${reason}`);
+        const transient = e instanceof TvControlError && e.code === 'ha_error' && TRANSIENT_ROKU.test(reason);
+        if (!transient) {
+          if (i === 0) throw e;
+          throw this.fail(e instanceof TvControlError ? e.code : 'ha_error', `${what} after ${i + 1} tries (${reasons.join(' | ')}).`);
+        }
+        if (i === INPUT_RETRY_MS.length) {
+          throw this.fail('ha_error', `${what} after ${i + 1} tries, the TV kept refusing (${reasons.join(' | ')}).`);
+        }
+        this.note(job, `The TV refused the input switch (${reason.replace(/\.$/, '')}); trying again in ${INPUT_RETRY_MS[i]! / 1000} s.`);
+        await this.sleep(INPUT_RETRY_MS[i]!);
+        if (this.capabilities().power && (await this.tvState()) === 'off') {
+          this.note(job, 'The TV reads off, so casa sent its power-on again.');
+          await this.haScript(this.cfg.haPowerScript, {}, "Couldn't turn on the TV");
+          if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
+        }
+      }
+    }
+    if (reasons.length) this.note(job, `The input switch worked on try ${reasons.length + 1}.`);
+    // Check the result where HA names the input. HA can lag, so look a few times.
+    let seen = await this.tvInfo();
+    for (let i = 0; i < 3 && seen.state === 'on' && seen.source !== '' && !sameInput(seen.source, this.cfg.haInput); i++) { await this.sleep(2_000); seen = await this.tvInfo(); }
+    if (seen.state === 'on' && seen.source !== '' && !sameInput(seen.source, this.cfg.haInput)) {
+      throw this.fail('ha_error', `${what}: Home Assistant accepted it but the TV shows "${seen.source}", not "${this.cfg.haInput}".`);
     }
   }
 
