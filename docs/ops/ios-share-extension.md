@@ -1,10 +1,12 @@
 # CasaHub share extension (CasaShare): share to Kitchen → Add recipe
 
-**State (2026-12-17, branch `casa/c46049b6-ios-share-extension-for`):** code
-and project config written. Not built yet. This box has no iOS SDK, so the
-first real compile is the next `ios.yml` run. What was checked on Linux is
-listed under "Verified". No App ID was created, no upload was made and nothing
-was submitted.
+**State (2026-12-17): 1.0.3 build 107 SUBMITTED for App Store review**
+(reviewSubmission 24714224, WAITING_FOR_REVIEW, release AFTER_APPROVAL).
+ios.yml run 50132364634 on main 96b0457 compiled, signed (cloud signing made
+the share extension's profile with the App Group, no portal step needed) and
+validated: VERIFY/UPLOAD SUCCEEDED with only the usual ITMS-90725 warning. The
+ipa holds `PlugIns/CasaShare.appex` (`com.devswartz.casa.share` 1.0.3 (107)).
+Runbook: `/home/agent/casa-work-jobs/asc/submit-1.0.3/RUNBOOK.md`.
 
 ## What it does
 
@@ -99,9 +101,8 @@ on iOS 17/18. It is still a grey area:
    **"Casa Share"**. Enable **App Groups** → Configure → tick
    **`group.com.devswartz.casa`** (the group already exists; the app and
    `com.devswartz.casa.widgets` already use it). Nothing else is needed.
-   - Checked read-only on 2026-12-17 via the ASC API (`GET /v1/bundleIds`):
-     `com.devswartz.casa` (App Groups ✓), `.widgets` (App Groups ✓), and
-     `.notifications` exist. **`.share` does not exist yet.**
+   - Done by Devon; checked 2026-12-17 via the ASC API: `com.devswartz.casa.share`
+     (36WQDXXZ98) has IN_APP_PURCHASE and APP_GROUPS.
    - Shared team (FK8FSAQ43V, also Notivelo's): this App ID and the profile
      cloud signing mints for it are Casa's. Record them below once they exist.
      Never delete or revoke anything on the team by name.
@@ -112,7 +113,8 @@ on iOS 17/18. It is still a grey area:
 
 | Identifier | Created by | When |
 |---|---|---|
-| `com.devswartz.casa.share` (App ID, App Groups → group.com.devswartz.casa) | Devon (pending) | – |
+| `com.devswartz.casa.share` (App ID 36WQDXXZ98, App Groups → group.com.devswartz.casa) | Devon | by 2026-12-17 |
+| Its App Store profile (Xcode-managed, via cloud signing; visible only under `/v1/bundleIds/36WQDXXZ98/profiles`) | ios.yml run 50132364634 | 2026-12-17 |
 
 ## Workflow patch (Devon or someone with `workflow` scope)
 
