@@ -7,10 +7,12 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
-import { CATEGORIES, Kitchen, KitchenError, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
+import { CATEGORIES, Kitchen, KitchenError, cleanRecipe, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
 import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, dedupeKey, ensureDir, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
+import { ImportFailed, duplicateReason, findDuplicates, formFields, importFromText, importLink, recipeRows, shareRedirect, suggestTitle, type BrowserFetch, type SocialReader } from './kitchen-add.js';
+import { mergeMissing } from './kitchen-crouton.js';
 import { registerCatalogRoutes, type CatalogRouteDeps } from './kitchen-catalog-routes.js';
 
 const UPLOAD_MAX = 12 * 1024 * 1024;
@@ -41,6 +43,8 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
   normalize?: CatalogRouteDeps['normalize'];
   /** Crouton "Rebuild" (docs/kitchen.md): the metered Claude readers, the day's token budget, politeness gap, parallelism. Absent = no rebuild. */
   rebuild?: { llm: RecipeLlm | null; cleanup: CleanupLlm | null; classify?: ClassifyLlm | null; budget: () => boolean; gapMs?: number; concurrency?: number };
+  /** Add recipe fallbacks (docs/kitchen.md "Adding a recipe"): a real browser, a social caption reader, yt-dlp. Absent/null = not set up (the reasons say so). */
+  add?: { browser?: BrowserFetch | null; post?: SocialReader; video?: SocialReader | null };
 }): void {
   const { kitchen, audit } = deps;
   const who = (req: FastifyRequest) => (req as any).principal as Principal;
@@ -58,6 +62,7 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       try {
         return await fn(req as any, reply, p);
       } catch (e) {
+        if (e instanceof ImportFailed) return reply.code(e.status).send({ error: e.message, attempts: e.attempts, manual: ['text', 'photo'] });
         if (e instanceof KitchenError) return reply.code(e.status).send({ error: e.message });
         throw e;
       }
@@ -88,8 +93,21 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     }
   };
 
+  /** Recipes a new one would repeat, and a free "Title (2)". */
+  const dupes = (title: unknown, url: unknown) => {
+    if (typeof title !== 'string' || !title.trim()) return { duplicates: [], suggested_title: null };
+    const rows = recipeRows(kitchen.db);
+    const duplicates = findDuplicates(rows, title, typeof url === 'string' ? url : null);
+    return { duplicates, suggested_title: duplicates.length ? suggestTitle(title.trim(), rows.map((r) => r.title)) : null };
+  };
+
   app.post('/api/v1/kitchen/recipes', guard(async (req, reply, p) => {
     const b = req.body ?? {};
+    // The Add flow asks first (on_duplicate "ask"); "allow" or no flag saves as before.
+    if (b.on_duplicate === 'ask') {
+      const d = dupes(b.title, b.source_url);
+      if (d.duplicates.length) return reply.code(409).send({ error: duplicateReason(d.duplicates[0]!), ...d });
+    }
     const id = kitchen.createRecipe(b, p.user);
     const warnings = await attachImage(id, b.image_url, p);
     log(p, 'POST /api/v1/kitchen/recipes', String(id), { title: b.title });
@@ -154,15 +172,56 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       const buf = req.body;
       if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'Send the photo as the request body (JPEG, PNG or WebP).' });
       const out = await importFromPhoto(buf, { llm: deps.llm() });
+      // A screenshot of a page that refused the reader keeps its link (?url=).
+      const src = typeof req.query?.url === 'string' && /^https?:\/\//i.test(req.query.url) ? req.query.url.slice(0, 2000) : null;
+      if (src) { out.draft.source_url = src; out.draft.source_type = 'url'; }
       log(p, 'POST /api/v1/kitchen/import/photo', out.draft.title, { via: out.via });
-      return out;
+      return { ...out, ...dupes(out.draft.title, out.draft.source_url) };
     }));
   });
 
+  /** A link through the fallback chain (page, real browser; caption, video). Failure = every reason + the manual ways in. */
   app.post('/api/v1/kitchen/import/url', guard(async (req, _reply, p) => {
-    const out = await importFromUrl(req.body?.url, { llm: deps.llm(), fetch: deps.fetch });
-    log(p, 'POST /api/v1/kitchen/import/url', String(req.body?.url ?? '').slice(0, 300), { via: out.via });
-    return out;
+    const target = String(req.body?.url ?? '').slice(0, 300);
+    try {
+      const out = await importLink(req.body?.url, { llm: deps.llm(), fetch: deps.fetch, browser: deps.add?.browser ?? null, post: deps.add?.post, video: deps.add?.video ?? null });
+      log(p, 'POST /api/v1/kitchen/import/url', target, { via: out.via, attempts: out.attempts.length });
+      return { ...out, ...dupes(out.draft.title, out.draft.source_url) };
+    } catch (e) {
+      if (e instanceof ImportFailed) log(p, 'POST /api/v1/kitchen/import/url', target, { failed: e.attempts.map((a) => a.step) });
+      throw e;
+    }
+  }));
+
+  /** Pasted text (or page source) → draft; `url` keeps the link it came from. */
+  app.post('/api/v1/kitchen/import/text', { bodyLimit: 2 * 1024 * 1024 }, guard(async (req, _reply, p) => {
+    const out = await importFromText(req.body?.text, { llm: deps.llm(), url: req.body?.url });
+    log(p, 'POST /api/v1/kitchen/import/text', out.draft.title, { via: out.via, chars: String(req.body?.text ?? '').length });
+    return { ...out, ...dupes(out.draft.title, out.draft.source_url) };
+  }));
+
+  /**
+   * Fill only the empty parts of an existing recipe from a draft (ingredients, steps,
+   * servings, times, description, source link, picture); text it has is never replaced.
+   * For a "needs recipe" one the flag and its note line go.
+   */
+  app.post('/api/v1/kitchen/recipes/:id/fill', guard(async (req, reply, p) => {
+    const id = idOf(req.params.id);
+    const r = id ? kitchen.getRecipe(id, p.user) : null;
+    if (!id || !r) return notFound(reply);
+    const d = req.body?.draft;
+    if (!d || typeof d !== 'object') return reply.code(400).send({ error: 'Send the draft to fill from.' });
+    const read = cleanRecipe({ ...d, title: d.title || r.title }) as any;
+    const m = mergeMissing(r as any, { ...read, image_url: null });
+    const src = r.source_url ?? read.source_url ?? null;
+    const changed = m.filled.length || (!r.source_url && src) || ['description', 'servings', 'prep_min', 'cook_min', 'total_min', 'yield_text'].some((k) => (r as any)[k] == null && (m.draft as any)[k] != null);
+    if (!changed && (r.photo || !d.image_url)) return reply.code(409).send({ error: 'It already has everything this draft has; nothing was changed.' });
+    // Complete now (ingredients and steps): a "needs recipe" flag and its note line go.
+    const u = m.draft.ingredients.length && m.draft.steps.length ? unflag(r) : { tags: r.tags, notes: r.notes };
+    kitchen.updateRecipe(id, { ...m.draft, source_url: src, source_type: src ? 'url' : r.source_type, tags: u.tags, notes: u.notes } as RecipeInput, p.user);
+    const warnings = r.photo ? [] : await attachImage(id, d.image_url, p);
+    log(p, 'POST /api/v1/kitchen/recipes/:id/fill', String(id), { filled: m.filled });
+    return { filled: m.filled, recipe: kitchen.getRecipe(id, p.user), warnings };
   }));
 
   /* ----------------------------------------- Crouton import (docs/kitchen.md) */
@@ -602,4 +661,23 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
   if (deps.catalog) {
     registerCatalogRoutes(app, { catalog: deps.catalog, guard: guard as any, log, listView, changed: () => changed(), normalize: deps.normalize ?? null, mirror: deps.mirror ?? null });
   }
+}
+
+/**
+ * The share sheet's way in (docs/kitchen.md "Sharing to casa"): the web app
+ * manifest's share_target posts here, and a Shortcut or a plain link may GET it.
+ * It stores nothing and needs no session: it only turns the shared title/text/url
+ * into the #kitchen/add deep link, where the signed-in page does the import. A
+ * shared picture is caught by the service worker before it gets here; one that
+ * arrives anyway (no worker yet) is reported as lost, so the page asks for it.
+ */
+export function registerKitchenShare(app: FastifyInstance): void {
+  app.get('/share/kitchen', async (req, reply) => reply.code(303).header('Cache-Control', 'no-store').redirect(shareRedirect((req.query ?? {}) as Record<string, unknown>), 303));
+  app.register(async (sub) => {
+    sub.addContentTypeParser(['multipart/form-data', 'application/x-www-form-urlencoded'], { parseAs: 'buffer', bodyLimit: 25 * 1024 * 1024 }, (_req, body, done) => done(null, body));
+    sub.post('/share/kitchen', { bodyLimit: 25 * 1024 * 1024 }, async (req, reply) => {
+      const { fields, files } = Buffer.isBuffer(req.body) ? formFields(req.body, String(req.headers['content-type'] ?? '')) : { fields: (req.body ?? {}) as Record<string, string>, files: 0 };
+      return reply.code(303).header('Cache-Control', 'no-store').redirect(shareRedirect(fields, files ? { photo: 'lost' } : {}), 303);
+    });
+  });
 }

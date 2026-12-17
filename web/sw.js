@@ -27,6 +27,14 @@
  * sign-in screen, which is a lie about why nothing works. Offline gets the
  * offline page instead, which says so.
  *
+ * SHARING: the manifest's share_target POSTs a shared link, text or picture
+ * to /share/kitchen (Kitchen → Add recipe). The worker answers that one POST
+ * itself: a picture goes into the `share-inbox` cache (the page reads it once
+ * and deletes it; that cache is not `casa-`, so a deploy does not drop it
+ * mid-share) and the page opens at #kitchen/add?url=…&photo=1. Without the
+ * worker the server's /share/kitchen redirects the same way, minus the
+ * picture (docs/kitchen.md "Sharing to casa").
+ *
  * Kept as a classic script (not a module worker) so it registers in every
  * browser that has service workers at all. `casaRoute` is the whole policy as
  * one pure function, exposed so test/pwa.test.mjs can exercise it in Node.
@@ -69,6 +77,43 @@ function casaRoute(href, method, mode, origin, version) {
   return 'pass';
 }
 self.casaRoute = casaRoute;
+
+/** Is this the share sheet's POST to Kitchen (manifest share_target)? */
+function casaShare(href, method, origin) {
+  let u;
+  try { u = new URL(href); } catch { return false; }
+  return method === 'POST' && u.origin === origin && u.pathname === '/share/kitchen';
+}
+self.casaShare = casaShare;
+
+/** The shared fields → the page that reads them (src/kitchen-add.ts shareRedirect is the server twin). */
+function shareTarget(fields, photo) {
+  const q = new URLSearchParams();
+  for (const k of ['url', 'text', 'title']) {
+    const v = String(fields[k] || '').trim();
+    if (v) q.set(k, v.slice(0, 4000));
+  }
+  if (photo) q.set('photo', '1');
+  const s = q.toString();
+  return '/#kitchen/add' + (s ? '?' + s : '');
+}
+self.shareTarget = shareTarget;
+
+async function takeShare(req) {
+  const fields = {};
+  let photo = false;
+  try {
+    const form = await req.formData();
+    for (const k of ['url', 'text', 'title']) fields[k] = form.get(k) || '';
+    const file = form.getAll('photo').find((f) => f && typeof f === 'object' && f.size > 0);
+    if (file) {
+      const inbox = await caches.open('share-inbox');
+      await inbox.put('/share/kitchen/photo', new Response(file, { headers: { 'content-type': file.type || 'image/jpeg' } }));
+      photo = true;
+    }
+  } catch { /* an unreadable share still opens Add recipe, empty */ }
+  return Response.redirect(new URL(shareTarget(fields, photo), self.location.origin).href, 303);
+}
 
 /** Only a plain, complete, same-origin 200 that does not forbid storing. */
 function storable(res) {
@@ -138,6 +183,7 @@ async function networkFirstPage(req) {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  if (casaShare(req.url, req.method, self.location.origin)) { event.respondWith(takeShare(req)); return; }
   const kind = casaRoute(req.url, req.method, req.mode, self.location.origin, VERSION);
   if (kind === 'page') event.respondWith(networkFirstPage(req));
   else if (kind === 'shell') event.respondWith(cacheFirst(req));

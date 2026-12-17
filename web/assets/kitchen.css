@@ -273,3 +273,13 @@
 #view-kitchen .kneeds{margin:10px 0;padding:10px 12px;border-radius:14px;background:rgba(220,150,40,.14)}
 #view-kitchen .kneeds p{margin:0 0 8px}
 #view-kitchen .kcrouton .kcrouton-photo{margin:6px 0}
+
+/* Add recipe (#kitchen/add): one box for a link or text, a photo, and the reasons when a link failed. */
+#view-kitchen .kimport .kadd-go{min-height:46px;font-size:15.5px}
+#view-kitchen .khint{margin:8px 0 0;font-size:13px;color:var(--mute);line-height:1.4;align-self:center}
+#view-kitchen .kaddr h3{margin:0 0 4px;font-size:17px}
+#view-kitchen .kaddr .knote,#view-kitchen .kaddr .kerr{margin-top:12px}
+#view-kitchen .kattempts{margin:6px 0 6px;padding-left:20px;font-size:13.5px}
+#view-kitchen .kattempts li{margin:3px 0}
+#view-kitchen .kerr a{color:inherit;text-decoration:underline}
+#view-kitchen .kwarn ul{margin:4px 0 0;padding-left:18px;font-size:14px;line-height:1.5}

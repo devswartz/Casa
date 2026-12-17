@@ -127,8 +127,9 @@ function loadWorker({ version = V, response } = {}) {
   const ctx = {
     self,
     URL,
+    URLSearchParams,
     Request: class { constructor(url) { this.url = new URL(url, ORIGIN).href; } },
-    Response: class { constructor(body, init) { this.body = body; this.status = init?.status ?? 200; } },
+    Response: class { constructor(body, init) { this.body = body; this.status = init?.status ?? 200; } static redirect(url, status) { return { redirected: url, status }; } },
     caches: {
       open: async () => cache,
       keys: async () => [...names],
@@ -345,4 +346,29 @@ test('arrow stepping wraps both ways', () => {
   assert.equal(stepIndex(2, 1, 3), 0);
   assert.equal(stepIndex(0, -1, 3), 2);
   assert.equal(stepIndex(0, 1, 0), -1);
+});
+
+/* ------------------------------------------------- share to Kitchen -- */
+
+test('the share sheet lands in Kitchen: the worker keeps a shared picture and opens Add recipe', async () => {
+  assert.equal(manifest.share_target.action, '/share/kitchen');
+  const w = loadWorker();
+  assert.equal(w.self.casaShare(`${ORIGIN}/share/kitchen`, 'POST', ORIGIN), true);
+  assert.equal(w.self.casaShare(`${ORIGIN}/share/kitchen`, 'GET', ORIGIN), false, 'a GET goes to the server, which redirects the same way');
+  assert.equal(w.self.casaShare('https://evil.example/share/kitchen', 'POST', ORIGIN), false);
+  assert.equal(w.self.shareTarget({ url: 'https://x.example/A', text: ' ', title: 'Chili' }, true), '/#kitchen/add?url=https%3A%2F%2Fx.example%2FA&title=Chili&photo=1');
+  const file = { size: 3, type: 'image/png' };
+  const form = new Map([['url', ''], ['text', 'see https://x.example/B'], ['title', '']]);
+  let responded = null;
+  w.listeners.fetch({
+    request: { url: `${ORIGIN}/share/kitchen`, method: 'POST', mode: 'navigate', formData: async () => ({ get: (k) => form.get(k) ?? null, getAll: (k) => (k === 'photo' ? [file] : []) }) },
+    respondWith: (p) => { responded = p; },
+    waitUntil: () => {},
+  });
+  const res = await responded;
+  assert.equal(res.status, 303);
+  assert.equal(res.redirected, `${ORIGIN}/#kitchen/add?text=see+https%3A%2F%2Fx.example%2FB&photo=1`);
+  assert.deepEqual(w.puts, [`${ORIGIN}/share/kitchen/photo`], 'the picture waits in the share inbox for the page');
+  // Any other POST is still none of the worker's business.
+  assert.equal(await dispatch(loadWorker(), '/api/v1/kitchen/import/url', { method: 'POST' }), false);
 });

@@ -1894,7 +1894,9 @@ const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=104').then((m) 
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
 const DOCS = lazyView(() => import('./docs-view.js?v=104').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
-const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessage/i, 'imessage') : h.toLowerCase());
+// #kitchen/add?url=… (a share or a Shortcut) keeps its query's case: links are case-sensitive.
+const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessage/i, 'imessage')
+  : /^kitchen\/add\?/i.test(h) ? 'kitchen/add' + h.slice(11) : h.toLowerCase());
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
 const LIBRARY = lazyView(() => import('./library-view.js?v=104').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
 // More → Messages (docs/imessage.md): #imessage[/<chat guid>|/new]. Chat guids keep their case (routeKey).

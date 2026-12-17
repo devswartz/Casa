@@ -42,7 +42,8 @@ import { VaultOwned } from './vault-owned.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Kitchen } from './kitchen.js';
-import { registerKitchenRoutes } from './kitchen-routes.js';
+import { registerKitchenRoutes, registerKitchenShare } from './kitchen-routes.js';
+import { browserFetcher, ytDlpReader } from './kitchen-add.js';
 import { claudeRecipeLlm } from './kitchen-import.js';
 import { claudeCleanupLlm, claudeImageClassifier } from './kitchen-crouton.js';
 import Anthropic from '@anthropic-ai/sdk';
@@ -420,7 +421,8 @@ const b64url = (b: Buffer) => b.toString('base64url');
 /** Only ever send someone back inside this app. */
 function safeNext(raw: unknown): string {
   const s = typeof raw === 'string' ? raw : '';
-  return /^\/(?![/\\])[A-Za-z0-9/_\-.#?=&%]*$/.test(s) ? s : '/';
+  // ':' and '+' let a shared link (#kitchen/add?url=https://…) survive a sign-in; the leading-slash rule keeps it on this site.
+  return /^\/(?![/\\])[A-Za-z0-9/_\-.#?=&%:+]*$/.test(s) ? s : '/';
 }
 
 /**
@@ -1029,8 +1031,16 @@ const kitchenRebuildClient = (() => {
   } } } as unknown as Anthropic;
 })();
 const kitchenRebuildCap = Number(process.env.CASA_KITCHEN_REBUILD_DAILY_TOKEN_CAP) || env.kitchenNormalizeDailyTokenCap;
+/* "Add recipe" fallbacks (docs/kitchen.md "Adding a recipe"): a real browser for
+   pages that refuse the plain reader (CASA_KITCHEN_BROWSER: a render-service URL
+   or a headless-Chromium command), yt-dlp for social videos (CASA_KITCHEN_YTDLP).
+   Unset = not tried, and the import says so. */
+const kitchenBrowser = browserFetcher(process.env.CASA_KITCHEN_BROWSER ?? '');
+const kitchenYtDlp = process.env.CASA_KITCHEN_YTDLP ? ytDlpReader({ bin: process.env.CASA_KITCHEN_YTDLP }) : null;
+registerKitchenShare(app);
 registerKitchenRoutes(app, {
   kitchen, audit,
+  add: { browser: kitchenBrowser, video: kitchenYtDlp },
   rebuild: {
     llm: kitchenRebuildClient ? claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel, client: kitchenRebuildClient }) : null,
     cleanup: claudeCleanupLlm({ client: kitchenRebuildClient, model: env.kitchenModel }),

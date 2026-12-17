@@ -129,6 +129,111 @@ plain reason the page shows as is:
 | Claude says it is not a recipe | 422 | "No recipe found on that page." |
 | Photo with no key | 503 | "Photo import needs the Claude key (ANTHROPIC_API_KEY), which is not set." |
 
+## Adding a recipe (Kitchen → Recipes → **Add recipe**, `#kitchen/add`)
+
+One page for every way in: a box for **a link or the recipe text**, a
+**Photo or screenshot** picker (a screenshot can also be pasted straight into
+the page), **Type it in**, and Crouton on the Recipes page. Whatever comes in
+becomes a draft in the editor; nothing is saved until Save. The code is
+`src/kitchen-add.ts` (chain, pasted text, duplicates, share) on top of the
+import above; tests in `test/kitchen-add.test.mjs` use fakes only.
+
+### A link: the fallback chain
+
+`POST /import/url` runs the steps in order and stops at the first draft:
+
+| Step | What | When it is skipped / how it fails |
+|---|---|---|
+| a) Reading the page | the plain fetch + JSON-LD, then Claude on the text (Import above) | its reason ("the site answered 403 (it blocks automated readers)") |
+| b) A real browser | the same page opened by headless Chromium, then JSON-LD / Claude again (`via: claude-browser`, a warning says so) | only after a 4xx/5xx or a near-empty (JavaScript-only) page; "Not set up on this server (CASA_KITCHEN_BROWSER), so it was not tried."; a Cloudflare/captcha page is reported as a bot check, **never solved** |
+| c) The post's caption (Instagram, TikTok, YouTube, Facebook, Threads) | TikTok's public oEmbed, YouTube's description, else the page's `og:description`; Claude reads it (`via: claude-post`) | "Instagram asked for a login instead of showing the post…" / "shows no caption long enough to hold a recipe" |
+| c) The video (yt-dlp) | `yt-dlp --dump-json --skip-download`: title, description and the English caption track as a transcript; Claude reads it (`via: claude-video`) | "Not set up on this server (yt-dlp, CASA_KITCHEN_YTDLP)"; yt-dlp's own error |
+
+A social link goes c) then c); any other link a) then b). When nothing works
+the answer is the first step's status and reason plus
+`attempts: [{step, label, error}]` and `manual: ["text", "photo"]`; the page
+shows the reason, every attempt, an **Open the page** link and the manual ways
+in (d):
+
+- **paste the page text**: open the page in the browser, select all, paste
+  into the same box. `POST /import/text {text, url}`: page source with recipe
+  JSON-LD is read for free, anything else goes to Claude (`via: claude-text`).
+  The link is kept as the source.
+- **a screenshot or photo**: `POST /import/photo?url=<link>` (Claude vision);
+  the link is kept as the source.
+
+Nothing here pretends to be a person: no stealth plugins, no CAPTCHA solving,
+no paid scraping service. Headless Chromium keeps its own User-Agent, so sites
+behind Cloudflare's bot check will usually still refuse it; then (d) is the
+way. **Reading the video's frames with Claude vision is not built**: it needs
+the video downloaded and frames cut with ffmpeg (yt-dlp + ffmpeg on the box,
+tokens per frame). The description and spoken captions cover most recipe
+reels; frames would be the next step if they do not.
+
+### Duplicates (ask, suffix, or fill)
+
+Every draft comes back with `duplicates` (recipes it would repeat) and a free
+`suggested_title`:
+
+- `same`: same title and the same source, or both without a link (the
+  Crouton idempotency key; the case where two same-named recipes without a link
+  silently collapsed),
+- `link`: the same link under another title,
+- `title`: the same title from another source.
+
+The editor shows them above the form and saves new recipes with
+`on_duplicate: "ask"`; a hit answers **409** `{error, duplicates,
+suggested_title}` and the page offers **Save as "Title (2)"**, **Save anyway**
+(not for `same`), and for a recipe missing its ingredients or steps (a "needs
+recipe" one) **Fill its missing parts from this**:
+`POST /recipes/:id/fill {draft}` fills only what is empty (ingredients,
+steps, servings, times, description, source link, picture), never replaces
+what it has (409 "nothing was changed" when there is nothing to fill), and
+drops the "needs recipe" tag and note line once it has both. Without
+`on_duplicate` (or with `"allow"`), `POST /recipes` saves as before.
+
+### Sharing to casa
+
+- **Android / desktop Chrome (installed PWA)**: the manifest's `share_target`
+  puts Casa in the share sheet. It POSTs `title`/`text`/`url` and a picture
+  (`photo`) to `/share/kitchen`. The service worker answers that POST itself:
+  a picture is kept in the `share-inbox` cache (read once and deleted by the
+  page) and the app opens at `#kitchen/add?…&photo=1`. Without a worker the
+  server's `/share/kitchen` (no session needed, stores nothing) redirects 303
+  to the same page; a picture that reached the server is reported as lost
+  ("pick it again"), never dropped silently. Android often puts the link
+  inside `text`; the page finds it.
+- **Deep link**: `https://home.devswartz.com/#kitchen/add?url=<link,
+  URL-encoded>` (also `text=`, `title=`) opens Add recipe and reads the link at
+  once (the query is then dropped from the address so a reload does not repeat
+  it). It works in Safari and inside the CasaHub app; if sign-in is needed the
+  link survives it. `GET /share/kitchen?url=…` redirects to the same place.
+- **iPhone (iOS Safari has no web share target)**: a Shortcut.
+  1. Shortcuts → New → name it "Add to Casa Kitchen"; in its settings turn on
+     **Show in Share Sheet**, accepting **URLs** and **Text** (Safari web
+     pages too).
+  2. Action **URL Encode** the *Shortcut Input*.
+  3. Action **Text**: `https://home.devswartz.com/#kitchen/add?url=` followed
+     by the *URL Encoded Text* variable.
+  4. Action **Open URLs** with that text.
+  Sharing a page or a reel to it opens Casa on Add recipe with the link being
+  read; a failure shows the reasons and the paste/screenshot options. (A
+  Shortcut can instead call `POST /api/v1/kitchen/import/url` directly, but
+  that needs casa's session cookie, which a Shortcut does not hold; opening
+  the page uses the browser's sign-in, so nothing secret goes in the
+  Shortcut.)
+- **CasaHub native share extension**: not built (needs an App Store release).
+  It would hand the shared URL to the same deep link.
+
+### Setting up the optional steps (ops choices)
+
+| Var | Value | Cost |
+|---|---|---|
+| `CASA_KITCHEN_BROWSER` | either `http(s)://…` of a render service (POST `{"url"}` → `{"html","url","status"}` or the HTML), or a command whose stdout is the page's DOM, the URL appended last, e.g. `chromium --headless=new --no-sandbox --disable-gpu --dump-dom --virtual-time-budget=10000` | Chromium is ~300–400 MB on disk and ~200–400 MB RAM per page; CT117 has neither the package nor much room (2 cores, 4 GB RAM, ~4 GB free disk) and casa runs from a Docker image, so a command needs the image changed. A small render service on another box is the lighter choice. |
+| `CASA_KITCHEN_YTDLP` | path to `yt-dlp` (e.g. `/usr/local/bin/yt-dlp`) | one ~3 MB binary (needs python3 in the image, or the standalone build); keep it current, sites change. |
+
+Unset = that step is reported as "not set up", never silently skipped.
+
 ## Catalogue, stores and prices
 
 **Casa is the source of truth for the list.** Every row may point at a
@@ -233,15 +338,17 @@ routes); the More page shows the Kitchen link only when it is true.
 |---|---|---|
 | GET | `/recipes?q=&tag=&fav=1` | list (id, title, tags, photo, servings, times, favourite); `q` searches title, tags and ingredient names |
 | GET | `/recipes/:id` | full recipe with ingredients and steps |
-| POST | `/recipes` | create (body = recipe; ingredients may be raw lines or structured) |
+| POST | `/recipes` | create (body = recipe; ingredients may be raw lines or structured); `on_duplicate: "ask"` → 409 `{duplicates, suggested_title}` instead of repeating one |
 | PUT | `/recipes/:id` | replace |
 | DELETE | `/recipes/:id` | delete (plan entries for it become free text with the title) |
 | PUT | `/recipes/:id/favourite` | `{on: true|false}` for the caller |
 | PUT | `/recipes/:id/photo` | raw image body (jpeg/png/webp/heic ≤ 12 MB) |
 | DELETE | `/recipes/:id/photo` | remove the photo |
 | GET | `/photos/:file` | serve a stored photo |
-| POST | `/import/url` | `{url}` → draft |
-| POST | `/import/photo` | raw image body (≤ 12 MB) → draft |
+| POST | `/import/url` | `{url}` → draft through the fallback chain (Adding a recipe); a failure carries `attempts` and `manual`; drafts carry `duplicates`, `suggested_title` |
+| POST | `/import/photo` | raw image body (≤ 12 MB) → draft; `?url=` keeps the page it shows as the source |
+| POST | `/import/text` | `{text, url?}` pasted text or page source → draft |
+| POST | `/recipes/:id/fill` | `{draft}` fill only the empty parts; 409 when nothing to fill |
 | GET | `/shopping` | the list (open first, by category; checked last), each row with `item_name`, `store_name`, `product_label`, `est_price`, `unit_price`, `price_age_days`, `match_info`; plus `stores`, `totals` per store and the `mirror` status |
 | POST | `/shopping` | `{text}` (free text, parsed) or `{name, qty, unit, category}`; merges, matches, places |
 | PATCH | `/shopping/:id` | `{checked}` / `{name, qty, unit, category}` / `{store_id: id | "auto"}` / `{product_id}` |
@@ -292,6 +399,8 @@ does not read Alexa items in this mode; the two-way mirror above does.
 | `CASA_KITCHEN_MODEL` | `claude-haiku-5-5` | model for import and matching |
 | `CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP` | `200000` | Claude tokens per day for matching list items |
 | `CASA_KITCHEN_ALEXA_TODO` | unset (no Alexa) | HA `todo.*` entity for the send button and the mirror |
+| `CASA_KITCHEN_BROWSER` | unset (step b not set up) | real-browser reader: render-service URL or command (Adding a recipe) |
+| `CASA_KITCHEN_YTDLP` | unset (video step not set up) | path to yt-dlp for social videos |
 
 ## Deferred (phase 2+)
 

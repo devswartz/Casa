@@ -216,6 +216,11 @@ export interface ImportResult { draft: Draft; via: 'json-ld' | 'claude' | 'claud
 export async function importFromUrl(rawUrl: unknown, deps: { llm: RecipeLlm | null; fetch?: FetchLike }): Promise<ImportResult> {
   const url = checkUrl(rawUrl);
   const { html, finalUrl } = await fetchPage(url, deps.fetch);
+  return importFromHtml(html, finalUrl, url, deps);
+}
+
+/** A fetched page (plain or by a real browser) → draft: JSON-LD first, then Claude on the text. */
+export async function importFromHtml(html: string, finalUrl: string, url: URL, deps: { llm: RecipeLlm | null }): Promise<ImportResult> {
   const ld = extractJsonLdRecipe(html, url.toString());
   if (ld) {
     if (ld.image_url) { try { ld.image_url = new URL(ld.image_url, finalUrl).toString(); } catch { ld.image_url = null; } }
