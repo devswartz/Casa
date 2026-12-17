@@ -140,7 +140,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     on: false, route: 'kitchen', tab: '', note: null,
     recipes: null, tags: [], q: '', tag: '', fav: false, listErr: null,
     recipe: null, recipeErr: null, want: null,
-    draft: null, draftVia: null, draftWarn: [], importing: false, importErr: null, crouton: null, croutonResult: null, saving: false,
+    draft: null, draftVia: null, draftWarn: [], importing: false, importErr: null, crouton: null, croutonResult: null, rb: null, pick: {}, acceptSane: false, cmp: null, saving: false,
     shop: null, shopErr: null, editItem: null,
     store: '', manage: false, detail: null, detailErr: null, hist: null,
     week: mondayOf(todayIso()), plan: null, planErr: null, adding: null,
@@ -188,10 +188,57 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     if (!c) return '';
     const m = c.summary;
     const odd = c.items.filter((i) => i.status !== 'new' || i.warnings.length);
+    const rb = S.rb;
+    const by = (f) => rb?.items.find((x) => x.file === f);
+    const busy = rb && (rb.progress.running + rb.progress.queued) > 0;
+    const okN = rb ? rb.items.filter((x) => x.state === 'done').length : 0;
+    const saneN = rb ? rb.items.filter((x) => x.state === 'done' && x.sane).length : 0;
+    const pickN = Object.values(S.pick).filter((v) => v === 'rebuilt').length;
+    const kind = (x) => !x?.image ? '' : x.image.unsure ? ' · picture: unsure, used as a dish photo' : x.image.type === 'recipe_text' ? ' · picture: the recipe itself' : ' · picture: the dish';
+    const rows = rb ? c.items.filter((i) => i.status === 'new' && by(i.file)).map((i) => {
+      const x = by(i.file), p = S.pick[i.file] === 'rebuilt';
+      const st = x.state === 'done' ? `${x.via}${x.cached ? ' (saved earlier)' : ''}` : x.state === 'failed' ? `could not rebuild: ${x.error}` : x.state;
+      return `<li class="kcrow"><div><b>${esc(i.title)}</b><small>${esc(st)}${esc(kind(x))}</small>
+        ${x.state === 'done' ? `<small class="${x.sane ? 'ok' : 'warn'}">${x.sane ? 'counts look right' : 'check this one'}${x.flags.length ? ': ' + esc(x.flags.join('; ')) : ''}</small>` : ''}</div>
+        ${x.state === 'done' ? `<div class="krow small"><button type="button" class="kbtn ghost" data-crouton-compare="${esc(i.file)}">Compare</button>
+          <label class="kchk"><input type="checkbox" data-crouton-pick="${esc(i.file)}"${p ? ' checked' : ''}> Use rebuilt</label></div>` : ''}</li>`;
+    }).join('') : '';
     return `<div class="kcrouton"><p><b>${m.recipes} recipe${m.recipes === 1 ? '' : 's'}</b>: ${m.new} new, ${m.existing} already in Kitchen${m.duplicate ? `, ${m.duplicate} repeated in the file (skipped)` : ''}${m.failed ? `, ${m.failed} cannot be imported` : ''}. ${m.with_photo} new with a photo.</p>
       ${odd.length ? `<details${m.failed ? ' open' : ''}><summary>Details</summary><ul>${odd.map((i) => `<li>${esc(i.title)}: ${esc(i.status === 'failed' ? i.reason : i.status === 'existing' ? 'already in Kitchen' : i.status === 'duplicate' ? 'repeated in the file' : i.warnings.join(' '))}</li>`).join('')}</ul></details>` : ''}
-      <div class="krow small"><button type="button" class="kbtn pri" data-crouton-go${m.new && !S.importing ? '' : ' disabled'}>${S.importing ? 'Importing…' : m.new ? `Import ${m.new} new` : 'Nothing new to import'}</button>
+      ${c.rebuild_available && m.new ? `<div class="krow small"><button type="button" class="kbtn" data-crouton-rebuild${busy ? ' disabled' : ''}>${busy ? `Rebuilding ${rb.progress.done + rb.progress.failed} of ${rb.progress.total}…` : rb ? 'Rebuild again' : 'Rebuild all with Claude'}</button>
+        <small>Re-reads each recipe from its link, its recipe-page photo, or tidies the Crouton text. Nothing changes until you pick it.</small></div>` : ''}
+      ${rb ? `<p class="kprog">${okN} rebuilt, ${rb.progress.failed} could not be, ${rb.progress.queued + rb.progress.running} still working.</p>
+        ${busy ? `<progress max="${rb.progress.total}" value="${rb.progress.done + rb.progress.failed}"></progress>` : ''}
+        <label class="kchk"><input type="checkbox" data-crouton-sane${S.acceptSane ? ' checked' : ''}> Use rebuilt where the counts look right (${saneN})</label>
+        <ul class="kcrows">${rows}</ul>` : ''}
+      ${cmpHtml()}
+      <div class="krow small"><button type="button" class="kbtn pri" data-crouton-go${m.new && !S.importing && !busy ? '' : ' disabled'}>${S.importing ? 'Importing…' : m.new ? `Import ${m.new} new${pickN || (S.acceptSane && saneN) ? ' (some rebuilt)' : ''}` : 'Nothing new to import'}</button>
         <button type="button" class="kbtn ghost" data-crouton-close>Cancel</button></div></div>`;
+  }
+
+  /** The original Crouton recipe and the rebuilt one, side by side. */
+  function cmpHtml() {
+    const d = S.cmp;
+    if (!d) return '';
+    if (d.loading) return '<p class="kprog">loading…</p>';
+    const col = (title, r) => !r ? `<div><h4>${title}</h4><p class="kerr">Nothing rebuilt.</p></div>` : `<div><h4>${title}</h4><p><b>${esc(r.title)}</b></p>
+      <p><small>${[r.servings ? `serves ${r.servings}` : '', r.prep_min ? `prep ${r.prep_min} min` : '', r.cook_min ? `cook ${r.cook_min} min` : '', r.total_min ? `total ${r.total_min} min` : ''].filter(Boolean).join(' · ') || 'no times'}</small></p>
+      <p><small>${(r.ingredients || []).length} ingredients, ${(r.steps || []).length} steps</small></p>
+      <ul>${(r.ingredients || []).map((i) => `<li>${esc(i.raw ?? i.name)}</li>`).join('')}</ul>
+      <ol>${(r.steps || []).map((x) => `<li>${esc(x.text)}</li>`).join('')}</ol></div>`;
+    const img = d.image ? `<p><small>Picture: ${d.image.unsure ? esc(d.image.note) : d.image.type === 'recipe_text' ? 'a photo of the recipe itself (read as text, not kept as the picture)' : 'a photo of the dish (kept as the picture)'}${d.image.confidence !== null ? ` (${Math.round(d.image.confidence * 100)}% sure)` : ''}</small></p>` : '';
+    return `<div class="kcmp"><div class="krow small"><b>${esc(d.original.title)}</b><button type="button" class="kbtn ghost" data-crouton-compare-close>Close</button></div>${img}
+      ${d.rebuild?.flags?.length ? `<p class="kerr">${esc(d.rebuild.flags.join('; '))}</p>` : ''}
+      ${(d.warnings || []).map((w) => `<p><small>${esc(w)}</small></p>`).join('')}
+      <div class="kcols">${col('Crouton (original)', d.original)}${col(`Rebuilt${d.rebuild?.via ? ' via ' + esc(d.rebuild.via) : ''}`, d.rebuilt)}</div></div>`;
+  }
+
+  async function pollRebuild() {
+    const c = S.crouton;
+    if (!c) return;
+    try { S.rb = await call(`/api/v1/kitchen/import/crouton/${c.session}/rebuild`); } catch (e) { S.importErr = e.message; return; }
+    paint();
+    if (S.rb.progress.running + S.rb.progress.queued > 0) setTimeout(pollRebuild, 1500);
   }
 
   function recipesHtml() {
@@ -547,12 +594,28 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     if (t.closest('[data-reload]')) { route(S.route); return; }
     if (t.closest('[data-crouton-close]')) {
       if (S.crouton) call(`/api/v1/kitchen/import/crouton/${S.crouton.session}`, { method: 'DELETE' }).catch(() => {});
-      S.crouton = null; S.croutonResult = null; paint(); return;
+      S.crouton = null; S.croutonResult = null; S.rb = null; S.pick = {}; S.acceptSane = false; S.cmp = null; paint(); return;
     }
+    if (t.closest('[data-crouton-rebuild]') && S.crouton) {
+      try {
+        S.importErr = null;
+        S.rb = await call(`/api/v1/kitchen/import/crouton/${S.crouton.session}/rebuild`, json('POST', { force: !!S.rb }));
+        paint(); setTimeout(pollRebuild, 800);
+      } catch (e) { S.importErr = e.message; paint(); }
+      return;
+    }
+    const cmp = t.closest('[data-crouton-compare]');
+    if (cmp && S.crouton) {
+      S.cmp = { loading: true, original: {} }; paint();
+      try { S.cmp = await call(`/api/v1/kitchen/import/crouton/${S.crouton.session}/item/${encodeURIComponent(cmp.dataset.croutonCompare)}`); } catch (e) { S.cmp = null; S.importErr = e.message; }
+      paint(); return;
+    }
+    if (t.closest('[data-crouton-compare-close]')) { S.cmp = null; paint(); return; }
     if (t.closest('[data-crouton-go]') && S.crouton && !S.importing) {
       S.importing = true; S.importErr = null; paint();
       try {
-        S.croutonResult = await call(`/api/v1/kitchen/import/crouton/${S.crouton.session}/commit`, json('POST', {}));
+        S.croutonResult = await call(`/api/v1/kitchen/import/crouton/${S.crouton.session}/commit`, json('POST', { choices: S.pick, accept_sane: S.acceptSane }));
+        S.rb = null; S.pick = {}; S.acceptSane = false; S.cmp = null;
         S.crouton = null; S.recipes = null; route(S.route);
       } catch (e) { S.importErr = e.message; }
       S.importing = false; paint();
@@ -757,10 +820,12 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       try { S.shop = await call(`/api/v1/kitchen/shopping/${t.dataset.storePick}`, json('PATCH', { store_id: v === 'auto' ? 'auto' : Number(v) })); paint(); } catch (e) { say(e.message, true); }
       return;
     }
+    if (t.matches('[data-crouton-pick]')) { S.pick[t.dataset.croutonPick] = t.checked ? 'rebuilt' : 'original'; paint(); return; }
+    if (t.matches('[data-crouton-sane]')) { S.acceptSane = t.checked; paint(); return; }
     if (t.matches('[data-import-crouton]') && t.files?.length) {
       const files = [...t.files];
       t.value = '';
-      S.importing = true; S.importErr = null; S.croutonResult = null; S.crouton = null; paint();
+      S.importing = true; S.importErr = null; S.croutonResult = null; S.crouton = null; S.rb = null; S.pick = {}; S.cmp = null; paint();
       try {
         let d = null;
         for (const file of files) {

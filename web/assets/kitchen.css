@@ -257,3 +257,16 @@
 #view-kitchen .kcrouton p{margin:0 0 6px}
 #view-kitchen .kcrouton ul{margin:6px 0;padding-left:18px;max-height:220px;overflow:auto}
 #view-kitchen .kcrouton details{margin:4px 0 8px}
+
+#view-kitchen .kcrouton .kcrows{list-style:none;padding:0;max-height:320px}
+#view-kitchen .kcrouton .kcrow{display:flex;gap:8px;justify-content:space-between;align-items:center;padding:6px 0;border-top:1px solid rgba(127,127,127,.2)}
+#view-kitchen .kcrouton small{display:block;opacity:.75}
+#view-kitchen .kcrouton small.ok{color:#2a8a4a;opacity:1}
+#view-kitchen .kcrouton small.warn{color:#b8741a;opacity:1}
+#view-kitchen .kcrouton .kchk{display:inline-flex;gap:6px;align-items:center;font-size:13px}
+#view-kitchen .kcrouton progress{width:100%;height:6px}
+#view-kitchen .kcmp{margin:10px 0;padding:10px;border-radius:12px;background:rgba(127,127,127,.12)}
+#view-kitchen .kcmp .kcols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:640px){#view-kitchen .kcmp .kcols{grid-template-columns:1fr}}
+#view-kitchen .kcmp h4{margin:0 0 4px}
+#view-kitchen .kcmp ul,#view-kitchen .kcmp ol{max-height:none;font-size:13px}

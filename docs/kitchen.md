@@ -349,3 +349,40 @@ with neither ingredients nor steps, or a file that is not valid JSON, is listed
 with its reason and not imported; a recipe with ingredients but no steps imports
 with a note. Known limit: two *different* recipes with the same title and no
 source collapse to one (the second is listed as repeated).
+
+### Rebuild (optional step in the Crouton preview)
+
+Crouton recipes are often poor, so the preview offers **Rebuild all with Claude**.
+For each new recipe, in this order (a failed step falls through; the reasons are
+kept in `attempts` and shown):
+
+1. **Source link** → the URL importer (JSON-LD first, then Claude on the page text).
+2. **Photo of the recipe itself** (see below) → the vision import.
+3. **Otherwise** → a Claude clean-up of the Crouton text: tidy ingredient lines,
+   split quantity/unit/name, number the steps, fix typos. It may not add
+   ingredients or amounts (the sanity check below rejects a clean-up that adds
+   more than one ingredient).
+
+The original stays beside the rebuilt one; **Compare** shows both side by side
+with flags (ingredient count, step count, times, servings, title). Nothing is
+replaced until picked: per recipe ("Use rebuilt") or "Use rebuilt where the counts
+look right" (`sane`). Commit takes `{choices:{file:'rebuilt'|'original'}, accept_sane}`;
+`POST/GET …/import/crouton/:session/rebuild`, `GET …/item/:file`. Commit is refused
+(409) while a rebuild is running.
+
+- **Speed/politeness**: 4 at a time; one page at a time per site with a gap of
+  3 s (`DomainGate`).
+- **Cache**: results by sha256 of the recipe (`kitchen_rebuild_cache`); re-running costs
+  nothing. `force` re-runs. Rebuilt recipes stay idempotent on re-import
+  (`kitchen_crouton_seen`), even if the title changed.
+- **Budget**: Claude calls are metered (endpoint `rebuild`) against
+  `CASA_KITCHEN_REBUILD_DAILY_TOKEN_CAP` (default: the normalize cap, 200k tokens
+  a day). Over budget, Claude steps fail visibly; JSON-LD links still work.
+  Without `ANTHROPIC_API_KEY` the Rebuild says so.
+- **Picture type**: each photo is classified first (one cheap vision call on a
+  640 px copy → `dish_photo` or `recipe_text` + confidence; cached by picture).
+  Only `recipe_text` is read as text, and it is not kept as the recipe's picture;
+  a `dish_photo` is only the picture. Below 70 % confidence (or an odd answer) it
+  counts as a dish photo and the preview says it is unsure. The type shows in the
+  compare view.
+- Tests use fakes; nothing calls Anthropic.
