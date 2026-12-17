@@ -10,7 +10,7 @@ import { paceWords } from './usage-view.js?v=106';
 import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=106';
 import { resumeClock } from './team-view.js?v=106';
 
-const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
+const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep', degraded: 'Degraded: memory pressure' };
 const MAX_PROJECTS = 8;
 /**
  * A project's chip note: Devon's temporary approval ("12 workers until 14:31"),
@@ -259,6 +259,32 @@ export function loadHtml(r, now = Date.now()) {
   return `<dt>Load</dt><dd class="mloadrow${l.hot ? ' merr' : ''}">${parts.join('')}</dd>`;
 }
 
+const memGB = (b) => (b == null ? '?' : b >= 1024 ** 3 ? `${Math.round((b / 1024 ** 3) * 10) / 10} GB` : `${Math.round(b / 1024 ** 2)} MB`);
+const capWords = (c) => (c ? `${c.high ? `High ${memGB(c.high)} / ` : ''}Max ${memGB(c.max)}` : '?');
+
+/**
+ * The Memory row (runner/src/memcap.mjs): each session's and job's cap, or
+ * plainly "not memory-capped" and why (Windows, macOS, no systemd --user);
+ * memory pressure; capped jobs running; recent cap kills. '' when the runner
+ * does not report it (older, or offline).
+ */
+export function memoryHtml(r, now = Date.now()) {
+  const m = r?.online ? r.load?.memory : null;
+  if (!m) return '';
+  const parts = [];
+  const p = m.pressure || {};
+  const avail = [p.availPct != null ? `${p.availPct}% available` : '', p.psiFull != null ? `stalled ${p.psiFull}%` : ''].filter(Boolean).join(' · ');
+  if (p.state === 'pressure') parts.push(`<p class="merr">Memory pressure${p.since ? ` for ${esc(ago(p.since, now).replace(/ ago$/, ''))}` : ''}${avail ? `: ${esc(avail)}` : ''}</p>`);
+  else if (avail) parts.push(`<p>${esc(avail)}</p>`);
+  if (!m.capped) parts.push(`<p class="merr">Not memory-capped: ${esc(m.why || 'unknown reason')}</p>`);
+  else if (m.caps) parts.push(`<p>Caps: workers ${esc(capWords(m.caps.worker))} · managers ${esc(capWords(m.caps.manager))} · jobs ${esc(capWords(m.caps.job))} · no swap</p>`);
+  const jobs = (m.jobs || []).map((j) => `${j.owner}: ${j.what}`).join(', ');
+  if (jobs) parts.push(`<p>Capped jobs: ${esc(jobs)}</p>`);
+  for (const k of (m.kills || []).slice(-3).reverse()) parts.push(`<p class="merr">${esc(k.owner ? `${k.owner}: ` : '')}${esc(k.text)}${k.at ? ` · ${esc(ago(k.at, now))}` : ''}</p>`);
+  const warn = p.state === 'pressure' || !m.capped;
+  return `<dt>Memory</dt><dd class="mmemrow${warn ? ' merr' : ''}">${parts.join('')}</dd>`;
+}
+
 /** The one-line meaning of a machine's worker routing. */
 export function routingWords(r) {
   if (!multiAccount(r)) return '';
@@ -286,13 +312,14 @@ export function demandWords(r) {
 
 export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
   const st = runnerState(r, ov);
-  const since = r.online ? '' : r.last_seen ? `last seen ${ago(r.last_seen, now)}` : 'not seen yet';
+  const since = r.online ? (r.degraded ? 'memory pressure' : '') : r.last_seen ? `last seen ${ago(r.last_seen, now)}` : 'not seen yet';
   const accts = r.accounts || [];
   const err = lastError(r, ov, ext, now);
   const projs = (r.projects || []).map((p) => p.name);
   const shown = projs.slice(0, MAX_PROJECTS);
-  const word = st === 'off' && asleep(r) ? 'asleep' : st;
-  return `<section class="mcard ${st}">
+  // A runner gone quiet under memory pressure is "Degraded: memory pressure", not "Offline".
+  const word = st === 'off' && r.degraded ? 'degraded' : st === 'off' && asleep(r) ? 'asleep' : st;
+  return `<section class="mcard ${word === 'degraded' ? 'bad' : st}">
     <h4><i></i><b>${esc(machineName(r, ov))}</b><s>${esc(STATE[word])}${since ? ` · ${esc(since)}` : ''}</s>${wakeButtonHtml(r)}</h4>
     ${wakeResultHtml(r, now)}${wakeNote(r)}
     <dl>
@@ -300,6 +327,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
       ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}${r.forecast?.warn && r.forecast.text ? `<p class="mdemand mforecast">Usage forecast: ${esc(r.forecast.text)}</p>` : ''}</dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n, now) != null ? ` <s>· ${esc(capOf(r, n, now))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
       ${loadHtml(r, now)}
+      ${memoryHtml(r, now)}
       ${diskHtml(r, now)}
       ${runnerCodeHtml(r, ov, now, ui)}
       ${err ? `<dt>Problem</dt><dd class="merr">${esc(err)}</dd>` : ''}
