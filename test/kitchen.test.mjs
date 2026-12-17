@@ -255,7 +255,7 @@ test('import from a photo: vision input is a JPEG; no key is a 503; junk is a 40
 
 /* ----------------------------------------------------------- routes */
 
-async function app({ llm = null, fetch: fetchImpl, alexa = null, closed = false } = {}) {
+async function app({ llm = null, fetch: fetchImpl, closed = false } = {}) {
   const dir = tmpDir('casa-kitchen-');
   const kitchen = new Kitchen({ dataDir: dir });
   const f = Fastify();
@@ -264,7 +264,7 @@ async function app({ llm = null, fetch: fetchImpl, alexa = null, closed = false 
     const who = req.headers['x-who'] ?? 'devon';
     req.principal = { user: who, role: who === 'devon' ? 'admin' : 'member', device: 'test' };
   });
-  registerKitchenRoutes(f, { kitchen, audit: { log: (e) => audit.push(e) }, surfaceAllowed: () => !closed, llm: () => llm, fetch: fetchImpl, alexa });
+  registerKitchenRoutes(f, { kitchen, audit: { log: (e) => audit.push(e) }, surfaceAllowed: () => !closed, llm: () => llm, fetch: fetchImpl });
   await f.ready();
   const call = async (method, url, body, who) => {
     const r = await f.inject({ method, url, payload: body, headers: who ? { 'x-who': who } : {} });
@@ -325,7 +325,6 @@ test('routes: shopping add (several lines), merge, check, edit, clear', async ()
   assert.deepEqual(l.items.map((i) => [i.name, i.qty, i.unit, i.category, i.added_by]).sort(), [
     ['bananas', null, null, 'Produce', 'vida'], ['eggs', 3, null, 'Dairy & eggs', 'vida'], ['milk', 2, 'cup', 'Dairy & eggs', 'vida']]);
   assert.ok(l.categories.includes('Produce'));
-  assert.equal(l.alexa, false);
   l = (await call('POST', `${K}/shopping`, { text: '1 cup milk' })).body;
   assert.equal(l.merged, 1);
   assert.equal(l.items.find((i) => i.name === 'milk').qty, 3);
@@ -426,26 +425,6 @@ test('routes: a closed surface is a 404 everywhere', async () => {
     assert.equal(r.status, 404, `${m} ${u}`);
     assert.deepEqual(r.body, { error: 'not_found' });
   }
-});
-
-test('routes: send to the Alexa list (one-way), failures say how far it got', async () => {
-  const off = await app();
-  assert.equal((await off.call('POST', `${K}/shopping/send-alexa`)).status, 409);
-
-  const calls = [];
-  let fail = false;
-  const on = await app({ alexa: { entity: 'todo.test_list', call: async (d, s, data) => { calls.push([d, s, data]); return fail ? { status: 500, body: null } : { status: 200, body: [] }; } } });
-  await on.call('POST', `${K}/shopping`, { text: '2 lb chicken\nmilk' });
-  let r = await on.call('POST', `${K}/shopping/send-alexa`);
-  assert.equal(r.status, 200); assert.equal(r.body.sent, 2); assert.equal(r.body.alexa, true);
-  assert.deepEqual(calls.map((c) => c[2].item).sort(), ['chicken (2 lb)', 'milk']);
-  assert.ok(calls.every(([d, s, data]) => d === 'todo' && s === 'add_item' && data.entity_id === 'todo.test_list'));
-  r = await on.call('POST', `${K}/shopping/send-alexa`);
-  assert.equal(r.body.sent, 0, 'already sent items are not sent twice');
-  await on.call('POST', `${K}/shopping`, { text: 'bread' });
-  fail = true;
-  r = await on.call('POST', `${K}/shopping/send-alexa`);
-  assert.equal(r.status, 502); assert.match(r.body.error, /Home Assistant answered 500; 0 of 1/);
 });
 
 /* ------------------------------------------------------------- web */

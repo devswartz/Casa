@@ -837,12 +837,6 @@ export class Kitchen {
     return this.db.prepare('DELETE FROM kitchen_shopping WHERE checked = 1').run().changes;
   }
 
-  markAlexaSent(ids: number[]): void {
-    const now = new Date().toISOString();
-    const st = this.db.prepare('UPDATE kitchen_shopping SET alexa_sent_at = ? WHERE id = ?');
-    this.db.transaction(() => { for (const id of ids) st.run(now, id); })();
-  }
-
   /** Add a recipe's ingredients (scaled to `servings` when the recipe has a serving count). */
   addRecipeToShopping(id: number, servings: number | null, user: string) {
     const r = this.getRecipe(id, user);

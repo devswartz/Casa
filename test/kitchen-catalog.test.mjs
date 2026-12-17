@@ -10,7 +10,7 @@ import { Kitchen, KitchenError } from '../dist/kitchen.js';
 import { parsePackSize, packFrom, unitPriceMicro, formatUnitPrice, convertUnitPrice, pickStore, parsePrice, toBase } from '../dist/kitchen-pack.js';
 import { KitchenCatalog, stripQualifiers, stripAmount, similarity, fuzzyCandidates } from '../dist/kitchen-catalog.js';
 import { normalizePending, checkAnswer, NORMALIZE_SCHEMA } from '../dist/kitchen-normalize.js';
-import { planAlexaSync, AlexaMirror, kitchenMirrorList, readTodo } from '../dist/kitchen-alexa.js';
+import { planAlexaSync, AlexaMirror, kitchenMirrorList, readTodo, stuckReason, DONE_GRACE_MS } from '../dist/kitchen-alexa.js';
 import { registerKitchenRoutes } from '../dist/kitchen-routes.js';
 
 /* --------------------------------------------------------- pack sizes */
@@ -345,7 +345,10 @@ test('planAlexaSync: each case in isolation', () => {
   // ...but not when Alexa's list is full: it may only have scrolled out.
   const full = Array.from({ length: 100 }, (_, i) => a({ uid: `h${i}`, summary: `old ${i}`, status: 'completed' }));
   const fp = plan(full, [row(), ...full.map((f, i) => row({ id: 100 + i, uid: f.uid, summary: f.summary, shopping_id: null, origin: 'history', base: 'completed' }))], [milk]);
-  assert.deepEqual([fp.trusted, fp.missing, kinds(fp)], [false, 1, ['row_update']]);
+  assert.deepEqual([fp.trusted, fp.missing, fp.open, fp.done], [false, 1, 0, 100]);
+  // ...and the ticked ones Casa already knows are cleared off at once (30 per sync, in batches of 10), so the window frees up.
+  assert.deepEqual(kinds(fp), ['row_update', 'alexa_remove_done', 'alexa_remove_done', 'alexa_remove_done']);
+  assert.deepEqual([fp.clearing, fp.more], [30, 70]);
   // Said to Alexa → a Casa item.
   assert.deepEqual(plan([a({ uid: 'u9', summary: 'Hot dog buns' })], [], []).actions, [{ kind: 'casa_add', name: 'Hot dog buns', uid: 'u9' }]);
   // On both already (first sync, or the old one-way "Milk (1 gal)") → linked, not duplicated.
@@ -367,6 +370,57 @@ test('planAlexaSync: each case in isolation', () => {
   assert.deepEqual(kinds(plan([a()], [hist], [])), ['row_drop', 'casa_add']);
 });
 
+test('planAlexaSync: housekeeping removes only ticked items Casa already reflects', () => {
+  const H = 3600_000;
+  const row = (o) => ({ id: 1, uid: 'u1', summary: 'milk', shopping_id: 10, base: 'completed', origin: 'casa', created_at: new Date(T0 - 5 * H).toISOString(), missing_since: null, done_at: new Date(T0 - 3 * H).toISOString(), ...o });
+  const milk = { id: 10, name: 'milk', checked: true };
+  const a = (o) => ({ uid: 'u1', summary: 'milk', status: 'completed', ...o });
+  const plan = (alexa, rows, casa, extra = {}) => planAlexaSync({ alexa, rows, casa, now: T0, ...extra });
+  const removed = (p) => p.actions.filter((x) => x.kind === 'alexa_remove_done').flatMap((x) => x.items.map((i) => i.uid));
+
+  // Ticked on both sides for longer than the grace period → removed from Alexa (Casa keeps it ticked).
+  let p = plan([a()], [row()], [milk]);
+  assert.deepEqual(p.actions, [{ kind: 'alexa_remove_done', items: [{ uid: 'u1', row_id: 1 }] }]);
+  assert.equal(p.trusted, true);
+  // Within the grace period → left alone (a slip can still be un-ticked).
+  assert.deepEqual(kinds(plan([a()], [row({ done_at: new Date(T0 - DONE_GRACE_MS / 2).toISOString() })], [milk])), []);
+  // Just ticked on Alexa: Casa is ticked (done_at stamped); not removed in the same sync, even with a full read.
+  const fill = Array.from({ length: 99 }, (_, i) => ({ uid: `o${i}`, summary: `x${i}`, status: 'needs_action' }));
+  const fillRows = fill.map((f, i) => row({ id: 200 + i, uid: f.uid, summary: f.summary, shopping_id: 200 + i, base: 'needs_action', done_at: null }));
+  const fillCasa = fill.map((f, i) => ({ id: 200 + i, name: f.summary, checked: false }));
+  p = plan([a(), ...fill], [row({ base: 'needs_action', done_at: null }), ...fillRows], [{ ...milk, checked: false }, ...fillCasa]);
+  assert.deepEqual(p.actions, [{ kind: 'casa_check', shopping_id: 10, checked: true }, { kind: 'row_update', row_id: 1, base: 'completed', done_at: new Date(T0).toISOString() }]);
+  // Open items are never housekeeping, even when they fill the window.
+  assert.deepEqual([p.trusted, p.open, removed(p)], [false, 99, []]);
+  // Un-ticked in Casa → re-opened on Alexa, not removed.
+  assert.deepEqual(kinds(plan([a()], [row()], [{ ...milk, checked: false }])), ['alexa_status', 'row_update']);
+  // A ticked Alexa item Casa never saw → recorded as history first, never removed in the same sync.
+  p = plan([a({ uid: 'n1', summary: 'batteries' })], [], [], { window: 1, margin: 0 });
+  assert.deepEqual([kinds(p), p.trusted], [['history'], false]);
+  // ...and on the next sync (Casa reflects it now): out once the grace is over, or at once while the read is full.
+  const hist = row({ id: 5, uid: 'n1', summary: 'batteries', shopping_id: null, origin: 'history', created_at: new Date(T0).toISOString(), done_at: new Date(T0).toISOString() });
+  assert.deepEqual(removed(plan([a({ uid: 'n1', summary: 'batteries' })], [hist], [])), []);
+  assert.deepEqual(removed(plan([a({ uid: 'n1', summary: 'batteries' })], [hist], [], { now: T0 + DONE_GRACE_MS })), ['n1']);
+  assert.deepEqual(removed(plan([a({ uid: 'n1', summary: 'batteries' })], [hist], [], { window: 1, margin: 0 })), ['n1']);
+  // Older rows without done_at count from when they were recorded; a pending rename holds the removal.
+  assert.deepEqual(removed(plan([a()], [row({ done_at: null })], [milk])), ['u1']);
+  assert.deepEqual(removed(plan([a({ summary: 'oat milk' })], [row()], [milk])), []);
+});
+
+test('Alexa stuckReason: plain, and only when really stuck', () => {
+  const base = { ok: true, at: 'x', error: null, alexa_items: 40, open: 40, done: 0, trusted: true, unconfirmed: 0, missing: 0, full_since: null, failures: 0, last: null };
+  assert.equal(stuckReason(base, T0), null);
+  assert.equal(stuckReason({ ...base, ok: false, error: 'E', failures: 1 }, T0), null, 'a single failed sync is retried quietly');
+  assert.equal(stuckReason({ ...base, ok: false, error: 'remove_item answered 500', failures: 2 }, T0), 'The Alexa list is not in step: remove_item answered 500');
+  // Full read while ticked items are being cleared: quiet for a while...
+  const full = { ...base, alexa_items: 100, open: 4, done: 96, trusted: false, full_since: new Date(T0).toISOString() };
+  assert.equal(stuckReason(full, T0 + 60_000), null);
+  // ...shown if it stays full, or at once when the OPEN items alone fill the window.
+  assert.match(stuckReason(full, T0 + 31 * 60_000), /newest 100 items \(4 open\)/);
+  assert.match(stuckReason({ ...full, open: 97, done: 3 }, T0), /97 open/);
+  assert.match(stuckReason({ ...base, unconfirmed: 2 }, T0), /2 items sent to the Alexa list are not showing/);
+});
+
 /* ---------------------------------------------- Alexa: against fake HA */
 
 function fakeHa() {
@@ -374,22 +428,32 @@ function fakeHa() {
   const items = [];
   const calls = [];
   let down = false;
+  let refuse = null;
   const ha = {
     items, calls,
     set down(v) { down = v; },
+    /** A service name HA refuses (500 with a reason), or null. */
+    set refuse(v) { refuse = v; },
     request: async (type, payload) => {
       if (down) return null;
       assert.equal(type, 'todo/item/list');
       assert.equal(payload.entity_id, 'todo.shop');
-      return { items: items.map((i) => ({ ...i })) };
+      // Like the real integration: only the newest 100 come back.
+      return { items: items.slice(0, 100).map((i) => ({ ...i })) };
     },
     call: async (domain, service, data) => {
       calls.push([service, data]);
       assert.equal(domain, 'todo');
-      const find = () => items.findIndex((i) => i.uid === data.item || i.summary === data.item);
+      if (service === refuse) return { status: 500, body: 'Amazon said no' };
+      const find = (x = data.item) => items.findIndex((i) => i.uid === x || i.summary === x);
       if (service === 'add_item') items.unshift({ uid: `uid${++n}`, summary: data.item, status: 'needs_action' });
       else if (service === 'update_item') { const i = find(); if (i < 0) return { status: 400, body: 'no item' }; if (data.status) items[i].status = data.status; if (data.rename) items[i].summary = data.rename; }
-      else if (service === 'remove_item') { const i = find(); if (i < 0) return { status: 400, body: 'no item' }; items.splice(i, 1); }
+      else if (service === 'remove_item') {
+        // HA takes one item or a list; any unknown one fails the call (as HA does).
+        const all = [].concat(data.item);
+        if (all.some((x) => find(x) < 0)) return { status: 400, body: 'no item' };
+        for (const x of all) items.splice(find(x), 1);
+      }
       return { status: 200, body: [] };
     },
     // What a person does by voice / in the Alexa app.
@@ -402,10 +466,9 @@ function mirrorSetup() {
   const s = setup();
   const ha = fakeHa();
   const asked = [];
-  let on = true;
   const mirror = new AlexaMirror(s.kitchen.db, { entity: 'todo.shop', list: () => readTodo(ha.request, 'todo.shop'), call: ha.call },
-    kitchenMirrorList(s.kitchen, s.cat, (ids) => asked.push(...ids)), () => on, s.clock);
-  return { ...s, ha, mirror, asked, setOn: (v) => { on = v; } };
+    kitchenMirrorList(s.kitchen, s.cat, (ids) => asked.push(...ids)), s.clock);
+  return { ...s, ha, mirror, asked };
 }
 
 test('Alexa mirror: two-way round trip, idempotent, no echo', async () => {
@@ -473,22 +536,28 @@ test('Alexa mirror: two-way round trip, idempotent, no echo', async () => {
   assert.deepEqual(ha.items.map((i) => i.summary).sort(), ['batteries', 'oat milk']);
 });
 
-test('Alexa mirror: HA down or off → nothing changes, and it says why', async () => {
-  const { kitchen, cat, ha, mirror, setOn } = mirrorSetup();
+test('Alexa mirror: HA down → nothing changes; it says why once it keeps failing', async () => {
+  const { kitchen, cat, ha, mirror } = mirrorSetup();
   kitchen.addToShopping([{ name: 'bread', qty: null, unit: null }], 'devon');
   cat.afterAdd('ui', 'devon');
-  ha.down = true;
-  const st = await mirror.sync();
+  await mirror.sync();
+  ha.items.length = 0; // Alexa "lost" bread, but HA is down: never read as a deletion.
+  ha.down = true; ha.calls.length = 0;
+  let st = await mirror.sync();
   assert.equal(st.ok, false);
   assert.match(st.error, /did not answer/);
+  assert.equal(st.stuck, null, 'one blip is not shown');
+  st = await mirror.sync();
+  assert.match(st.stuck, /not in step: Home Assistant did not answer/);
   assert.deepEqual(ha.calls, []);
   assert.equal(kitchen.shopping().length, 1);
   ha.down = false;
-  setOn(false);
-  assert.equal((await mirror.sync()).on, false);
-  assert.deepEqual(ha.calls, []);
   // A malformed list is not acted on.
   assert.equal(await readTodo(async () => ({ items: [{ summary: 'x' }] }), 'todo.shop'), null);
+  // The constructor drops the old on/off flag.
+  kitchen.db.prepare("INSERT OR REPLACE INTO kitchen_settings (key, value, updated_by, updated_at) VALUES ('alexa_mirror', 'off', 'devon', 'x')").run();
+  new AlexaMirror(kitchen.db, { entity: 'todo.shop', list: async () => [], call: ha.call }, kitchenMirrorList(kitchen, cat, () => {}));
+  assert.equal(cat.setting('alexa_mirror'), null);
 });
 
 test('Alexa mirror: an HA refusal is visible and retried', async () => {
@@ -497,7 +566,7 @@ test('Alexa mirror: an HA refusal is visible and retried', async () => {
   cat.afterAdd('ui', 'devon');
   const real = ha.call;
   const m2 = new AlexaMirror(kitchen.db, { entity: 'todo.shop', list: () => readTodo(ha.request, 'todo.shop'), call: async () => ({ status: 500, body: 'x' }) },
-    kitchenMirrorList(kitchen, cat, () => {}), () => true);
+    kitchenMirrorList(kitchen, cat, () => {}));
   const st = await m2.sync();
   assert.equal(st.ok, false);
   assert.match(st.error, /add_item answered 500/);
@@ -505,6 +574,89 @@ test('Alexa mirror: an HA refusal is visible and retried', async () => {
   await mirror.sync();
   assert.deepEqual(ha.items.map((i) => i.summary), ['bread']);
   void real;
+});
+
+test('Alexa mirror: the live shape (96 ticked + 4 open = full) clears itself; no deletion from a partial read', async () => {
+  const { kitchen, cat, ha, mirror, tick } = mirrorSetup();
+  // Newest first: 4 open, 96 old ticked ones, and one older open item that has scrolled out of HA's 100.
+  for (let i = 0; i < 96; i++) ha.items.push({ uid: `t${i}`, summary: `old ${i}`, status: 'completed' });
+  ha.items.splice(1, 0, { uid: 'o1', summary: 'Dill pickles', status: 'needs_action' }, { uid: 'o2', summary: 'Milk', status: 'needs_action' });
+  ha.items.unshift({ uid: 'o3', summary: 'Windex', status: 'needs_action' }, { uid: 'o4', summary: 'Coffee', status: 'needs_action' });
+  ha.items.push({ uid: 'deep', summary: 'Paper towels', status: 'needs_action' });
+  // Casa already had paper towels linked to that deep item from an earlier sync.
+  const towels = kitchen.insertRow({ name: 'Paper towels', qty: null, unit: null, note: null }, 'devon');
+  kitchen.db.prepare("INSERT INTO kitchen_alexa_mirror (entity, uid, summary, shopping_id, base, origin, created_at) VALUES ('todo.shop', 'deep', 'Paper towels', ?, 'needs_action', 'casa', '2026-12-01T00:00:00Z')").run(towels);
+
+  // Sync 1: the 4 open come in, the 96 ticked are recorded (not removed yet), Paper towels is NOT deleted.
+  let st = await mirror.sync();
+  assert.deepEqual([st.ok, st.trusted, st.alexa_items, st.open, st.done, st.missing, st.stuck], [true, false, 100, 4, 96, 1, null]);
+  assert.deepEqual(ha.calls, [], 'nothing removed on the first look');
+  assert.deepEqual(kitchen.shopping().map((i) => i.name).sort(), ['Coffee', 'Dill pickles', 'Milk', 'Paper towels', 'Windex']);
+  assert.ok(kitchen.getItem(towels), 'missing from a full read is not a deletion');
+
+  // Sync 2: still a full read, so 30 ticked items go at once (batches of 10); sync 3 reads 71 items, complete.
+  tick(60_000); st = await mirror.sync();
+  assert.deepEqual([st.trusted, st.last.cleared, ha.items.length], [false, 30, 71]);
+  tick(60_000); st = await mirror.sync();
+  assert.deepEqual([st.trusted, st.missing, st.stuck, st.last.cleared], [true, 0, null, 0], 'complete again: the rest wait for their grace period');
+  // After the grace period the remaining ticked items go too, 30 per sync.
+  tick(DONE_GRACE_MS);
+  for (let i = 0; i < 4; i++) { tick(60_000); st = await mirror.sync(); }
+  assert.ok(ha.calls.every(([s, d]) => s === 'remove_item' && Array.isArray(d.item) && d.item.length <= 10));
+  assert.deepEqual(ha.items.map((i) => i.summary).sort(), ['Coffee', 'Dill pickles', 'Milk', 'Paper towels', 'Windex']);
+  assert.deepEqual([st.ok, st.stuck, st.missing, st.alexa_items], [true, null, 0, 5]);
+  assert.ok(kitchen.getItem(towels), 'the deep item is seen again, still in Casa');
+  assert.equal(kitchen.shopping().length, 5, 'no Casa item was removed or duplicated');
+
+  // Now a complete read: deleting on Alexa deletes in Casa.
+  ha.items.splice(ha.items.findIndex((i) => i.uid === 'deep'), 1);
+  await mirror.sync();
+  assert.equal(kitchen.getItem(towels), null);
+});
+
+test('Alexa mirror: a tick on Alexa ticks Casa, then leaves Alexa after the grace period', async () => {
+  const { kitchen, ha, mirror, tick } = mirrorSetup();
+  ha.say('eggs');
+  await mirror.sync();
+  ha.items[0].status = 'completed';
+  ha.calls.length = 0;
+  let st = await mirror.sync();
+  const eggs = kitchen.shopping().find((i) => i.name === 'eggs');
+  assert.deepEqual([eggs.checked, eggs.checked_by, st.last.checked], [true, 'alexa', 1]);
+  tick(DONE_GRACE_MS - 60_000);
+  await mirror.sync();
+  assert.deepEqual(ha.calls, [], 'still in the grace period');
+  tick(60_000);
+  st = await mirror.sync();
+  assert.deepEqual(ha.calls, [['remove_item', { entity_id: 'todo.shop', item: ['alexa1'] }]]);
+  assert.equal(ha.items.length, 0);
+  assert.equal(st.last.cleared, 1);
+  assert.equal(kitchen.getItem(eggs.id).checked, true, 'Casa keeps it in the done list');
+  // Un-ticked later in Casa → back on Alexa as a new item.
+  kitchen.patchItem(eggs.id, { checked: false }, 'vida');
+  await mirror.sync();
+  assert.deepEqual(ha.items.map((i) => [i.summary, i.status]), [['eggs', 'needs_action']]);
+});
+
+test('Alexa mirror: a failing removal is retried, shown with the reason, and changes nothing else', async () => {
+  const { kitchen, ha, mirror, tick } = mirrorSetup();
+  ha.say('eggs');
+  await mirror.sync();
+  ha.items[0].status = 'completed';
+  await mirror.sync();
+  tick(DONE_GRACE_MS);
+  ha.refuse = 'remove_item';
+  let st = await mirror.sync();
+  assert.deepEqual([st.ok, st.stuck], [false, null]);
+  assert.match(st.error, /remove_item answered 500: Amazon said no/);
+  tick(60_000);
+  st = await mirror.sync();
+  assert.equal(st.stuck, 'The Alexa list is not in step: Home Assistant refused 1 change(s): remove_item answered 500: Amazon said no');
+  assert.equal(ha.items.length, 1);
+  assert.equal(kitchen.shopping()[0].checked, true);
+  ha.refuse = null;
+  st = await mirror.sync();
+  assert.deepEqual([st.ok, st.stuck, st.failures, ha.items.length], [true, null, 0, 0]);
 });
 
 /* ---------------------------------------------------------------- routes */
@@ -519,7 +671,7 @@ async function app({ normalize = null, mirror = null } = {}) {
   const asked = [];
   let changes = 0;
   registerKitchenRoutes(f, {
-    kitchen, audit: { log: () => {} }, surfaceAllowed: () => true, llm: () => null, alexa: null,
+    kitchen, audit: { log: () => {} }, surfaceAllowed: () => true, llm: () => null,
     catalog: cat, after: { added: (ids) => asked.push(...ids), changed: () => { changes++; } }, normalize, mirror,
   });
   await f.ready();
@@ -605,23 +757,26 @@ test('routes: match confirm, Claude on demand, Alexa controls without a mirror',
   assert.equal((await call('GET', `${K}/usage`)).status, 200);
 });
 
-test('routes: the Alexa mirror switch and sync', async () => {
-  let on = false; let synced = 0;
-  const state = () => ({ on, ok: true, at: null, error: null, alexa_items: 0, trusted: true, unconfirmed: 0, missing: 0, last: null });
-  const { call } = await app({ mirror: { sync: async () => { synced++; return state(); }, state, setOn: (v) => { on = v; } } });
-  assert.equal((await call('POST', `${K}/alexa/sync`)).status, 409, 'off: refused with a reason');
-  assert.equal((await call('PUT', `${K}/alexa`, { on: 'yes' })).status, 400);
-  const r = await call('PUT', `${K}/alexa`, { on: true });
-  assert.deepEqual([r.status, r.body.mirror.on, synced], [200, true, 1]);
+test('routes: the Alexa mirror has no switch; sync now is there for ops', async () => {
+  let synced = 0; let ok = true;
+  const state = () => ({ ok, at: null, error: ok ? null : 'HA down', alexa_items: 0, open: 0, done: 0, trusted: true, unconfirmed: 0, missing: 0, full_since: null, failures: ok ? 0 : 2, stuck: ok ? null : 'The Alexa list is not in step: HA down', last: null });
+  const { call } = await app({ mirror: { sync: async () => { synced++; return state(); }, state } });
+  assert.equal((await call('PUT', `${K}/alexa`, { on: false })).status, 404, 'no off switch');
+  assert.equal((await call('POST', `${K}/shopping/send-alexa`)).status, 404, 'no one-way send');
   assert.equal((await call('POST', `${K}/alexa/sync`)).status, 200);
-  assert.equal((await call('GET', `${K}/shopping`)).body.mirror.on, true);
-  assert.equal((await call('POST', `${K}/shopping/send-alexa`)).status, 409, 'the one-way send is off while mirroring');
+  assert.equal(synced, 1);
+  assert.equal((await call('GET', `${K}/shopping`)).body.mirror.stuck, null);
+  ok = false;
+  const r = await call('POST', `${K}/alexa/sync`);
+  assert.deepEqual([r.status, r.body.error], [502, 'HA down']);
 });
 
 /* -------------------------------------------------------------- web view */
 
 test('web: match choices put Claude first with its confidence, then candidates, then keep as typed', async () => {
-  const { matchChoices, needsMatch, money } = await import('../web/assets/kitchen-view.js');
+  const { matchChoices, needsMatch, money, alexaWarning } = await import('../web/assets/kitchen-view.js');
+  // The Alexa mirror shows nothing when healthy, only the reason when stuck.
+  assert.deepEqual([alexaWarning(null), alexaWarning({ ok: true, stuck: null }), alexaWarning({ ok: false, stuck: 'HA down' })], ['', '', 'HA down']);
   const row = { name: 'scallions', checked: false, match_state: 'suggested', match_info: { candidates: [{ item_id: 3, name: 'green onions', score: 0.4 }, { item_id: 4, name: 'onions', score: 0.5 }], llm: { item_id: 3, new_name: null, confidence: 0.93, reason: 'synonym' } } };
   const m = matchChoices(row);
   assert.deepEqual(m.choices.map((c) => [c.kind, c.label, c.conf ?? null]), [['item', 'green onions', 0.93], ['item', 'onions', null], ['new', 'New item: scallions', null], ['free', 'Keep as typed', null]]);

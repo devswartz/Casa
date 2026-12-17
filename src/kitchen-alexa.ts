@@ -19,14 +19,22 @@
  * Echo loops: an item Casa adds is remembered as "pending" by its name until
  * it shows up on Alexa with a uid, and then linked, never imported back.
  *
- * The ~100-item window: Alexa's list as HA sees it holds about 100 items,
- * newest first, completed ones included. An item missing from a FULL list
- * may only have scrolled out, so absence is trusted only when the list is
- * below the window (minus a margin). Otherwise it is shown as "not seen on
- * Alexa" and nothing is deleted. Casa removes the items it deletes or clears
- * from Alexa, which keeps the window clear.
+ * The ~100-item window: Alexa's list as HA sees it holds at most 100 items,
+ * most recent first, ticked ones mixed in with open ones (seen live
+ * 2026-12-17: 96 ticked + 4 open = exactly 100). An item missing from a FULL
+ * read may only have scrolled out, so absence is trusted only when the read
+ * is below the window (minus a margin); otherwise nothing is deleted.
  *
- * If Home Assistant cannot be read, nothing happens and the status says why.
+ * Housekeeping keeps the window for open items: a ticked Alexa item that
+ * Casa already reflects (a linked row both sides agree is ticked, or a ticked
+ * item Casa recorded as history on an EARLIER sync) is removed from Alexa
+ * after a grace period (DONE_GRACE_MS), or at once while the read is full.
+ * The Casa row stays ticked in Casa's done list. So ticked items never fill
+ * the window, and the guard only stays tripped when the OPEN list alone
+ * reaches the cap. An item never reflected in Casa is never removed.
+ *
+ * Always on while CASA_KITCHEN_ALEXA_TODO names the entity. If Home
+ * Assistant cannot be read, nothing happens and the status says why.
  */
 import type Database from 'better-sqlite3';
 import { nameKey, parseIngredientLine, type Kitchen } from './kitchen.js';
@@ -37,6 +45,8 @@ export interface MirrorRow {
   id: number; uid: string | null; summary: string; shopping_id: number | null;
   base: 'needs_action' | 'completed'; origin: 'casa' | 'alexa' | 'history';
   created_at: string; missing_since: string | null;
+  /** When both sides last agreed the item is ticked (null: open, or recorded before this column). */
+  done_at?: string | null;
 }
 export interface CasaRow { id: number; name: string; checked: boolean }
 
@@ -49,10 +59,12 @@ export type Action =
   | { kind: 'alexa_status'; uid: string; status: 'needs_action' | 'completed' }
   | { kind: 'alexa_rename'; uid: string; summary: string }
   | { kind: 'alexa_remove'; uid: string }
+  /** Housekeeping: ticked items Casa already reflects; their rows go once removed. */
+  | { kind: 'alexa_remove_done'; items: Array<{ uid: string; row_id: number }> }
   | { kind: 'link'; row_id: number; uid: string; summary: string }
   | { kind: 'link_new'; uid: string; shopping_id: number; summary: string; base: 'needs_action' | 'completed' }
   | { kind: 'history'; uid: string; summary: string }
-  | { kind: 'row_update'; row_id: number; base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null }
+  | { kind: 'row_update'; row_id: number; base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null; done_at?: string | null }
   | { kind: 'row_drop'; row_id: number };
 
 export interface PlanInput {
@@ -64,6 +76,8 @@ export interface PlanInput {
   window?: number;
   /** Absence is trusted only below window − margin. */
   margin?: number;
+  /** Ticked items Casa reflects are removed from Alexa this long after both sides agreed. */
+  grace?: number;
 }
 
 export const WINDOW = 100;
@@ -71,6 +85,11 @@ export const MARGIN = 5;
 /** A Casa add not seen on Alexa after this is shown as unconfirmed; after a day it is retried. */
 export const PENDING_WARN_MS = 10 * 60_000;
 export const PENDING_DROP_MS = 24 * 3600_000;
+/** A ticked item stays on Alexa this long (to un-tick a slip) unless the read is full. */
+export const DONE_GRACE_MS = 2 * 3600_000;
+/** At most this many removals per sync (each HA call is one batch; Amazon is slow). */
+export const REMOVE_PER_SYNC = 30;
+export const REMOVE_BATCH = 10;
 
 const key = (s: string) => nameKey(stripAmount(s));
 
@@ -78,10 +97,24 @@ const key = (s: string) => nameKey(stripAmount(s));
  * What to do to bring Casa and Alexa together. Pure: the caller applies the
  * actions in order (links before adds).
  */
-export function planAlexaSync(input: PlanInput): { actions: Action[]; trusted: boolean; unconfirmed: number; missing: number } {
+export interface Plan {
+  actions: Action[];
+  /** The read is complete (below the window), so absence means deleted. */
+  trusted: boolean;
+  unconfirmed: number; missing: number;
+  /** Open / ticked items in this read. */
+  open: number; done: number;
+  /** Ticked items removed from Alexa by this plan; more already due than one sync removes. */
+  clearing: number; more: number;
+}
+
+export function planAlexaSync(input: PlanInput): Plan {
   const { alexa, rows, casa, now } = input;
   const window = input.window ?? WINDOW;
+  const grace = input.grace ?? DONE_GRACE_MS;
   const trusted = alexa.length < window - (input.margin ?? MARGIN);
+  // Ticked Alexa items Casa reflects: candidates for housekeeping (oldest agreement first).
+  const done: Array<{ uid: string; row_id: number; since: number }> = [];
   const byUid = new Map(alexa.map((a) => [a.uid, a]));
   const casaById = new Map(casa.map((c) => [c.id, c]));
   const claimed = new Set<string>(rows.filter((r) => r.uid).map((r) => r.uid!));
@@ -100,7 +133,7 @@ export function planAlexaSync(input: PlanInput): { actions: Action[]; trusted: b
         // Re-opened on Alexa: it is wanted again.
         actions.push({ kind: 'row_drop', row_id: r.id });
         claimed.delete(r.uid);
-      }
+      } else done.push({ uid: r.uid, row_id: r.id, since: Date.parse(r.done_at ?? r.created_at) });
       continue;
     }
     const c = r.shopping_id !== null ? casaById.get(r.shopping_id) : undefined;
@@ -122,7 +155,7 @@ export function planAlexaSync(input: PlanInput): { actions: Action[]; trusted: b
       actions.push({ kind: 'row_drop', row_id: r.id });
       continue;
     }
-    const upd: { base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null } = {};
+    const upd: { base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null; done_at?: string | null } = {};
     if (r.missing_since) upd.missing_since = null;
     const casaStatus = c.checked ? 'completed' : 'needs_action';
     if (a.status !== r.base) {
@@ -131,7 +164,11 @@ export function planAlexaSync(input: PlanInput): { actions: Action[]; trusted: b
     } else if (casaStatus !== r.base) {
       actions.push({ kind: 'alexa_status', uid: r.uid, status: casaStatus });
       upd.base = casaStatus;
+    } else if (r.base === 'completed' && a.status === 'completed' && key(a.summary) === key(r.summary) && key(c.name) === key(r.summary)) {
+      // Ticked on both sides since an earlier sync, nothing else moving: housekeeping may remove it.
+      done.push({ uid: r.uid, row_id: r.id, since: Date.parse(r.done_at ?? r.created_at) });
     }
+    if (upd.base) upd.done_at = upd.base === 'completed' ? iso : null;
     if (key(a.summary) !== key(r.summary)) {
       // Renamed on Alexa ("milk" → "oat milk").
       if (key(a.summary) && key(a.summary) !== key(c.name)) actions.push({ kind: 'casa_rename', shopping_id: c.id, name: stripAmount(a.summary) });
@@ -155,7 +192,7 @@ export function planAlexaSync(input: PlanInput): { actions: Action[]; trusted: b
       if (!c) { actions.push({ kind: 'alexa_remove', uid: hit.uid }, { kind: 'row_drop', row_id: r.id }); continue; }
       linkedCasa.add(c.id);
       actions.push({ kind: 'link', row_id: r.id, uid: hit.uid, summary: hit.summary });
-      if (c.checked) actions.push({ kind: 'alexa_status', uid: hit.uid, status: 'completed' }, { kind: 'row_update', row_id: r.id, base: 'completed' });
+      if (c.checked) actions.push({ kind: 'alexa_status', uid: hit.uid, status: 'completed' }, { kind: 'row_update', row_id: r.id, base: 'completed', done_at: iso });
       continue;
     }
     const age = now - Date.parse(r.created_at);
@@ -177,7 +214,16 @@ export function planAlexaSync(input: PlanInput): { actions: Action[]; trusted: b
     if (c.checked || linkedCasa.has(c.id)) continue;
     actions.push({ kind: 'alexa_add', shopping_id: c.id, summary: c.name });
   }
-  return { actions, trusted, unconfirmed, missing };
+
+  // 5. Housekeeping: remove ticked items Casa reflects, after the grace period,
+  //    or at once while the read is full (they hide the open items behind them).
+  const due = done.filter((d) => !trusted || !(now - d.since < grace)).sort((x, y) => x.since - y.since);
+  const go = due.slice(0, REMOVE_PER_SYNC);
+  for (let i = 0; i < go.length; i += REMOVE_BATCH) {
+    actions.push({ kind: 'alexa_remove_done', items: go.slice(i, i + REMOVE_BATCH).map(({ uid, row_id }) => ({ uid, row_id })) });
+  }
+  const open = alexa.filter((a) => a.status === 'needs_action').length;
+  return { actions, trusted, unconfirmed, missing, open, done: alexa.length - open, clearing: go.length, more: due.length - go.length };
 }
 
 /* ------------------------------------------------------------- runner */
@@ -199,33 +245,67 @@ export interface MirrorList {
 }
 
 export interface MirrorStatus {
-  on: boolean; ok: boolean | null; at: string | null; error: string | null;
-  alexa_items: number | null; trusted: boolean | null; unconfirmed: number; missing: number;
-  last: { pushed: number; pulled: number; checked: number; removed: number } | null;
+  ok: boolean | null; at: string | null; error: string | null;
+  /** Items in the last read: all, open, ticked. */
+  alexa_items: number | null; open: number | null; done: number | null;
+  trusted: boolean | null; unconfirmed: number; missing: number;
+  /** Since when every read has been full (null: the last read was complete). */
+  full_since: string | null;
+  /** Syncs in a row that failed (HA unreadable or a call refused); reset by a clean one. */
+  failures: number;
+  /**
+   * Plain reason the mirror is genuinely stuck, or null when it is fine
+   * (including while it is still clearing ticked items). The list shows only this.
+   */
+  stuck: string | null;
+  last: { pushed: number; pulled: number; checked: number; removed: number; cleared: number } | null;
+}
+
+/** A failed sync is shown only once it has failed this many times in a row (one retry, about a minute). */
+export const STUCK_AFTER_FAILURES = 2;
+/** A full read is normal while ticked items are being cleared; past this it is shown. */
+export const FULL_STUCK_MS = 30 * 60_000;
+
+/**
+ * The one plain warning the shopping list shows, or null. Stuck means: syncs
+ * keep failing, the OPEN items alone fill Alexa's window, or the window has
+ * stayed full for a long time despite housekeeping.
+ */
+export function stuckReason(s: Omit<MirrorStatus, 'stuck'>, now: number, window = WINDOW, margin = MARGIN): string | null {
+  if (s.ok === false && s.failures >= STUCK_AFTER_FAILURES) return `The Alexa list is not in step: ${s.error}`;
+  if (s.trusted === false && ((s.open ?? 0) >= window - margin || (s.full_since && now - Date.parse(s.full_since) >= FULL_STUCK_MS))) {
+    return `Alexa's list shows only its newest ${s.alexa_items} items (${s.open} open), so items further down cannot be seen and nothing missing there is treated as deleted.`;
+  }
+  if (s.unconfirmed) return `${s.unconfirmed} item${s.unconfirmed === 1 ? '' : 's'} sent to the Alexa list ${s.unconfirmed === 1 ? 'is' : 'are'} not showing there yet.`;
+  return null;
 }
 
 export class AlexaMirror {
   private running: Promise<MirrorStatus> | null = null;
   private again = false;
   private timer: NodeJS.Timeout | null = null;
-  private status: MirrorStatus = { on: false, ok: null, at: null, error: null, alexa_items: null, trusted: null, unconfirmed: 0, missing: 0, last: null };
+  private status: MirrorStatus = { ok: null, at: null, error: null, alexa_items: null, open: null, done: null, trusted: null, unconfirmed: 0, missing: 0, full_since: null, failures: 0, stuck: null, last: null };
 
   constructor(private readonly db: Database.Database, private readonly deps: MirrorDeps, private readonly list: MirrorList,
-    private readonly enabled: () => boolean, private readonly clock: () => number = Date.now) {
+    private readonly clock: () => number = Date.now) {
     db.exec(`CREATE TABLE IF NOT EXISTS kitchen_alexa_mirror (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       entity TEXT NOT NULL, uid TEXT, summary TEXT NOT NULL, shopping_id INTEGER,
       base TEXT NOT NULL DEFAULT 'needs_action', origin TEXT NOT NULL,
-      created_at TEXT NOT NULL, linked_at TEXT, last_seen_at TEXT, missing_since TEXT
+      created_at TEXT NOT NULL, linked_at TEXT, last_seen_at TEXT, missing_since TEXT, done_at TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS kitchen_alexa_mirror_uid ON kitchen_alexa_mirror(entity, uid);`);
+    const cols = (db.prepare('PRAGMA table_info(kitchen_alexa_mirror)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!cols.includes('done_at')) db.exec('ALTER TABLE kitchen_alexa_mirror ADD COLUMN done_at TEXT');
+    // The mirror used to be switched on and off; it is now always on while configured.
+    const settings = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kitchen_settings'").get();
+    if (settings) db.prepare("DELETE FROM kitchen_settings WHERE key = 'alexa_mirror'").run();
   }
 
-  state(): MirrorStatus { return { ...this.status, on: this.enabled() }; }
+  state(): MirrorStatus { return { ...this.status }; }
 
   /** Ask for a sync soon (debounced): after a Casa change or an HA state event. */
   poke(delayMs = 2000) {
-    if (!this.enabled()) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => { this.timer = null; void this.sync(); }, delayMs);
     this.timer.unref?.();
@@ -242,24 +322,31 @@ export class AlexaMirror {
   }
 
   private rows(): MirrorRow[] {
-    return this.db.prepare('SELECT id, uid, summary, shopping_id, base, origin, created_at, missing_since FROM kitchen_alexa_mirror WHERE entity = ?').all(this.deps.entity) as MirrorRow[];
+    return this.db.prepare('SELECT id, uid, summary, shopping_id, base, origin, created_at, missing_since, done_at FROM kitchen_alexa_mirror WHERE entity = ?').all(this.deps.entity) as MirrorRow[];
+  }
+
+  private fail(at: string, error: string): MirrorStatus {
+    const failures = this.status.failures + 1;
+    const base = { ...this.status, ok: false, at, error, failures };
+    this.status = { ...base, stuck: stuckReason(base, this.clock()) };
+    return this.state();
   }
 
   private async run(): Promise<MirrorStatus> {
     const at = new Date(this.clock()).toISOString();
-    if (!this.enabled()) { this.status = { ...this.status, on: false }; return this.state(); }
     const alexa = await this.deps.list().catch(() => null);
-    if (!alexa) {
-      this.status = { ...this.status, ok: false, at, error: "Home Assistant did not answer with Alexa's list, so nothing was changed." };
-      return this.state();
-    }
+    if (!alexa) return this.fail(at, "Home Assistant did not answer with Alexa's list, so nothing was changed.");
     const plan = planAlexaSync({ alexa, rows: this.rows(), casa: this.list.rows(), now: this.clock() });
     const db = this.db; const entity = this.deps.entity;
-    const counts = { pushed: 0, pulled: 0, checked: 0, removed: 0 };
+    const counts = { pushed: 0, pulled: 0, checked: 0, removed: 0, cleared: 0 };
     const errors: string[] = [];
     const ha = async (service: string, data: Record<string, unknown>) => {
       const r = await this.deps.call('todo', service, { entity_id: entity, ...data }).catch((e) => ({ status: 0, body: String(e) }));
-      if (r.status < 200 || r.status >= 300) { errors.push(`${service} answered ${r.status || 'nothing'}`); return false; }
+      if (r.status < 200 || r.status >= 300) {
+        const why = typeof r.body === 'string' && r.body ? `: ${r.body.slice(0, 120)}` : '';
+        errors.push(`${service} answered ${r.status || 'nothing'}${why}`);
+        return false;
+      }
       return true;
     };
     for (const a of plan.actions) {
@@ -283,30 +370,47 @@ export class AlexaMirror {
         case 'alexa_status': await ha('update_item', { item: a.uid, status: a.status }); break;
         case 'alexa_rename': await ha('update_item', { item: a.uid, rename: a.summary }); break;
         case 'alexa_remove': if (await ha('remove_item', { item: a.uid })) counts.removed++; break;
+        case 'alexa_remove_done':
+          // One call per batch (HA's remove_item takes a list). A refusal keeps the rows: the next
+          // read shows what really went, and the rest is tried again.
+          if (await ha('remove_item', { item: a.items.map((i) => i.uid) })) {
+            const drop = db.prepare('DELETE FROM kitchen_alexa_mirror WHERE id = ?');
+            db.transaction(() => { for (const i of a.items) drop.run(i.row_id); })();
+            counts.cleared += a.items.length;
+          }
+          break;
         case 'link': db.prepare('UPDATE kitchen_alexa_mirror SET uid = ?, summary = ?, linked_at = ?, last_seen_at = ? WHERE id = ?').run(a.uid, a.summary, at, at, a.row_id); break;
         case 'link_new':
-          db.prepare("INSERT OR IGNORE INTO kitchen_alexa_mirror (entity, uid, summary, shopping_id, base, origin, created_at, linked_at, last_seen_at) VALUES (?, ?, ?, ?, ?, 'casa', ?, ?, ?)")
-            .run(entity, a.uid, a.summary, a.shopping_id, a.base, at, at, at);
+          db.prepare("INSERT OR IGNORE INTO kitchen_alexa_mirror (entity, uid, summary, shopping_id, base, origin, created_at, linked_at, last_seen_at, done_at) VALUES (?, ?, ?, ?, ?, 'casa', ?, ?, ?, ?)")
+            .run(entity, a.uid, a.summary, a.shopping_id, a.base, at, at, at, a.base === 'completed' ? at : null);
           break;
         case 'history':
-          db.prepare("INSERT OR IGNORE INTO kitchen_alexa_mirror (entity, uid, summary, shopping_id, base, origin, created_at, last_seen_at) VALUES (?, ?, ?, NULL, 'completed', 'history', ?, ?)")
-            .run(entity, a.uid, a.summary, at, at);
+          db.prepare("INSERT OR IGNORE INTO kitchen_alexa_mirror (entity, uid, summary, shopping_id, base, origin, created_at, last_seen_at, done_at) VALUES (?, ?, ?, NULL, 'completed', 'history', ?, ?, ?)")
+            .run(entity, a.uid, a.summary, at, at, at);
           break;
         case 'row_update': {
           const sets: string[] = ['last_seen_at = ?']; const vals: unknown[] = [at];
           if (a.base) { sets.push('base = ?'); vals.push(a.base); }
           if (a.summary !== undefined) { sets.push('summary = ?'); vals.push(a.summary); }
           if (a.missing_since !== undefined) { sets.push('missing_since = ?'); vals.push(a.missing_since); }
+          if (a.done_at !== undefined) { sets.push('done_at = ?'); vals.push(a.done_at); }
           db.prepare(`UPDATE kitchen_alexa_mirror SET ${sets.join(', ')} WHERE id = ?`).run(...vals, a.row_id);
           break;
         }
         case 'row_drop': db.prepare('DELETE FROM kitchen_alexa_mirror WHERE id = ?').run(a.row_id); break;
       }
     }
-    this.status = {
-      on: true, ok: errors.length === 0, at, error: errors.length ? `Home Assistant refused ${errors.length} change(s): ${[...new Set(errors)].join('; ')}` : null,
-      alexa_items: alexa.length, trusted: plan.trusted, unconfirmed: plan.unconfirmed, missing: plan.missing, last: counts,
+    const ok = errors.length === 0;
+    const base = {
+      ok, at, error: ok ? null : `Home Assistant refused ${errors.length} change(s): ${[...new Set(errors)].join('; ')}`,
+      alexa_items: alexa.length, open: plan.open, done: plan.done, trusted: plan.trusted,
+      unconfirmed: plan.unconfirmed, missing: plan.missing,
+      full_since: plan.trusted ? null : (this.status.full_since ?? at),
+      failures: ok ? 0 : this.status.failures + 1, last: counts,
     };
+    this.status = { ...base, stuck: stuckReason(base, this.clock()) };
+    // More ticked items are due than one sync removes, or the read was full: carry on shortly rather than in a minute.
+    if (ok && counts.cleared && (plan.more || !plan.trusted)) this.poke(5000);
     return this.state();
   }
 }

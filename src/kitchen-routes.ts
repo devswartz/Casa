@@ -31,8 +31,6 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
   /** The Claude reader, or null when ANTHROPIC_API_KEY is unset (import then explains). */
   llm: () => RecipeLlm | null;
   fetch?: FetchLike;
-  /** "Send to Alexa list": the HA todo entity and a service caller; null hides it. */
-  alexa: { entity: string; call: (domain: string, service: string, data: Record<string, unknown>) => Promise<{ status: number; body: unknown }> } | null;
   /** The catalogue (items, stores, prices, rich list rows); absent = the plain list of before. */
   catalog?: KitchenCatalog;
   /** After list changes: ask Claude about unmatched rows, nudge the Alexa mirror. */
@@ -510,9 +508,9 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
   const listView = () => {
     const raw = kitchen.shopping();
     const cat = deps.catalog;
-    if (!cat) return { items: raw, categories: CATEGORIES, alexa: !!deps.alexa };
+    if (!cat) return { items: raw, categories: CATEGORIES };
     return {
-      items: cat.decorate(raw), categories: CATEGORIES, alexa: !!deps.alexa,
+      items: cat.decorate(raw), categories: CATEGORIES,
       stores: cat.stores(), totals: cat.storeTotals(raw as any), mirror: deps.mirror?.state() ?? null,
     };
   };
@@ -599,30 +597,6 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     added('recipe', p.user);
     log(p, 'POST /api/v1/kitchen/shopping/from-recipe', String(id), { servings, ...r });
     return { ...listView(), ...r };
-  }));
-
-  app.post('/api/v1/kitchen/shopping/send-alexa', guard(async (_req, reply, p) => {
-    if (!deps.alexa) return reply.code(409).send({ error: 'The Alexa list is not set up (CASA_KITCHEN_ALEXA_TODO).' });
-    if (deps.mirror?.state().on) return reply.code(409).send({ error: 'The Alexa mirror is on and keeps the Alexa list up to date by itself.' });
-    const todo = kitchen.shopping().filter((i) => !i.checked && !i.alexa_sent_at);
-    const sent: number[] = [];
-    let failure: string | null = null;
-    for (const i of todo) {
-      const amount = [formatQty(i.qty), i.unit && i.unit !== 'piece' ? i.unit : ''].filter(Boolean).join(' ');
-      const item = amount ? `${i.name} (${amount})` : i.name;
-      try {
-        const r = await deps.alexa.call('todo', 'add_item', { entity_id: deps.alexa.entity, item });
-        if (r.status < 200 || r.status >= 300) { failure = `Home Assistant answered ${r.status}`; break; }
-        sent.push(i.id);
-      } catch (e) {
-        failure = `Home Assistant could not be reached (${String((e as Error)?.message ?? e).slice(0, 120)})`;
-        break;
-      }
-    }
-    kitchen.markAlexaSent(sent);
-    log(p, 'POST /api/v1/kitchen/shopping/send-alexa', 'alexa list', { sent: sent.length, failure });
-    if (failure) return reply.code(502).send({ error: `${failure}; ${sent.length} of ${todo.length} items were sent.`, sent: sent.length });
-    return { ...listView(), sent: sent.length };
   }));
 
   /* ------------------------------------------------------------- plan */

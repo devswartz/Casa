@@ -1000,7 +1000,7 @@ const kitchenSurface = () => (policy.surfaces as Record<string, unknown>)['kitch
 const kitchenLlm = claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
 /* Catalogue, stores, prices and rich list rows; Claude suggests matches for
    words it cannot place (a person confirms); the Alexa list is a thin
-   two-way mirror, switched on in the Shopping tab (kitchen_settings). */
+   two-way mirror, always on while CASA_KITCHEN_ALEXA_TODO is set. */
 const kitchenCatalog = new KitchenCatalog(kitchen.db);
 const kitchenNormalizeLlm = claudeNormalizeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
 const kitchenNormalize = (ids?: number[]) => normalizePending(kitchenCatalog, kitchenNormalizeLlm, { model: env.kitchenModel, dailyTokenCap: env.kitchenNormalizeDailyTokenCap, ids });
@@ -1014,7 +1014,7 @@ const kitchenMirror = kitchenAlexaEntity
     entity: kitchenAlexaEntity,
     list: () => readTodo((t, payload, ms) => ha.request(t, payload, ms), kitchenAlexaEntity),
     call: (d, sv, data) => ha.callService(d, sv, data),
-  }, kitchenMirrorList(kitchen, kitchenCatalog, kitchenAskClaude), () => kitchenCatalog.setting('alexa_mirror') === 'on')
+  }, kitchenMirrorList(kitchen, kitchenCatalog, kitchenAskClaude))
   : null;
 /* Crouton "Rebuild": its own Claude readers, metered per day (endpoint
    `rebuild`) and held to a day cap (CASA_KITCHEN_REBUILD_DAILY_TOKEN_CAP,
@@ -1049,14 +1049,12 @@ registerKitchenRoutes(app, {
   },
   surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
   llm: () => kitchenLlm,
-  alexa: kitchenAlexaEntity ? { entity: kitchenAlexaEntity, call: (d, sv, data) => ha.callService(d, sv, data) } : null,
   catalog: kitchenCatalog,
   after: { added: kitchenAskClaude, changed: () => kitchenMirror?.poke() },
   normalize: kitchenNormalizeLlm ? kitchenNormalize : null,
   mirror: kitchenMirror ? {
     sync: () => kitchenMirror.sync(),
     state: () => kitchenMirror.state(),
-    setOn: (on, user) => kitchenCatalog.setSetting('alexa_mirror', on ? 'on' : 'off', user),
   } : null,
 });
 /* Receipts (docs/receipts.md): one record of what was bought, feeding the

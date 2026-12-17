@@ -22,8 +22,8 @@ export interface CatalogRouteDeps {
   changed: () => void;
   /** Ask Claude about unmatched rows now (awaited); null when matching by Claude is not wired. */
   normalize: ((ids?: number[]) => Promise<NormalizeOutcome>) | null;
-  /** The Alexa mirror: run now, switch on/off. Null when no Alexa list is configured. */
-  mirror: { sync: () => Promise<MirrorStatus>; state: () => MirrorStatus; setOn: (on: boolean, user: string) => void } | null;
+  /** The Alexa mirror (always on while configured): its state, and a sync now for ops/tests. Null when no Alexa list is configured. */
+  mirror: { sync: () => Promise<MirrorStatus>; state: () => MirrorStatus } | null;
 }
 
 export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps): void {
@@ -225,18 +225,8 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
 
   app.get(`${K}/alexa`, guard(async (_req, reply) => (d.mirror ? { mirror: d.mirror.state() } : reply.code(404).send({ error: 'The Alexa list is not set up (CASA_KITCHEN_ALEXA_TODO).' }))));
 
-  app.put(`${K}/alexa`, guard(async (req, reply, p) => {
-    if (!d.mirror) return reply.code(409).send({ error: 'The Alexa list is not set up (CASA_KITCHEN_ALEXA_TODO).' });
-    if (typeof req.body?.on !== 'boolean') throw new KitchenError(400, 'on must be true or false');
-    d.mirror.setOn(req.body.on, p.user);
-    log(p, `PUT ${K}/alexa`, 'mirror', { on: req.body.on });
-    const mirror = req.body.on ? await d.mirror.sync() : d.mirror.state();
-    return { ...d.listView(), mirror };
-  }));
-
   app.post(`${K}/alexa/sync`, guard(async (_req, reply, p) => {
     if (!d.mirror) return reply.code(409).send({ error: 'The Alexa list is not set up (CASA_KITCHEN_ALEXA_TODO).' });
-    if (!d.mirror.state().on) return reply.code(409).send({ error: 'The Alexa mirror is off.' });
     const mirror = await d.mirror.sync();
     log(p, `POST ${K}/alexa/sync`, 'mirror', { ok: mirror.ok, ...(mirror.last ?? {}) });
     if (mirror.ok === false) return reply.code(502).send({ error: mirror.error, mirror });

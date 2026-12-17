@@ -271,9 +271,9 @@ export const env = {
   chatDailyTokenCap: num(process.env.CASA_CHAT_DAILY_TOKEN_CAP, 2_000_000),
 
   // Kitchen (docs/kitchen.md): the model that reads recipe pages and photos
-  // (same ANTHROPIC_API_KEY), and the HA todo entity "Send to Alexa list"
-  // adds to. Unset = the button is hidden. Not committed: the Alexa list's
-  // entity id carries an e-mail address.
+  // (same ANTHROPIC_API_KEY), and the HA todo entity of Alexa's shopping
+  // list, kept in step with Casa's list while set (always on; unset = no
+  // Alexa). Not committed: the Alexa list's entity id carries an e-mail address.
   kitchenModel: process.env.CASA_KITCHEN_MODEL || 'claude-haiku-5-5',
   /** Receipts (docs/receipts.md): the Claude model that reads photos and PDFs. */
   receiptsModel: process.env.CASA_RECEIPTS_MODEL || process.env.CASA_KITCHEN_MODEL || 'claude-haiku-5-5',

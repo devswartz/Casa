@@ -41,10 +41,10 @@ existing `home` surface (admin + member, so Devon and Vida). Closed = 404
 | `kitchen_product_prefs` | `item_id`, `store_id` → preferred `product_id` |
 | `kitchen_price_obs` | `id`, `item_id`, `product_id`, `store_id`, `price_cents`, `kind` (`paid`/`shelf`/`listed`/`estimate`), `source` (`manual`/`receipt`/`checkoff`/…), `unit_price_micro` (integer: millionths of a cent per g, ml or piece), `unit_dim`, `observed_at`, `receipt_line_id` (soft link to the receipts tables, no FK), `observed_by` |
 | `kitchen_shopping_events` | per-row history: `shopping_id`, `at`, `actor` (a person, `casa` or `alexa`), `origin`, `kind` (`added`/`matched`/`assigned`/`checked`/`unchecked`/`edited`/`qty`/`merged`/`removed`/`product`), `detail` (JSON) |
-| `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since` |
+| `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since`, `done_at` (when both sides agreed it is ticked; housekeeping counts its grace period from here) |
 | `kitchen_api_usage` | per day, provider and endpoint: `calls`, `errors`, `input_tokens`, `output_tokens` |
 | `kitchen_llm_cache` | Claude answers by hash of (prompt version, model, words, candidates) |
-| `kitchen_settings` | `key` → `value` (`catalog_seeded`, `alexa_mirror` `on`/`off`) |
+| `kitchen_settings` | `key` → `value` (`catalog_seeded`; the old `alexa_mirror` on/off flag is deleted at start-up) |
 | `kitchen_plan` | `id`, `date` (YYYY-MM-DD), `slot` (`breakfast`/`lunch`/`dinner`/`other`), `recipe_id` (null for free text), `text`, `servings`, `added_by`, `created_at` |
 
 Recipe photos are files in `<dataDir>/kitchen/photos/<id>-<rand>.jpg`,
@@ -305,12 +305,15 @@ until a person taps. Answers are cached; tokens are metered in
 (`CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP`). With no key, over the cap or on
 an error the row stays as typed and the card says why.
 
-## Alexa list mirror (two-way, optional)
+## Alexa list mirror (two-way, always on)
 
 Alexa is a thin mirror of Casa's list through the HA `todo` entity named by
-`CASA_KITCHEN_ALEXA_TODO` (no HA config changes). It is **off until switched
-on** in the list ("Keep in step", `PUT /alexa {on:true}`); while on, the
-one-way "Send to Alexa list" button is gone.
+`CASA_KITCHEN_ALEXA_TODO` (no HA config changes). It is **always on while that
+is set**: there is no switch, no "Sync now" button and no status card.
+Syncing runs by itself in the background. The shopping list shows nothing
+while all is well and one plain warning, with the reason, only when the
+mirror is genuinely stuck (see below). (The old on/off flag and the one-way
+"Send to Alexa list" button are gone; the flag is deleted at start-up.)
 
 - Adding by voice creates a Casa row (origin `alexa`, matched like any other).
 - Ticking off or deleting on Alexa ticks off or deletes in Casa, and the
@@ -320,17 +323,69 @@ one-way "Send to Alexa list" button is gone.
   (`todo/item/list`, which has uids) and does a three-way merge per item
   against the status both sides last agreed on (`base`). Duplicate HA events
   and repeated syncs do nothing. A sync runs 1.5 s after the entity changes,
-  every 60 s, and on "Sync now"; only one runs at a time.
+  every 60 s, and after each Casa change; only one runs at a time.
 - **Echo loops**: Casa's own adds are remembered before they are sent and
   linked by name when Alexa shows them, so they are never imported back. Not
   seen after 10 minutes shows as unconfirmed; after a day it is sent again.
-- **The ~100-item window**: an item missing from Alexa counts as deleted only
-  when the list has fewer than 95 items. A full list (Alexa keeps ticked
-  items) is shown as a warning; clear ticked items in the Alexa app.
 - Items already on Alexa when the mirror starts link to a Casa row of the same
   name, are imported if open, or are remembered as history if ticked.
-- HA not answering, or a malformed list: nothing changes and the status says
-  why. A refused call is shown and retried on the next sync.
+
+### The ~100-item window and ticked items
+
+HA's Alexa integration returns at most the **newest 100 items, ticked ones
+mixed in with open ones** (seen live 2026-12-17: 96 ticked + 4 open = exactly
+100). An open item further down is simply not in the read. So:
+
+- **Absence is trusted only when the read is complete**: fewer than 95 items
+  came back. Only then does "missing from Alexa" mean "deleted on Alexa".
+  A full read never deletes anything in Casa. Ticked items cannot be left out
+  of that count, because they are what pushes older open items out of view.
+- **Housekeeping keeps ticked items from filling the window.** A ticked Alexa
+  item is removed from Alexa (`todo.remove_item` with a list of uids, batches
+  of 10, at most 30 per sync) once Casa reflects it:
+  - a linked item both sides have agreed is ticked since an earlier sync
+    (Casa keeps the row ticked in "In the cart" until someone clears it), or
+  - a ticked item Casa never had, recorded as history on an earlier sync.
+  It waits a **2-hour grace period** from that agreement (time to un-tick a
+  slip), except while the read is full, when reflected ticked items go at
+  once (and the next sync follows 5 s later) so the open items come back into
+  view. An item Casa has not yet recorded is never removed: a tick is first
+  mirrored, the removal happens on a later sync. HA's
+  `todo.remove_completed_items` is not used because it would also take ticks
+  Casa has not seen.
+- If a removal is refused, nothing is recorded as removed; the next read
+  shows what really went and the rest is tried again.
+
+### What the list shows
+
+Nothing, unless one of these holds (the mirror status `stuck` field, also in
+`GET /alexa` and in `GET /shopping` as `mirror`):
+
+- two syncs in a row failed: HA did not answer, the list was malformed, or a
+  change (add, tick, rename, removal) was refused, e.g. "The Alexa list is not
+  in step: Home Assistant refused 1 change(s): remove_item answered 500: …";
+- the read is full and the **open** items alone fill the window (95+ open),
+  or it has stayed full for 30 minutes despite housekeeping;
+- items Casa sent are not showing on Alexa after 10 minutes.
+
+A single failed sync is retried quietly a minute later. HA not answering or a
+malformed list changes nothing.
+
+### First sync after this change on the live list
+
+On 2026-12-17 the live list read 100 items (96 ticked, 4 open), and the
+mirror table already held those 96 ticked items as history (recorded
+17:19Z that day) and the 4 open ones as linked rows. So with this change:
+
+1. Sync 1 reads a full list: nothing is deleted in Casa, and because the 96
+   are already reflected it removes 30 of them from Alexa at once (3 calls of
+   10), then syncs again 5 s later.
+2. Sync 2 reads 70 items: the read is complete again. The remaining 66 go
+   once their 2-hour grace period (counted from 17:19Z, when they were
+   recorded) is over: 30 per sync, 5 s apart, about 20 s in all. Deployed
+   after 19:19Z that day, that is right away.
+3. Alexa then holds just the 4 open items; Casa's list is unchanged (4 open).
+   No warning shows at any point unless a removal is refused twice in a row.
 
 ## API (all under `/api/v1/kitchen`)
 
@@ -358,7 +413,6 @@ routes); the More page shows the Kitchen link only when it is true.
 | DELETE | `/shopping/:id` | remove |
 | POST | `/shopping/clear-checked` | remove every checked item |
 | POST | `/shopping/from-recipe` | `{recipe_id, servings?}` → add scaled ingredients, merged |
-| POST | `/shopping/send-alexa` | push open items not yet sent to the Alexa list (only when configured; 409 while the mirror is on) |
 | GET | `/shopping/:id/history` | who did what to a row, and from where |
 | POST | `/shopping/:id/match` | `{item_id}` / `{new_item: {name, category?}}` / `{free: true}`; `remember` (default true) keeps the words as an alias |
 | GET | `/matches` | rows waiting for a person |
@@ -375,24 +429,13 @@ routes); the More page shows the Kitchen link only when it is true.
 | POST | `/products` | `{item_id, chain? | store_id, label, brand?, price?}`: size parsed from the label; with `store_id` + `price` records a shelf price too |
 | DELETE | `/products/:id` | delete |
 | POST DELETE | `/prices[/:id]` | `{item_id | product_id, store_id, price | price_cents, kind?, size_qty?, size_unit?, observed_at?}`; `paid` is refused here |
-| GET PUT | `/alexa` | mirror status / `{on}` |
-| POST | `/alexa/sync` | sync now (409 off or not set up, 502 with the reason) |
+| GET | `/alexa` | mirror status (404 when not set up) |
+| POST | `/alexa/sync` | sync now, for ops and tests (409 not set up, 502 with the reason) |
 | GET | `/usage` | Claude calls and tokens per day |
 | GET | `/plan?week=YYYY-MM-DD` | the 7 days from that Monday |
 | POST | `/plan` | `{date, slot, recipe_id | text, servings?}` |
 | DELETE | `/plan/:id` | remove |
 | POST | `/plan/to-shopping` | `{week}` → every recipe in that week, scaled to the planned servings, merged into the list |
-
-## Alexa shopping list: one-way send (when the mirror is off)
-
-Home Assistant already has the Alexa shopping list as a `todo` entity (via the
-Alexa Devices integration), plus HA's own `todo.shopping_list`. The MVP adds
-an explicit **"Send to Alexa list"** button: it calls
-`todo.add_item {entity_id, item}` through casa's existing HA client for each
-open item not yet sent, and stamps `alexa_sent_at`. It is off unless
-`CASA_KITCHEN_ALEXA_TODO` names the entity (set it in CT117's `.env`; the
-entity id is not committed because it contains an e-mail address). casa
-does not read Alexa items in this mode; the two-way mirror above does.
 
 ## Environment
 
@@ -401,7 +444,7 @@ does not read Alexa items in this mode; the two-way mirror above does.
 | `ANTHROPIC_API_KEY` | (already set on CT117) | Claude fallback and photo import |
 | `CASA_KITCHEN_MODEL` | `claude-haiku-5-5` | model for import and matching |
 | `CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP` | `200000` | Claude tokens per day for matching list items |
-| `CASA_KITCHEN_ALEXA_TODO` | unset (no Alexa) | HA `todo.*` entity for the send button and the mirror |
+| `CASA_KITCHEN_ALEXA_TODO` | unset (no Alexa) | HA `todo.*` entity of Alexa's shopping list; set = the mirror is on (CT117 `.env`; not committed, the id contains an e-mail address) |
 | `CASA_KITCHEN_BROWSER` | unset (step b not set up) | real-browser reader: render-service URL or command (Adding a recipe) |
 | `CASA_KITCHEN_YTDLP` | unset (video step not set up) | path to yt-dlp for social videos |
 
@@ -412,7 +455,6 @@ does not read Alexa items in this mode; the two-way mirror above does.
   API is there, the view edits only through list rows.
 - Kroger product lookup (needs Devon's developer credentials) and other
   retailer data; Costco has no API.
-- "Clear ticked items on Alexa" from Casa, to keep Alexa's window trusted.
 - Pantry / staples ("always have"), so planned recipes skip what is at home.
 - Cook mode (big text, wake lock, step timers).
 - Import confidence review (per-field flags), multi-page / multi-photo import.

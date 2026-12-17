@@ -18,7 +18,8 @@
  *                         totals, a "check these" card for items the
  *                         catalogue could not place (Claude only suggests),
  *                         per-row store / product / price per unit, prices,
- *                         history and the two-way Alexa mirror switch
+ *                         history; a plain warning only when the Alexa
+ *                         mirror (always on) is genuinely stuck
  *   #kitchen/plan         the week plan
  *   #kitchen/receipts     receipts: add, review, confirm (receipts-view.js, docs/receipts.md)
  *
@@ -137,6 +138,9 @@ const ago = (iso) => {
 const EVENT = { added: 'added', matched: 'matched', assigned: 'store set', checked: 'ticked off', unchecked: 'put back', edited: 'edited', qty: 'amount changed', merged: 'merged in', removed: 'removed', product: 'product set' };
 
 /** What still needs a person: the catalogue could not place it, or Claude only suggested. */
+/** The Alexa mirror runs by itself; the list says something only when it is stuck (with the reason). */
+export const alexaWarning = (m) => (m && m.stuck ? String(m.stuck) : '');
+
 export const needsMatch = (i) => !i.checked && (i.match_state === 'unmatched' || i.match_state === 'suggested');
 
 /**
@@ -441,7 +445,6 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       <button type="button" class="kitem-t" data-item="${i.id}"><span>${a ? `<b>${esc(a)}</b> ` : ''}${esc(i.name)}${named}${i.note ? ` <small>(${esc(i.note)})</small>` : ''}</span>${from}${priced ? `<small class="kprice">${priced}</small>` : ''}</button>
       ${needsMatch(i) ? '<span class="ktag ask" title="Not matched to a catalogue item yet">check</span>' : ''}
       ${i.store_locked && !i.checked ? '<span class="ktag" title="Store chosen by hand">pinned</span>' : ''}
-      ${i.alexa_sent_at && !i.checked && !S.shop?.mirror?.on ? '<span class="ktag" title="On the Alexa list">Alexa</span>' : ''}
     </li>${edit}`;
   }
 
@@ -516,16 +519,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   }
 
   function mirrorHtml() {
-    const m = S.shop.mirror;
-    if (!m) return '';
-    const state = !m.on ? 'Off: Casa and the Alexa list are not kept in step.'
-      : m.ok === false ? `Not in step: ${m.error}`
-        : m.at ? `In step, checked ${ago(m.at)}.` : 'Starting…';
-    const warn = m.on && m.trusted === false ? `<small class="kwarn">Alexa's list is full (${m.alexa_items} items), so an item missing there is not treated as deleted. Clear ticked items in the Alexa app to fix this.</small>` : '';
-    const wait = m.on && m.unconfirmed ? `<small class="kwarn">${m.unconfirmed} item${m.unconfirmed === 1 ? '' : 's'} sent to Alexa not seen there yet.</small>` : '';
-    return `<div class="kcard kmirror"><div class="krow"><span class="grow"><b>Alexa list</b><small class="${m.on && m.ok === false ? 'kwarn' : ''}">${esc(state)}</small>${warn}${wait}</span>
-      ${m.on ? '<button type="button" class="kbtn ghost sm" data-mirror-sync>Sync now</button>' : ''}
-      <button type="button" class="kbtn sm${m.on ? '' : ' pri'}" data-mirror="${m.on ? 'off' : 'on'}">${m.on ? 'Turn off' : 'Keep in step'}</button></div></div>`;
+    const w = alexaWarning(S.shop.mirror);
+    return w ? `<p class="kwarn kalexa" role="status">${esc(w)}</p>` : '';
   }
 
   function shopHtml() {
@@ -538,14 +533,11 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const done = S.shop.items.filter((i) => i.checked);
     const asks = S.shop.items.filter(needsMatch);
     const groups = cats.map((c) => [c, open.filter((i) => i.category === c)]).filter(([, l]) => l.length);
-    const unsent = open.filter((i) => !i.alexa_sent_at).length;
-    return `${add}${matchHtml(asks)}${storesHtml(open)}
+    return `${add}${mirrorHtml()}${matchHtml(asks)}${storesHtml(open)}
       ${open.length ? groups.map(([c, l]) => `<h4 class="kaisle">${esc(c)}</h4><ul class="klist kcard">${l.map((i) => itemHtml(i, cats)).join('')}</ul>`).join('')
         : `<p class="empty">${S.store ? 'Nothing on the list for this store.' : 'The list is empty.'}</p>`}
-      ${S.shop.alexa && !S.shop.mirror?.on && open.length ? `<div class="krow"><button type="button" class="kbtn" data-alexa${unsent ? '' : ' disabled'}>${unsent ? `Send ${unsent} to the Alexa list` : 'All on the Alexa list'}</button></div>` : ''}
       ${done.length ? `<div class="kdone-h"><h4 class="kaisle">In the cart (${done.length})</h4><button type="button" class="klink" data-clear>Clear</button></div>
-        <ul class="klist kcard dim">${done.map((i) => itemHtml(i, cats)).join('')}</ul>` : ''}
-      ${mirrorHtml()}`;
+        <ul class="klist kcard dim">${done.map((i) => itemHtml(i, cats)).join('')}</ul>` : ''}`;
   }
 
   function planHtml() {
@@ -872,15 +864,6 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       paint();
       return;
     }
-    const mr = t.closest('[data-mirror]');
-    if (mr) {
-      try { const d = await call('/api/v1/kitchen/alexa', json('PUT', { on: mr.dataset.mirror === 'on' })); if (S.shop) S.shop.mirror = d.mirror; say(d.mirror.on ? (d.mirror.ok === false ? `The Alexa list is on but not in step: ${d.mirror.error}` : 'Casa and the Alexa list are now kept in step.') : 'The Alexa list is no longer kept in step.', d.mirror.on && d.mirror.ok === false); loadShop(); } catch (e) { say(e.message, true); }
-      return;
-    }
-    if (t.closest('[data-mirror-sync]')) {
-      try { const d = await call('/api/v1/kitchen/alexa/sync', json('POST')); if (S.shop) S.shop.mirror = d.mirror; loadShop(); } catch (e) { say(e.message, true); loadShop(); }
-      return;
-    }
     const del = t.closest('[data-item-del]');
     if (del) {
       try { S.shop = await call(`/api/v1/kitchen/shopping/${del.dataset.itemDel}`, { method: 'DELETE' }); S.editItem = null; paint(); } catch (e) { say(e.message, true); }
@@ -888,10 +871,6 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     }
     if (t.closest('[data-clear]')) {
       try { S.shop = await call('/api/v1/kitchen/shopping/clear-checked', json('POST')); paint(); } catch (e) { say(e.message, true); }
-      return;
-    }
-    if (t.closest('[data-alexa]')) {
-      try { const d = await call('/api/v1/kitchen/shopping/send-alexa', json('POST')); S.shop = d; say(`Sent ${d.sent} to the Alexa list.`); } catch (e) { say(e.message, true); loadShop(); }
       return;
     }
     const wk = t.closest('[data-week]');

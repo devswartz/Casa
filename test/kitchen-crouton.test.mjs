@@ -122,7 +122,7 @@ async function app({ closed = false, rebuild, fetch: fetchImpl } = {}) {
     const who = req.headers['x-who'] ?? 'devon';
     req.principal = { user: who, role: who === 'devon' ? 'admin' : 'member', device: 'test' };
   });
-  registerKitchenRoutes(f, { kitchen, audit: { log: (e) => audit.push(e) }, surfaceAllowed: () => !closed, llm: () => null, alexa: null, fetch: fetchImpl, rebuild });
+  registerKitchenRoutes(f, { kitchen, audit: { log: (e) => audit.push(e) }, surfaceAllowed: () => !closed, llm: () => null, fetch: fetchImpl, rebuild });
   await f.ready();
   const call = async (method, url, payload, headers = {}) => {
     const r = await f.inject({ method, url, payload, headers });
