@@ -37,7 +37,9 @@ test('message is plain: when and which account', () => {
   assert.equal(untilWords(NOW - 1, NOW), 'now');
 });
 
-test('one push per NEW alert id; same id, null alert and a restart push nothing', async () => {
+test('one push per NEW alert id; same id, null alert and a restart push nothing', async (t) => {
+  // the hub reads the real clock; the fixture's dates are relative to NOW
+  t.mock.method(Date, 'now', () => NOW);
   const dir = mkdtempSync(join(tmpdir(), 'casa-fc-'));
   let { hub, sent } = hubWith(dir);
   await hub.forecastPush('ct105', forecastOf(fc(null)));
