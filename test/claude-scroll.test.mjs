@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { AUTO_MS, Follow, NEAR_PX, atBottom } from '../web/assets/claude-scroll.js';
-import { LIST, goBack, goTo, replaceWith } from '../web/assets/claude-nav.js';
+import { LIST, goBack, goTo, landOn, replaceWith } from '../web/assets/claude-nav.js';
 import { sessionHeadHtml } from '../web/assets/claude-view.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -162,6 +162,41 @@ test('new session -> its session: replaced, so back skips the empty form', () =>
   replaceWith('claude/xyz', h);
   assert.equal(goBack(h), 'back');
   assert.equal(h.stack[h.i].url, '#claude');
+});
+
+test('landing straight in a session (push / casa:// link, More was the page before): the list goes underneath', () => {
+  // The iOS shell loads /claude/<id> as a new document on top of #apps; the
+  // edge swipe is WKWebView history and must reach the list, not More.
+  const h = fakeHistory();
+  h.history.replaceState({}, '', '#apps');
+  h.history.pushState(null, '', '#claude/abc'); // the new document's entry, no mark
+  assert.equal(landOn('claude/abc', h), true);
+  assert.deepEqual(h.stack.map((e) => e.url), ['#apps', '#claude', '#claude/abc']);
+  assert.equal(h.history.state.clFrom, 'list');
+  assert.equal(h.shown.length, 0, 'landOn never shows anything (start() does)');
+  h.history.back(); // the swipe
+  assert.equal(h.stack[h.i].url, '#claude', 'back from the chat is the Claude list');
+  h.history.back();
+  assert.equal(h.stack[h.i].url, '#apps', 'back from the list is where Devon was, as before');
+});
+
+test('landOn: a reload of a page entered from the list, the list itself, and other tabs are left alone', () => {
+  const h = fakeHistory();
+  h.history.pushState(null, '', '#claude');
+  goTo('claude/abc', h);
+  const before = JSON.stringify(h.stack);
+  assert.equal(landOn('claude/abc', h), false, 'marked: already has the list behind it');
+  assert.equal(JSON.stringify(h.stack), before);
+  const g = fakeHistory();
+  assert.equal(landOn('claude', g), false);
+  assert.equal(landOn('apps', g), false);
+  assert.equal(landOn('claudex/1', g), false);
+  assert.equal(g.stack.length, 1);
+});
+
+test('start() puts the list under a Claude landing before showing it', () => {
+  const app = readFileSync(join(root, 'web/assets/app.js'), 'utf8');
+  assert.match(app, /if \(want && want\.split\('\/'\)\[0\] === 'claude'\) landOn\(want, CLNAV\);\n  if \(want && want !== 'home'\) show_\(want, false\);/);
 });
 
 test('the session header has a labelled back control', () => {

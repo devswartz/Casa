@@ -34,3 +34,21 @@ export function goBack(d) {
   d.show(LIST);
   return 'replace';
 }
+
+/**
+ * The app STARTED on a Claude page below the list (a push, a casa:// link or a
+ * pasted URL): the iOS shell loads that as a new document whose history entry
+ * sits straight on top of wherever Devon was (often #apps, the More tab), so
+ * the edge swipe — WKWebView history, which never sees the back control —
+ * went there instead of the list. Put the list underneath first: the entry
+ * becomes #claude and the page is pushed on top of it, marked like a page
+ * entered from the list. A reload keeps the mark, so it is done once.
+ * Called before the page is shown; it does not show anything itself.
+ * @returns {boolean} whether the list was inserted
+ */
+export function landOn(route, d) {
+  if (!String(route).startsWith(`${LIST}/`) || d.history.state?.clFrom === 'list') return false;
+  d.history.replaceState({}, '', `#${LIST}`);
+  d.history.pushState({ clFrom: 'list' }, '', `#${route}`);
+  return true;
+}
