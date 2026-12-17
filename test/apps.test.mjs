@@ -489,3 +489,47 @@ test('storage: view draws the bar, rows, hint and server disk', () => {
   assert.match(html, /14 daily and 8 weekly/);
   assert.match(html, /4\.5 GiB of 39\.0 GiB/);
 });
+
+// ------------------------------------------------- storage: system disk rows ---
+
+const dockerSamples = (total, rec) => [
+  { metric: { __name__: 'ct115_docker_images_total_bytes' }, value: [NOW, String(total)] },
+  { metric: { __name__: 'ct115_docker_images_reclaimable_bytes' }, value: [NOW, String(rec)] },
+];
+const mtime = (t) => [{ metric: { __name__: 'node_textfile_mtime_seconds' }, value: [NOW, String(t)] }];
+const GB = 1024 ** 3;
+
+test('system rows: images and Other = used minus listed rows', () => {
+  const st = buildStorage(storageInput({
+    server: { used: 36 * GB, size: 40 * GB }, docker: dockerSamples(31e9, 12e9), dockerMtime: mtime(NOW - 60), now: NOW,
+  }));
+  const [img, other] = st.system;
+  assert.equal(img.bytes, 31e9);
+  assert.match(img.sub, /12\.00 GB reclaimable/);
+  assert.equal(other.bytes, 36 * GB - 31e9 - 35e6 - 14e6);
+  assert.equal(other.error, undefined);
+  const html = page(buildUsers(healthyUsersInput()), st);
+  assert.match(html, /Container images/);
+  assert.match(html, /Other \/ system/);
+});
+
+test('system rows: missing, stale or errored data is "unavailable", never zero', () => {
+  const none = buildStorage(storageInput({ now: NOW })).system;
+  assert.equal(none[0].bytes, null);
+  assert.match(none[0].error, /Unavailable/);
+  assert.equal(none[1].bytes, null);
+  const stale = buildStorage(storageInput({ docker: dockerSamples(1e9, 0), dockerMtime: mtime(NOW - 7200), now: NOW })).system;
+  assert.match(stale[0].error, /2h 0m old/);
+  const down = buildStorage(storageInput({ docker: new Error('prometheus 503'), now: NOW })).system;
+  assert.match(down[0].error, /prometheus 503/);
+  const html = page(buildUsers(healthyUsersInput()), buildStorage(storageInput({ now: NOW })));
+  assert.match(html, /<span class="rv">unavailable<\/span>/);
+});
+
+test('system rows: listed rows exceeding used is an explicit error, not a negative', () => {
+  const o = buildStorage(storageInput({
+    server: { used: 10 * GB, size: 40 * GB }, docker: dockerSamples(31e9, 0), dockerMtime: mtime(NOW), now: NOW,
+  })).system[1];
+  assert.equal(o.bytes, null);
+  assert.match(o.error, /more than/);
+});

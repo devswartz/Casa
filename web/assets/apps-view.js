@@ -5,8 +5,8 @@
  * row lists — because they are the same kind of page. What changes is the
  * accent and the fact that each card is a product, not a subsystem.
  */
-import { svg } from './icons.js?v=102';
-import { chartBox, detailHead, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=102';
+import { svg } from './icons.js?v=103';
+import { chartBox, detailHead, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=103';
 
 function appCard(a) {
   return `<button class="acard ${a.state || 'ok'}" data-app="${esc(a.key)}" type="button">
@@ -236,6 +236,12 @@ function storageHtml(st) {
       <span class="rn"><b>${esc(p.label)}</b><s>${esc(p.sub)}</s>${p.growth ? `<s class="ngrow">${esc(p.growth)}</s>` : ''}</span>
       <span class="rv">${p.bytes == null ? '—' : esc(MB(p.bytes))}<s>${p.share == null ? 'no figure' : `${p.share < 1 ? '<1' : Math.round(p.share)}%`}</s></span>
     </li>`).join('');
+  const sys = (st.system ?? []).map((r) => `<li class="nspart${r.error ? ' nserr' : ''}">
+      <i class="nsdot ${r.key}"></i>
+      <span class="rn"><b>${esc(r.label)}</b><s>${esc(r.sub)}</s></span>
+      <span class="rv">${r.bytes == null ? 'unavailable' : esc(GIB(r.bytes))}</span>
+    </li>`).join('');
+  const sysHtml = sys ? `<p class="nnote nsys"><b>On the server disk</b></p><ul class="nsparts">${sys}</ul>` : '';
   const per = st.perUser
     ? `<p class="nnote nper"><b>About ${esc(MB(st.perUser.bytes))} per active person</b> — database plus uploads, divided by the ${
       st.perUser.users} people active in 30 days. An average, and it includes the reviewer accounts' content.</p>`
@@ -245,7 +251,7 @@ function storageHtml(st) {
   const partial = st.partial ? '<p class="nnote">A part has no figure from the exporter, so the shares are of what is known.</p>' : '';
   return sec('Storage', 'where the space goes',
     `<div class="nspace">${st.total != null ? `<div class="nstot"><b>${esc(MB(st.total))}</b><s>Notivelo's own footprint</s></div>` : ''}${bar}
-      <ul class="nsparts">${rows}</ul></div>${per}${partial}<p class="nnote">${esc(st.hint)}</p>${server}`);
+      <ul class="nsparts">${rows}</ul>${sysHtml}</div>${per}${partial}<p class="nnote">${esc(st.hint)}</p>${server}`);
 }
 
 function notiveloHtml(d) {

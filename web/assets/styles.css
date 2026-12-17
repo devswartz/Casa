@@ -613,6 +613,10 @@ body[data-view="apps"]{--ground:248 72%}
 .nsbar .db,.nsdot.db{background:hsl(var(--a) 62%)}
 .nsbar .uploads,.nsdot.uploads{background:hsl(var(--a) 55% / .72)}
 .nsbar .backups,.nsdot.backups{background:hsl(var(--a) 40% / .55)}
+.nsdot.images{background:hsl(var(--a) 48% / .6)}
+.nsdot.other{background:hsl(var(--a) 20% / .5)}
+.nspart.nserr .rv{color:var(--mute);font-weight:500}
+.nsys{margin:10px 0 0}
 .nsparts{list-style:none;margin:6px 0 0;padding:0}
 .nspart{display:grid;grid-template-columns:10px minmax(0, 1fr) auto;gap:10px;align-items:start;padding:9px 0}
 .nspart + .nspart{box-shadow:inset 0 .75px 0 rgba(255,255,255,.055)}

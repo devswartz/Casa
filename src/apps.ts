@@ -361,7 +361,18 @@ export interface StorageBlock {
   perUser: { bytes: number; users: number } | null;
   /** CT115's system disk, a separate pool that does not grow with users. */
   server: { used: number; size: number } | null;
+  /** CT115's system disk, itemised: container images and the rest. Always two rows. */
+  system: SystemRow[];
   hint: string;
+}
+
+/** One row of CT115's system disk. bytes null = no honest figure: the row shows `error`, never 0. */
+export interface SystemRow {
+  key: 'images' | 'other';
+  label: string;
+  bytes: number | null;
+  sub: string;
+  error?: string;
 }
 
 export interface Fault { text: string; state: State; /** opens the "more" section */ detail: boolean }
@@ -987,7 +998,15 @@ export interface StorageInput {
   /** Active users over 30 days (People, reviewers excluded), null when unknown. */
   activeUsers: number | null;
   server: { used: number; size: number } | null;
+  /** ct115_docker_images_{total,reclaimable}_bytes and the textfile's mtime (see docs/ops/ct115-docker-df.md). */
+  docker?: Got<Sample[]>;
+  dockerMtime?: Got<Sample[]>;
+  /** Seconds now, for the freshness check. */
+  now?: number;
 }
+
+/** The root cron on CT115 rewrites the file every 15 min; older than this is a dead job, not data. */
+export const DOCKER_DF_MAX_AGE = 3600;
 
 export const STORAGE_HINT = 'The database and uploads grow with what people write and attach. Backups keep 14 daily '
   + 'and 8 weekly copies of both, so they multiply that growth. The server\'s system disk and its '
@@ -1002,6 +1021,60 @@ export function growthText(points: Point[]): string | undefined {
   const perWeek = ((pts[pts.length - 1]!.v - pts[0]!.v) / span) * 7;
   if (Math.abs(perWeek) < 1e4) return 'about flat over the last 30 days';
   return `${perWeek > 0 ? 'growing' : 'shrinking'} ~${bytes(Math.abs(perWeek))}/week (estimate, last 30 days)`;
+}
+
+/**
+ * CT115's system disk, itemised: container images (from `docker system df`, written to a
+ * node-exporter textfile by a root cron on CT115) and Other = used minus every listed row
+ * that lives on that disk (database, uploads, images). Backups are on a separate disk.
+ * Missing/stale data gives an explicit error row, never a zero.
+ */
+export function buildSystemRows(i: StorageInput): SystemRow[] {
+  const err = (key: 'images' | 'other', label: string, error: string): SystemRow =>
+    ({ key, label, bytes: null, sub: error, error });
+  let images: SystemRow;
+  let imgBytes: number | null = null;
+  const d = i.docker;
+  const metric = (name: string): number | null => {
+    if (!d || d instanceof Error) return null;
+    const r = d.find((x) => x.metric.__name__ === name);
+    const v = r ? Number(r.value[1]) : NaN;
+    return Number.isFinite(v) ? v : null;
+  };
+  const mt = i.dockerMtime && !(i.dockerMtime instanceof Error) && i.dockerMtime.length
+    ? Number(i.dockerMtime[0]!.value[1]) : null;
+  if (d instanceof Error) images = err('images', 'Container images', `Unavailable: Prometheus ${d.message}`);
+  else if (metric('ct115_docker_images_total_bytes') == null) {
+    images = err('images', 'Container images', 'Unavailable: no docker figure from CT115 (the root job that writes it is not reporting)');
+  } else if (i.now != null && (mt == null || i.now - mt > DOCKER_DF_MAX_AGE)) {
+    images = err('images', 'Container images', mt == null
+      ? 'Unavailable: cannot tell how old the docker figure is'
+      : `Unavailable: the docker figure on CT115 is ${dur(i.now - mt)} old, so it is not trusted`);
+  } else {
+    imgBytes = metric('ct115_docker_images_total_bytes');
+    const rec = metric('ct115_docker_images_reclaimable_bytes');
+    images = {
+      key: 'images', label: 'Container images', bytes: imgBytes,
+      sub: `${rec == null ? 'reclaimable: no figure' : `${bytes(rec)} reclaimable`} · docker system df (containerd image store)`,
+    };
+  }
+  let other: SystemRow;
+  if (!i.server) other = err('other', 'Other / system', 'Unavailable: no used-space figure for CT115 from Proxmox');
+  else if (imgBytes == null) other = err('other', 'Other / system', 'Unavailable: needs the container images figure');
+  else {
+    const left = i.server.used - imgBytes - (i.db ?? 0) - (i.uploads ?? 0);
+    const unk = [i.db == null ? 'database' : null, i.uploads == null ? 'uploads' : null].filter(Boolean);
+    if (left < 0) {
+      other = err('other', 'Other / system', `Unavailable: the listed rows add up to more than the ${bytes(i.server.used)} used (image sizes can overlap)`);
+    } else {
+      other = {
+        key: 'other', label: 'Other / system', bytes: left,
+        sub: `used ${bytes(i.server.used)} minus the rows above: /usr, journal, /var/log, packages${
+          unk.length ? ` (and the ${unk.join(' and ')}, which have no figure)` : ''}`,
+      };
+    }
+  }
+  return [images, other];
 }
 
 export function buildStorage(i: StorageInput): StorageBlock {
@@ -1039,6 +1112,7 @@ export function buildStorage(i: StorageInput): StorageBlock {
     perUser: content != null && i.activeUsers != null && i.activeUsers > 0
       ? { bytes: content / i.activeUsers, users: i.activeUsers } : null,
     server: i.server,
+    system: buildSystemRows(i),
     hint: STORAGE_HINT,
   };
 }
@@ -1171,7 +1245,7 @@ async function notiveloDetail(): Promise<AppDetail> {
     [active, total, created, lastActive, events7d, prodCollectors, history, lastSeen, seenHistory, collectorErrors, connected,
       userPages, userTasks, pagesTotal, pagesTrashed, pagesHistory],
     [probe, localHealth, local24, r24, r7, r30, fine, localFine],
-    [guest, cpuPeak, memPeak, avail, realPeak],
+    [guest, cpuPeak, memPeak, avail, realPeak, docker, dockerMtime],
     [health, users, verified, sessions, pages, notebooks, trashed, tasks, comments,
       workspaces, teams, versions, dbBytes, filesBytes, filesTotal, backupBytes, backupAge,
       backupCount, latency, sockets, uptimeSec, build, collectors, containers, statuses,
@@ -1213,6 +1287,8 @@ async function notiveloDetail(): Promise<AppDetail> {
       q(`max_over_time(pve_memory_usage_bytes{id="${GUEST}"}[24h])`),
       q(`node_memory_MemAvailable_bytes{instance="${NODE}"}`),
       q(`max_over_time((node_memory_MemTotal_bytes{instance="${NODE}"} - node_memory_MemAvailable_bytes{instance="${NODE}"})[24h:5m])`),
+      q(`{instance="${NODE}",__name__=~"ct115_docker_images_(total|reclaimable)_bytes"}`),
+      q(`node_textfile_mtime_seconds{instance="${NODE}",file=~".*docker_df[.]prom"}`),
     ] as const),
     Promise.all([
       'notivelo_health_ok', 'notivelo_users_total', 'notivelo_users_verified_total',
@@ -1268,6 +1344,7 @@ async function notiveloDetail(): Promise<AppDetail> {
     backupBytes: backupTotals!, backupCount: backupCount!,
     dbHistory: pts(dbSeries), uploadsHistory: pts(filesSeries),
     activeUsers: usersB.error ? null : usersB.active?.month ?? null, server,
+    docker: docker!, dockerMtime: dockerMtime!, now,
   });
 
   const faults = faultsOf({
