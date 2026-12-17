@@ -1202,6 +1202,58 @@ git in `src/worktree.mjs`).
   `library_revoke_share`. Phone sessions do not. See "Saving to the Library"
   and "Viewing and deleting" below.
 
+### Workers on another machine (`start_worker {machine}`, feature `rworker1`)
+
+Heavy jobs (ffmpeg, video/image renders, big builds) belong on the **Home
+PC**, never on CT105's resources. A manager anywhere starts such a worker with
+
+```
+start_worker {"task": "...", "title": "Render", "machine": "homepc"}
+```
+
+(`machine` is a casa runner id or its machine name; leaving it out keeps the
+old behaviour: the worker runs on the manager's own runner.)
+
+- **Path:** the manager's runner sends a durable `remote_worker {sid, machine,
+  args}` frame. casa (`ClaudeHub.remoteWorkerStart`) wakes the machine if it
+  is asleep with the **same `wakeRunner`/`sendMagic` as the Wake button**
+  (casa itself, then each relay in `CASA_CLAUDE_WAKE`), waits up to 5 min for
+  its runner to connect, then checks it and calls its op
+  `start_remote_worker`. The answer comes back as `remote_worker_result`.
+  When casa takes longer than 9 min, `start_worker` answers `pending`, and
+  the outcome arrives later as a `[team]` note.
+- **Refused, with the reason**, when the machine:
+  - cannot be woken (no wake entry, or each relay's failure);
+  - did not come up in time;
+  - runs a runner without `rworker1` (update it first);
+  - does not have the project registered. The error gives the exact call:
+    `POST /api/v1/claude/runners/homepc/projects {"name":"<project>","path":"<its checkout there>"}`.
+  - has no account with a usable token (a login is Devon's step).
+
+  Refused starts are kept for `again: true` like any other.
+- **Bookkeeping:**
+  - On the target runner, a *proxy* of the manager (same sid, `proxyOf`) owns
+    the worker, which runs in its own worktree and branch there.
+  - On the manager's runner, a *mirror* node (`remoteOn`) shows it in
+    `list_workers` as "on homepc". `message_worker` and `stop_worker` on the
+    mirror go through casa (`remote_worker_op`). A message wakes the machine;
+    a stop does not.
+  - The worker's questions, reports and state come back as `remote_team`
+    frames. casa holds them in memory while the manager's runner is offline
+    and delivers them at its next hello; a casa restart in that window loses
+    them, but the worker's state is still on its own runner.
+  - Mirrors and proxies are never marked lost and never resumed.
+- **Merging:** the branch lives in the other machine's clone, so the worker's
+  brief tells it to push its branch (`git push -u origin HEAD`, never main or
+  `--force`). `merge_worker` on a mirror refuses and gives the steps:
+  `git fetch origin <branch>`, `git merge --ff-only FETCH_HEAD`, then delete
+  the remote branch.
+- **casa** accepts the worker's `spawn` under a parent on another runner only
+  for a runner it asked to start one (`remoteParents`, in memory).
+- Tests: `runner/test/remote-worker.test.mjs` (two runners joined by a fake
+  casa) and `test/remote-worker.test.mjs` (casa with fake runners; no
+  packet is sent).
+
 ## Disk hygiene: worktrees, janitor, disk guard (feature `disk1`)
 
 Why: on 2026-12-09 the Work PC's C: drive reached 0 bytes free. Every

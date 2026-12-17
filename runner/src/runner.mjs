@@ -112,7 +112,7 @@ import { VaultRelay, installCli, sessionVaultEnv, vaultAdd, vaultSearch } from '
  * run); `disk` frames (to a casa that welcomed `disk1`) carry both after
  * every measurement. Below the floor new sessions and workers are refused.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1', 'disk1', 'lost1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1', 'disk1', 'lost1', 'rworker1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 /** main.mjs waits this long after start-up before resuming the workers the last process lost. */
@@ -294,7 +294,10 @@ export class Runner {
       elsewhere: (e) => this.switchTarget(e.account ?? this.legacy),
       log: this.log,
     });
-    o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f); });
+    o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f);
+      // rworker1: start_worker {machine} (team.mjs "workers elsewhere").
+      else if (f.type === 'remote_worker_result') this.team?.remoteResult(f);
+      else if (f.type === 'remote_team') this.team?.remoteIn(f); });
     o.link.on('ready', (w) => {
       this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : [];
       this.sendAccounts();
@@ -570,6 +573,7 @@ export class Runner {
       updateHold: () => !!(this.pauseState || this.pauseRun),
       statePath: this.c.teamStateFile ?? null,
       machine: this.c.machine,
+      runner: this.c.runner,
       log: this.log,
       // A manager waiting for its limit to reset is not woken by its workers' news: it would only hit the limit again.
       limitWait: (sid) => this.resumer.get(sid)?.state === 'scheduled',
@@ -667,7 +671,7 @@ export class Runner {
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       accounts: this.accountsSummary(),
-      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' && f !== 'lost1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile) && (f !== 'pause1' || this.o.updater)),
+      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' && f !== 'lost1' && f !== 'rworker1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile) && (f !== 'pause1' || this.o.updater)),
       code: this.code,
       updating: this.updating,
       drain: this.drainView(),
@@ -1391,6 +1395,18 @@ export class Runner {
         if (!this.team) throw new Error('this runner has no teams');
         if (this.updating || this.drainState) throw new Error('the runner is updating; try again when it is back');
         return this.team.resumeLostByDevon(String(a.sid ?? ''));
+      }
+      case 'start_remote_worker': {
+        // rworker1: a manager on another runner starts a worker HERE (casa checked the project and woke this machine).
+        if (!this.team) throw new Error('this runner has teams turned off');
+        const name = String(a.project ?? '').trim().toLowerCase();
+        const p = this.c.projects.find((x) => String(x.name).trim().toLowerCase() === name);
+        if (!p) throw new Error(`project "${a.project}" is not registered on ${this.c.runner}`);
+        return await this.team.startForRemote({ manager: a.manager ?? {}, project: { name: p.name, path: p.path }, args: a.args ?? {} });
+      }
+      case 'remote_worker_op': {
+        if (!this.team) throw new Error('this runner has teams turned off');
+        return await this.team.remoteOpHere(a);
       }
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       case 'probe': return await (this.o.probe ?? probeHost)({ ip: a.ip, ports: a.ports, timeout_ms: a.timeout_ms });

@@ -159,6 +159,23 @@ export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
 export const XP_REPLY_MS = 20_000;
 /** How long a refused start_worker call stays kept for `again: true`. */
 export const HELD_START_MS = 30 * 60_000;
+/** start_worker {machine}: how long it waits for casa (waking the machine can take minutes) before saying it is on its way. */
+export const REMOTE_START_MS = 9 * 60_000;
+/** message_worker / stop_worker on a worker that runs on another machine: how long it waits for casa. */
+export const REMOTE_OP_MS = 90_000;
+
+/**
+ * What a worker started for a manager on ANOTHER machine (start_worker
+ * {machine}) reads before its task: where it runs, that its branch must be
+ * pushed for the manager to merge it, and that this machine's copy of the
+ * repo may be behind.
+ */
+export function remoteBrief({ here, from, target }) {
+  return `[casa: you run on ${here} for a manager on ${from}.] Your worktree is on ${here}, so your manager cannot see it: ` +
+    `before you start, run \`git fetch origin\`${target ? ` and, while your branch has no commits of yours, \`git reset --hard origin/${target}\` (this machine's copy may be behind)` : ''}; ` +
+    `when your work is committed, push YOUR branch (\`git push -u origin HEAD\`, never main, never --force) before you report, and name the branch in your report, so your manager can fetch and merge it. ` +
+    `Run heavy jobs (ffmpeg, renders, builds) here on ${here}: that is why you were started here; never use ${from}'s resources for them (no ssh to it to run them).`;
+}
 
 /**
  * A worker the last runner process left mid-task is resumed once per restart
@@ -419,6 +436,7 @@ export function managerPrompt(n, o) {
     'Each worker is a full-permission Claude Code session started in the project folder (own worktree and branch if git), so it loads the project\'s CLAUDE.md; name other notes it needs.',
     'It sees NONE of this conversation: give it a self-contained task and scope.paths (what it may change).',
     'Unrelated work gets a NEW worker in parallel; message_worker is only for a worker\'s own task (answers, corrections, scope changes).',
+    'Heavy jobs (ffmpeg, video/image renders, big builds) belong on the Home PC, never on this machine\'s resources: start_worker {machine: "homepc", ...}. casa wakes it if asleep; the worker pushes its branch to origin and you merge from there.',
     `Brief each worker for the first result ${sub ? 'your manager' : 'Devon'} can see (found, queued, answered) and ${sub ? 'report' : 'tell him'} when it lands; long waits or monitoring are a later step.`,
     'Workers never talk to Devon. An "asks:" line blocks that worker until you answer with message_worker (decision allow/deny for a tool approval); "update:" lines need no answer.',
     sub
@@ -531,6 +549,7 @@ export class Team {
     this.seenMsg = new Map();     // sid -> Set(message.id) for usage dedupe
     this.nudged = new Set();
     this.xpWait = new Map();      // project_msg frame id -> resolve (casa's project_msg_result)
+    this.rwWait = new Map();      // remote_worker(_op) frame id -> { kind, caller, a, machine, resolve } (casa's remote_worker_result)
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
     // Context control (src/context.mjs): the manager nudge's thresholds.
@@ -552,6 +571,10 @@ export class Team {
     let j;
     try { j = JSON.parse(readFileSync(this.o.statePath, 'utf8')); } catch { return; }
     for (const n of j.nodes ?? []) {
+      // A worker that runs on another machine (remoteOn) or the stand-in of a
+      // manager on another machine (proxyOf) has no session here: a restart
+      // of this runner changes nothing about it.
+      if (n.remoteOn || n.proxyOf) { delete n.pauseHeld; this.nodes.set(n.sid, n); continue; }
       // The runner restarted: no session survived it. Anything mid-flight is
       // LOST, visibly; its branch and worktree are still on disk for the manager.
       // A top manager is not: it is "working" for as long as it exists, and
@@ -607,7 +630,7 @@ export class Team {
     const at = this.now();
     let k = 0;
     for (const n of this.nodes.values()) {
-      if (!n.parent || !ACTIVE.has(n.state)) continue;
+      if (!n.parent || n.remoteOn || !ACTIVE.has(n.state)) continue;
       n.updateRestart = { at, reason: clipText(reason, 120) };
       k += 1;
     }
@@ -1036,7 +1059,7 @@ export class Team {
    */
   async resumeLost({ check = async () => null, extra = () => [], project = null } = {}) {
     const out = [];
-    const mine = (n) => n.parent && (!project || n.project === project);
+    const mine = (n) => n.parent && !n.remoteOn && (!project || n.project === project);
     // Reported before the crash: done (or blocked/failed) after all. casa and the manager hear it once.
     for (const n of [...this.nodes.values()].filter((x) => mine(x) && x.reportRepaired)) {
       delete n.reportRepaired;
@@ -1139,7 +1162,7 @@ export class Team {
   /** Every worker currently lost (casa's "List lost workers"), newest first. */
   lostList(project = null) {
     const now = this.now();
-    return [...this.nodes.values()].filter((n) => n.parent && n.state === 'lost' && (!project || n.project === project))
+    return [...this.nodes.values()].filter((n) => n.parent && !n.remoteOn && n.state === 'lost' && (!project || n.project === project))
       .sort((a, b) => lostSince(b) - lostSince(a))
       .map((n) => {
         const age = now - lostSince(n);
@@ -1476,6 +1499,7 @@ export class Team {
   /** Deliver a manager's inbox as a "[team]" message, resuming it if its process was closed. */
   wake(msid) {
     const m = this.get(msid);
+    if (m?.proxyOf) return this.forwardUp(m);
     if (!m || m.retired || m.state === 'stopped' || m.state === 'rotated' || m.state === 'lost' && m.parent) return;
     const s = this.o.live(msid);
     if (s && ['running', 'starting', 'waiting'].includes(s.status)) return; // its turn end kicks again
@@ -1680,7 +1704,8 @@ export class Team {
       a = { ...held.input, ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v != null)) };
     }
     try {
-      const r = await this.startWorkerNow(caller, a);
+      const machine = String(a?.machine ?? '').trim();
+      const r = machine && !this.isHere(machine) ? await this.startRemote(caller, a, machine) : await this.startWorkerNow(caller, a);
       this.heldStart.delete(caller.sid);
       return r;
     } catch (e) {
@@ -1819,14 +1844,65 @@ export class Team {
       this.setState(n, 'failed', `did not start: ${e.message}`);
       throw new Error(`the worker did not start: ${e.message}`);
     }
-    this.o.emit(caller.sid, { k: 'note', text: `Started ${cleanup ? 'cleanup worker' : role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
+    if (!caller.proxyOf) this.o.emit(caller.sid, { k: 'note', text: `Started ${cleanup ? 'cleanup worker' : role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
     if (active.length + 1 > caps.soft) warnings.push(`${active.length + 1} workers are now active, above the normal ${caps.soft} (cap ${caps.cap}${caps.approval ? `, Devon's approval until ${new Date(caps.approval.until).toISOString().slice(11, 16)} UTC` : ''}): fine while the work really runs in parallel`);
     return { id, sid, ...(cleanup ? { purpose: 'cleanup', cwd } : {}), branch, worktree, base, scope, model, budget, account: n.account, account_reason: n.accountReason, warnings };
+  }
+
+  /** message_worker's delivery (also casa's remote_worker_op "message" for a worker here whose manager is elsewhere). */
+  async messageWorker(t, { text, decision, budget }) {
+    if (t.remoteOn) return this.remoteOp(t, 'message', { text, decision, budget });
+    if (budget && !['stopped', 'merged', 'rotated'].includes(t.state)) {
+      const nb = this.raiseBudget(t, budget);
+      text = `${String(text ?? '')}\n\n[casa] budget: your manager raised your budget to ${nb.minutes} minutes and ${Math.round(nb.units / 1000)}K usage units.`;
+    }
+    const answered = this.answerAsk(t, String(text ?? ''), decision);
+    if (answered) return { answered: answered.text.slice(0, 200) };
+    if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);
+    // A release of its worktree in flight (its turn-end hygiene, the
+    // janitor) finishes first; none starts while this holds the intent.
+    // Then a closed worker's worktree is made sure of (put back if it was released).
+    const key = this.lockKey(t);
+    const drop = this.locks.intend(key);
+    let restored = null;
+    let s;
+    let busy = false;
+    try {
+      await this.locks.settle(key);
+      const s0 = this.o.live(t.sid);
+      if (!s0 || s0.closed) {
+        try { restored = await this.locks.run(key, () => this.ensureWorktree(t, { tell: false })); } catch (e) { throw new Error(`${t.sid.slice(0, 8)}: ${e.message}; start a new worker instead`); }
+      }
+      const body = `[team] From your manager: ${String(text ?? '')}${restored?.workerNote ? `\n\n[casa] ${restored.workerNote}` : ''}`;
+      this.o.emit(t.sid, { k: 'user', text: body, by: 'manager' });
+      t.report = null;
+      t.touchedAt = this.now();
+      this.nudged.delete(t.sid);
+      s = this.o.live(t.sid);
+      // Mid-turn, the message waits for the worker's current step: say so,
+      // so an unrelated job is not silently queued behind its work.
+      busy = t.state === 'working' && s && !s.closed && MID_TURN.has(s.status);
+      this.setState(t, 'working');
+      if (s && !s.closed) s.push([{ type: 'text', text: body }]);
+      else this.relaunch(t, [{ type: 'text', text: body }], 'manager');
+    } finally { drop(); }
+    return {
+      delivered: true, resumed: !s || s.closed,
+      ...(restored ? { worktree: restored.note } : {}),
+      ...(busy ? { queued: `${t.sid.slice(0, 8)} is busy with "${clipText(t.title, 80)}"; it will see this when its current step ends. If this is a separate task, start_worker instead.` } : {}),
+    };
   }
 
   /** stop_worker / Devon's Stop / a blown budget. Children first. */
   async stopNode(n, { why, by, discard = false }) {
     if (RELEASED.has(n.state)) return { already: n.state };
+    if (n.remoteOn) {
+      // It runs on another machine: that runner stops it (through casa).
+      try { return await this.remoteOp(n, 'stop', { discard }); } catch (e) {
+        if (by === 'manager') throw e;
+        return { stopped: false, machine: n.remoteOn, error: `${n.sid.slice(0, 8)} on ${n.remoteOn} was not stopped: ${e.message}` };
+      }
+    }
     for (const c of this.children(n.sid)) if (!RELEASED.has(c.state)) await this.stopNode(c, { why: `its manager ${n.sid.slice(0, 8)} was stopped`, by: 'parent', discard });
     clearTimeout(this.timers.get(n.sid));
     this.releaseAsks(n, 'Stopped.');
@@ -1977,6 +2053,11 @@ export class Team {
 
   async merge(caller, n) {
     if (n.parent !== caller.sid) throw new Error(`${n.sid.slice(0, 8)} is not your worker`);
+    if (n.remoteOn) {
+      const b = n.report?.branch || n.branch;
+      throw new Error(`${n.sid.slice(0, 8)} ran on ${n.remoteOn}: its branch is in that machine's clone, not here. It was told to push it to origin; ` +
+        `merge it from origin instead: \`git fetch origin ${b ?? '<its branch>'}\` then \`git merge --ff-only FETCH_HEAD\` on ${caller.branch ?? 'your branch'} (or have a worker here do it and test), then \`git push origin --delete ${b ?? '<its branch>'}\``);
+    }
     if (n.purpose === 'cleanup') throw new Error(`${n.sid.slice(0, 8)} is a cleanup worker: it has no branch and is never merged`);
     if (!n.branch) throw new Error('this worker has no branch (not a git project): its changes are already in the shared directory');
     if (n.state === 'merged') throw new Error('already merged');
@@ -2012,7 +2093,7 @@ export class Team {
     const s = this.o.live(n.sid);
     const idle = n.lastTs ? this.now() - n.lastTs : null;
     return {
-      id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, ...(n.purpose ? { purpose: n.purpose } : {}), title: n.title, state: n.state, detail: n.detail ?? null,
+      id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, ...(n.purpose ? { purpose: n.purpose } : {}), ...(n.remoteOn ? { machine: n.remoteOn } : {}), title: n.title, state: n.state, detail: n.detail ?? null,
       process: s ? s.status : 'closed', model: n.model, model_reason: n.modelReason, scope: n.scope, branch: n.branch,
       account: n.account ?? null, account_reason: n.accountReason ?? null,
       context_tokens: n.ctx, compactions: n.compactions ?? 0, cache: idle == null ? null : idle < CACHE_WARM_MS ? 'warm' : 'cold',
@@ -2048,6 +2129,7 @@ export class Team {
       top && n.parent !== top ? `[under ${n.parent.slice(0, 8)}]` : null,
       n.state + (n.detail ? ` (${clipText(n.detail, 80)})` : ''),
       n.role !== 'worker' ? n.role : null,
+      n.remoteOn ? `on ${n.remoteOn}` : null,
       n.model,
       n.ctx ? `ctx ${kTok(n.ctx)}` : null,
       `"${clipText(n.title, 60)}"`,
@@ -2198,6 +2280,7 @@ export class Team {
           role: z.enum(['worker', 'manager', 'deploy']).optional().describe('"manager" = it gets these tools for its own sub-workers; "deploy" = a deploy task'),
           purpose: z.enum(['cleanup']).optional().describe('"cleanup" = a worker that frees disk space: allowed while the disk gate refuses other starts (down to a hard floor), runs with no worktree or branch, cannot be merged; one at a time, even above the team cap'),
           again: z.boolean().optional().describe('Retry your last refused start_worker call (casa kept it); fields given replace its own'),
+          machine: z.string().optional().describe('Run the worker on another of Devon\'s machines: its casa runner id (e.g. "homepc", the Home PC with the GPU: use it for heavy jobs like ffmpeg, renders, big builds). Default: this machine. casa wakes it if it is asleep and waits (minutes); refused with the reason if it cannot wake, the project is not registered there, or it has no account token. The worker pushes its branch to origin; you merge it from there.'),
         },
         wrap(async (a) => updates(await this.startWorker(self(), a))),
       ),
@@ -2240,45 +2323,7 @@ export class Team {
         wrap(async ({ id, text, decision, budget }) => {
           const t = pick(id);
           if (t.parent !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}; message that manager instead`);
-          if (budget && !['stopped', 'merged', 'rotated'].includes(t.state)) {
-            const nb = this.raiseBudget(t, budget);
-            text = `${String(text ?? '')}\n\n[casa] budget: your manager raised your budget to ${nb.minutes} minutes and ${Math.round(nb.units / 1000)}K usage units.`;
-          }
-          const answered = this.answerAsk(t, String(text ?? ''), decision);
-          if (answered) return updates({ answered: answered.text.slice(0, 200) });
-          if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);
-          // A release of its worktree in flight (its turn-end hygiene, the
-          // janitor) finishes first; none starts while this holds the intent.
-          // Then a closed worker's worktree is made sure of (put back if it was released).
-          const key = this.lockKey(t);
-          const drop = this.locks.intend(key);
-          let restored = null;
-          let s;
-          let busy = false;
-          try {
-            await this.locks.settle(key);
-            const s0 = this.o.live(t.sid);
-            if (!s0 || s0.closed) {
-              try { restored = await this.locks.run(key, () => this.ensureWorktree(t, { tell: false })); } catch (e) { throw new Error(`${t.sid.slice(0, 8)}: ${e.message}; start a new worker instead`); }
-            }
-            const body = `[team] From your manager: ${String(text ?? '')}${restored?.workerNote ? `\n\n[casa] ${restored.workerNote}` : ''}`;
-            this.o.emit(t.sid, { k: 'user', text: body, by: 'manager' });
-            t.report = null;
-            t.touchedAt = this.now();
-            this.nudged.delete(t.sid);
-            s = this.o.live(t.sid);
-            // Mid-turn, the message waits for the worker's current step: say so,
-            // so an unrelated job is not silently queued behind its work.
-            busy = t.state === 'working' && s && !s.closed && MID_TURN.has(s.status);
-            this.setState(t, 'working');
-            if (s && !s.closed) s.push([{ type: 'text', text: body }]);
-            else this.relaunch(t, [{ type: 'text', text: body }], 'manager');
-          } finally { drop(); }
-          return updates({
-            delivered: true, resumed: !s || s.closed,
-            ...(restored ? { worktree: restored.note } : {}),
-            ...(busy ? { queued: `${t.sid.slice(0, 8)} is busy with "${clipText(t.title, 80)}"; it will see this when its current step ends. If this is a separate task, start_worker instead.` } : {}),
-          });
+          return updates(await this.messageWorker(t, { text, decision, budget }));
         }),
       ),
       // Fix B (2026-12-02): this never blocks. A blocking wait held Devon's
@@ -2410,6 +2455,189 @@ export class Team {
     const until = new Date(a.until).toISOString();
     this.log(`team ${n.sid.slice(0, 8)}: Devon approved ${ceiling} workers for ${n.project} until ${until}`);
     return { approved: true, cap: ceiling, until, note: `Devon approved up to ${ceiling} active workers for ${n.project} until ${until.slice(11, 16)} UTC; it reverts to ${c.free} by itself after that (ask again to renew).` };
+  }
+
+  // ------------------------------------------------- workers elsewhere ---
+  // start_worker {machine}: a manager here starts a worker on another
+  // runner. casa (src/claude.ts remoteWorker) wakes that machine if it can,
+  // checks the project and an account are there, and has its runner start
+  // the worker under a stand-in of this manager (a "proxy" node, proxyOf).
+  // Here the worker is a "mirror" node (remoteOn): listed like any worker,
+  // never launched, its news arrives as remote_team frames. message_worker
+  // and stop_worker on it go back through casa (remote_worker_op).
+
+  /** Is `machine` this runner (its id or its machine name)? */
+  isHere(machine) {
+    const m = String(machine ?? '').trim().toLowerCase();
+    return !m || m === String(this.o.runner ?? '').toLowerCase() || m === String(this.o.machine ?? '').toLowerCase();
+  }
+
+  /** A frame to casa answered by remote_worker_result; null when casa did not answer in `ms`. `keep`: still acted on if it answers later. */
+  rwSend(frame, ms, keep = null) {
+    const id = randomUUID();
+    const res = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (keep) this.rwWait.set(id, { ...keep, resolve: null }); else this.rwWait.delete(id);
+        resolve(null);
+      }, ms);
+      timer.unref?.();
+      this.rwWait.set(id, { ...(keep ?? {}), resolve: (f) => { clearTimeout(timer); resolve(f); } });
+    });
+    this.o.sendDurable({ ...frame, id, ts: this.now() });
+    return res;
+  }
+
+  async startRemote(caller, a, machine) {
+    if (caller.role !== 'manager') throw new Error('only a manager can start workers');
+    if (!['working', 'asking'].includes(caller.state)) throw new Error(`this manager is ${caller.state}`);
+    if (!(this.o.casaFeatures() ?? []).includes('rworker1')) throw new Error(`casa cannot start workers on another machine yet (feature rworker1; it needs updating): nothing was started. Leave machine out to start it here`);
+    const role = a.role ?? 'worker';
+    if (role !== 'worker') throw new Error(`only a plain worker can run on another machine, not role ${role}: leave role out`);
+    if (a.purpose != null) throw new Error('a cleanup worker frees disk on its own machine: leave machine out');
+    const task = String(a.task ?? '').trim();
+    if (!task) throw new Error('task is required: the complete, self-contained brief');
+    const active = this.activeInTree(caller.root);
+    const caps = workerCaps(this.limitsFor(caller.root), this.now());
+    if (active.length >= caps.cap) throw new Error(`concurrency cap: ${active.length} workers are already active in this team (cap ${caps.cap}). End your turn until one reports, or stop_worker one.`);
+    const args = {
+      task, title: a.title ?? null, model: a.model ?? null, model_reason: a.model_reason ?? null,
+      scope: a.scope ?? null, budget: a.budget ?? null,
+    };
+    this.o.emit(caller.sid, { k: 'note', text: `Starting a worker on ${machine} (casa wakes it first if it is asleep)…` });
+    const f = await this.rwSend({ type: 'remote_worker', sid: caller.sid, machine, args }, this.o.remoteStartMs ?? REMOTE_START_MS, { kind: 'start', caller: caller.sid, a: args, machine });
+    if (!f) return { pending: true, machine, note: `casa has not answered yet (waking ${machine} can take minutes). When the worker starts you get a [team] note with its id; do not call start_worker again for this task.` };
+    if (!f.ok) throw new Error(String(f.error ?? 'casa refused'));
+    return f.data;
+  }
+
+  /** casa's answer to remote_worker / remote_worker_op. A start creates the mirror even when nobody waits any more. */
+  remoteResult(f) {
+    const id = String(f?.id ?? '');
+    const p = this.rwWait.get(id);
+    if (!p) return;
+    this.rwWait.delete(id);
+    let out = f;
+    if (p.kind === 'start' && f.ok) out = { ...f, data: this.addMirror(p, f.data ?? {}) };
+    if (p.resolve) return p.resolve(out);
+    // The manager stopped waiting (start_worker said "pending"): tell it how it ended.
+    if (p.kind === 'start' && this.get(p.caller)) {
+      const text = f.ok ? `the worker on ${p.machine} started: ${out.data.id} "${clipText(out.data.title ?? '', 60)}"` : `the worker on ${p.machine} was not started: ${clipText(String(f.error ?? 'casa refused'), 600)}`;
+      if (!this.inbox.has(p.caller)) this.inbox.set(p.caller, []);
+      this.inbox.get(p.caller).push({ kind: 'note', id: f.ok ? out.data.id : 'start', sid: f.ok ? out.data.sid : `start-${id}`, title: f.ok ? out.data.title : null, text, at: this.now() });
+      this.kick(p.caller);
+    }
+  }
+
+  addMirror(p, d) {
+    const caller = this.get(p.caller);
+    const sid = String(d.sid ?? '');
+    if (!caller || !/^[0-9a-f-]{36}$/.test(sid)) return d;
+    const machine = String(d.machine ?? p.machine);
+    const title = clipText(d.title || p.a.title || p.a.task.split(/\r?\n/)[0], 80);
+    if (!this.get(sid)) {
+      this.nodes.set(sid, {
+        sid, parent: caller.sid, root: caller.root, depth: caller.depth + 1, role: 'worker', project: caller.project, cwd: d.cwd ?? null,
+        remoteOn: machine, repo: null, sub: '', checkout: null, branch: d.branch ?? null, base: d.base ?? null, worktree: null, lockCwd: null,
+        target: caller.branch ?? null, targetCheckout: caller.checkout ?? null,
+        scope: Array.isArray(d.scope) ? d.scope : [''], task: clipText(p.a.task, 8000), title, model: d.model ?? null, modelReason: clipText(p.a.model_reason ?? '', 300) || null,
+        budget: d.budget ?? null, account: d.account ?? null, accountReason: d.account_reason ?? null,
+        state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
+        usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(),
+        started: this.now(), updated: this.now(),
+      });
+      this.save();
+      this.o.emit(caller.sid, { k: 'note', text: `Started worker ${sid.slice(0, 8)} on ${machine}${d.model ? ` (${d.model})` : ''}: ${title}`, link: sid });
+    }
+    return { ...d, id: sid.slice(0, 8), sid, machine, title,
+      note: `runs on ${machine}: its reports reach you as usual; message_worker and stop_worker work as for any worker; it pushes its branch to origin and merge_worker tells you how to merge it from there` };
+  }
+
+  /** message_worker / stop_worker on a worker that runs on another machine. */
+  async remoteOp(t, op, args) {
+    if (!(this.o.casaFeatures() ?? []).includes('rworker1')) throw new Error('casa cannot reach workers on another machine (feature rworker1); it needs updating');
+    const f = await this.rwSend({ type: 'remote_worker_op', sid: t.parent, worker: t.sid, op, args }, this.o.remoteOpMs ?? REMOTE_OP_MS);
+    if (!f) return { pending: true, machine: t.remoteOn, note: `casa has not confirmed yet (${t.remoteOn} may be waking); it goes through when it can: do not send it again` };
+    if (!f.ok) throw new Error(String(f.error ?? 'casa refused'));
+    if (op === 'stop') { t.state = 'stopped'; t.detail = 'stopped by its manager'; }
+    if (op === 'message' && !f.data?.answered) { t.state = 'working'; t.report = null; t.detail = null; }
+    if (op === 'message' && f.data?.answered && t.state === 'asking') t.state = 'working';
+    t.updated = this.now();
+    this.save();
+    return { ...(f.data ?? {}), machine: t.remoteOn };
+  }
+
+  /** casa's start_remote_worker, on the machine that runs the worker: a stand-in for the manager, then an ordinary start. */
+  async startForRemote({ manager, project, args }) {
+    const msid = String(manager?.sid ?? '');
+    if (!/^[0-9a-f-]{36}$/.test(msid)) throw new Error('bad manager session id');
+    let p = this.get(msid);
+    if (p && !p.proxyOf) throw new Error('that manager is a session on this runner: start the worker without machine');
+    const repo = await this.o.wt.repoOf(project.path).catch(() => null);
+    const branch = repo ? await this.o.wt.branchOf(repo.top).catch(() => null) : null;
+    const fields = {
+      project: project.name, cwd: project.path, path: null, repo: repo?.top ?? null, sub: repo?.sub ?? '', checkout: repo?.top ?? null, branch,
+      proxyOf: String(manager.runner ?? '?'), root: /^[0-9a-f-]{36}$/.test(String(manager.root ?? '')) ? String(manager.root) : msid,
+      depth: Math.max(0, Math.min(8, Number(manager.depth) || 0)), scope: Array.isArray(manager.scope) && manager.scope.length ? manager.scope.map(String) : [''],
+      state: 'working', updated: this.now(),
+    };
+    if (!p) {
+      p = {
+        sid: msid, parent: null, role: 'manager', title: null, base: null, worktree: null, task: null, model: null, modelReason: null, budget: null,
+        detail: null, report: null, lastText: null, askDeploy: false, models: null,
+        usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(), started: this.now(), ...fields,
+      };
+      this.nodes.set(msid, p);
+    } else Object.assign(p, fields);
+    this.save();
+    const task = String(args?.task ?? '').trim();
+    if (!task) throw new Error('task is required');
+    const title = clipText(args.title || task.split(/\r?\n/)[0], 80);
+    const here = this.o.machine || this.o.runner || 'this machine';
+    const pre = remoteBrief({ here, from: String(manager.machine || manager.runner || 'another machine'), target: manager.branch ? String(manager.branch) : null });
+    const r = await this.startWorkerNow(p, { ...args, title, role: 'worker', purpose: null, task: `${pre}\n\n---\n\n${task}` });
+    return { ...r, title, machine: this.o.runner ?? here, cwd: this.get(r.sid)?.cwd ?? null };
+  }
+
+  /** casa's remote_worker_op, on the machine that runs the worker. */
+  async remoteOpHere(a) {
+    const t = this.get(String(a?.worker ?? ''));
+    if (!t || t.parent !== String(a?.manager ?? '') || !this.get(t.parent)?.proxyOf) throw new Error('no such worker of that manager on this runner');
+    const x = a.args ?? {};
+    if (a.op === 'stop') return this.stopNode(t, { why: 'stopped by its manager', by: 'manager', discard: x.discard === true });
+    if (a.op === 'message') return this.messageWorker(t, { text: x.text, decision: x.decision, budget: x.budget });
+    throw new Error(`unknown op ${a.op}`);
+  }
+
+  /** A stand-in's inbox goes up to the real manager (through casa), with each worker's state and report. */
+  forwardUp(m) {
+    const raw = this.inbox.get(m.sid) ?? [];
+    if (!raw.length) return;
+    this.inbox.set(m.sid, []);
+    const items = raw.map((i) => {
+      const w = this.get(i.sid);
+      return { ...i, state: w?.state ?? null, detail: w?.detail ?? null, report: w?.report ?? null, branch: w?.branch ?? null };
+    });
+    this.o.sendDurable({ type: 'remote_team', id: randomUUID(), to_runner: m.proxyOf, to_sid: m.sid, items, ts: this.now() });
+  }
+
+  /** casa's remote_team frame: news from workers of a manager here that run on another machine. */
+  remoteIn(f) {
+    const m = this.get(String(f?.to_sid ?? ''));
+    if (!m || m.remoteOn || m.proxyOf) { this.log(`team: remote_team for ${String(f?.to_sid ?? '').slice(0, 8)}, not a manager here; dropped`); return; }
+    for (const i of Array.isArray(f.items) ? f.items : []) {
+      const w = this.get(String(i?.sid ?? ''));
+      if (!w?.remoteOn || w.parent !== m.sid) { this.log(`team: remote_team item for ${String(i?.sid ?? '').slice(0, 8)}, not a remote worker of ${m.sid.slice(0, 8)}; dropped`); continue; }
+      if (typeof i.state === 'string' && i.state) w.state = i.state;
+      w.detail = i.detail == null ? null : clipText(String(i.detail), 300);
+      if (i.report && typeof i.report === 'object') w.report = i.report;
+      if (typeof i.branch === 'string' && i.branch) w.branch = i.branch;
+      if (i.kind === 'question' || i.kind === 'said') w.lastText = clipText(String(i.text ?? ''), 2000);
+      w.updated = this.now();
+      w.lastTs = this.now();
+      const item = { kind: String(i.kind ?? 'update'), text: clipText(String(i.text ?? ''), 4000), ...(i.qid ? { qid: String(i.qid) } : {}) };
+      this.tell(w, item, true);
+    }
+    this.save();
   }
 
   /** message_project: up to casa (src/claude.ts projectMessage), which routes and answers. */

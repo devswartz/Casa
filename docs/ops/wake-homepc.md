@@ -186,3 +186,13 @@ elevated shell. BIOS settings cannot be done from Windows.
   (see "Waking from hibernate (S4) and shutdown (S5)").
 - `wake_pc` says the PC is awake but its runner never connected: someone
   must sign in on it or start `casa-runner-supervisor`.
+
+## Workers on homepc (`start_worker {machine: "homepc"}`)
+
+A manager on any runner can start a worker on homepc for heavy jobs (ffmpeg,
+renders, builds), which must not run on CT105's resources. casa wakes homepc
+with the same function as the Wake button and the relays above, waits for its
+runner, and refuses with the reason when it cannot. Details are in runner
+README "Workers on another machine". Before the first use:
+- update the homepc runner so it has `rworker1`;
+- register the project there (`POST /api/v1/claude/runners/homepc/projects`).

@@ -764,7 +764,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'drain1', 'limits1', 'pause1', 'disk1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'drain1', 'limits1', 'pause1', 'disk1', 'rworker1'] as const;
 
 /**
  * A runner's accounts (runner/src/accounts.mjs summary()): never a token.
@@ -1190,6 +1190,8 @@ export type WakePacket = { mac: string; broadcast: string; ip: string };
 export interface WakeSent { via: string[]; sent: number; tried: string[]; verified: boolean }
 /** A cold boot (from hibernate or off, when WOL is set up for those) takes well over 90 s; a resume from sleep ~10-30 s. */
 export const WAKE_TIMEOUT_MS = 5 * 60_000;
+/** start_worker {machine}: how long casa waits for a woken machine's runner to connect before refusing. */
+export const REMOTE_WAKE_WAIT_MS = 5 * 60_000;
 /** After a wake that failed, a queued message does not wake the same machine again for this long (no wake loops). */
 export const AUTO_WAKE_GAP_MS = 3 * 60_000;
 
@@ -1247,6 +1249,12 @@ export class ClaudeHub {
   private readonly xpPairs = new Map<string, number[]>();
   /** Recent project_msg frames by id (in flight or done), so a replayed frame is answered, not delivered twice. */
   private readonly xpDone = new Map<string, Promise<Record<string, unknown>>>();
+  /** remote_worker / remote_worker_op frames by id (in flight or done): a replayed frame is answered, never run twice. */
+  private readonly rwDone = new Map<string, Promise<{ ok: boolean; data?: unknown; error?: string }>>();
+  /** Manager session id -> runners casa asked to start a worker for it (start_worker {machine}): their spawn may name it as parent. */
+  private readonly remoteParents = new Map<string, Set<string>>();
+  /** remote_team items for a manager whose runner is offline, delivered at its next hello. */
+  private readonly remoteTeamHeld = new Map<string, any[]>();
   /** Top managers whose latest input is another project's message: that turn's "finished" pushes nothing. */
   private readonly xpQuiet = new Set<string>();
   /** Top managers whose reply was pushed this turn: their "finished" push is not sent too. */
@@ -1280,7 +1288,9 @@ export class ClaudeHub {
       /** casa's own packet (src/wol.ts sendWakeDirect); absent or null = off (CASA_CLAUDE_WAKE_DIRECT=0, tests). */
       wakeDirect?: ((a: WakePacket) => Promise<{ sent: unknown[] }>) | null;
       /** casa's own TCP probe of a machine (src/wol.ts probeDirect), the fallback when no relay can probe. */
-      probeDirect?: ((ip: string) => Promise<{ up: boolean; open: number[]; refused: number[] }>) | null; queueTtlMs?: number; queueTickMs?: number },
+      probeDirect?: ((ip: string) => Promise<{ up: boolean; open: number[]; refused: number[] }>) | null; queueTtlMs?: number; queueTickMs?: number;
+      /** start_worker {machine}: the wait for a woken runner (REMOTE_WAKE_WAIT_MS) and its poll. */
+      remoteWaitMs?: number; remotePollMs?: number },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -1527,6 +1537,19 @@ export class ClaudeHub {
         void this.projectMessage(conn, f);
         return;
       }
+      case 'remote_worker':
+      case 'remote_worker_op': {
+        // rworker1: a manager's start_worker {machine}, or message_worker / stop_worker on such a worker.
+        if (!conn.hello) return;
+        void this.remoteWorkerFrame(conn, f);
+        return;
+      }
+      case 'remote_team': {
+        // rworker1: news from workers here whose manager runs on another runner.
+        if (!conn.hello) return;
+        this.remoteTeam(conn, f);
+        return this.ack(conn, f.id);
+      }
       case 'update': {
         // Ephemeral progress of a self_update (runner/src/update.mjs).
         if (!conn.hello) return;
@@ -1611,8 +1634,15 @@ export class ClaudeHub {
       this.linkHandoff(old, this.store.get(sid)!, this.useStore.addHandoff(old.id, 0, old.owner), 'Rotated: the team continues in a fresh manager session');
       return;
     }
-    const parent = owned(f.parent);
-    const root = owned(f.root);
+    // start_worker {machine}: casa asked this runner to start a worker for a manager on another runner.
+    const remote = typeof f.parent === 'string' && this.remoteParents.get(f.parent)?.has(conn.entry.id);
+    const foreign = (id: unknown) => {
+      const r = typeof id === 'string' ? this.store.get(id) : null;
+      if (!r) throw new Error(`session ${String(id).slice(0, 8)} is unknown`);
+      return r;
+    };
+    const parent = remote ? foreign(f.parent) : owned(f.parent);
+    const root = remote ? foreign(f.root) : owned(f.root);
     if (parent.role !== 'manager') throw new Error('the parent is not a manager');
     if (root.id !== (parent.root_id ?? parent.id)) throw new Error('root does not match the parent\'s team');
     const role: TeamRole = f.role === 'manager' || f.role === 'deploy' ? f.role : 'worker';
@@ -1622,7 +1652,7 @@ export class ClaudeHub {
     const account = typeof f.account === 'string' && f.account ? f.account : this.initialAccount(conn.entry.id);
     if (account && !conn.entry.accounts.includes(account)) throw new Error(`account ${account.slice(0, 40)} is not one ${conn.entry.id} is configured for`);
     this.store.create({
-      id: sid, runner: conn.entry.id, account, machine: parent.machine, project: parent.project,
+      id: sid, runner: conn.entry.id, account, machine: remote ? (conn.hello?.machine ?? conn.entry.id) : parent.machine, project: parent.project,
       cwd: String(f.cwd ?? parent.cwd).slice(0, 1000), title: String(f.title ?? 'Worker').slice(0, 120), status: 'starting',
       mode: 'bypassPermissions', model: f.model ? String(f.model).slice(0, 80) : null, owner: parent.owner,
       created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
@@ -1791,6 +1821,7 @@ export class ClaudeHub {
     conn.ws.send(JSON.stringify({ type: 'welcome', features: FEATURES }));
     // Messages held while it was away, in order, through the same path as a live send.
     this.kickQueue(conn.entry.id);
+    this.flushRemoteTeam(conn.entry.id);
     this.adoptDefaultMode(conn.entry.id, h.live ?? []).catch((e) => this.deps.log(`claude: default mode not applied on ${conn.entry.id}: ${(e as Error).message}`));
     this.deps.log(`claude: runner ${h.runner} (${h.account} on ${h.machine}) connected${h.fault ? ` WITH A PREFLIGHT FAULT ${h.fault.code}` : ''}`);
     this.broadcastOverview();
@@ -2961,6 +2992,146 @@ export class ClaudeHub {
   private devonWrote(row: SessionRow): void {
     const me = `${row.runner}/${row.project}`;
     for (const k of this.xpPairs.keys()) if (k.split('|').includes(me)) this.xpPairs.delete(k);
+  }
+
+
+  // ------------------------------------------------- workers elsewhere ---
+  /**
+   * start_worker {machine} (runner team.mjs "workers elsewhere"): a manager
+   * on one runner starts a worker on another (heavy jobs on the Home PC).
+   * The machine is woken through the same wakeRunner as the Wake button
+   * (sendMagic: casa itself, then each relay) and waited for; the start is
+   * refused, with the reason, when it cannot wake, its runner is too old,
+   * the project is not registered there (the exact add-project call is
+   * given) or it has no account token. Answered with remote_worker_result,
+   * acked after; a replayed frame gets the same answer.
+   */
+  async remoteWorkerFrame(conn: RunnerConn, f: any): Promise<void> {
+    const id = String(f.id ?? '');
+    let r = this.rwDone.get(id);
+    if (!r) {
+      const run = f.type === 'remote_worker' ? this.remoteWorkerStart(conn, f) : this.remoteWorkerOp(conn, f);
+      r = run.then((data) => ({ ok: true, data }), (e: Error) => ({ ok: false, error: e.message }));
+      this.rwDone.set(id, r);
+      if (this.rwDone.size > 200) this.rwDone.delete(this.rwDone.keys().next().value!);
+    }
+    const res = await r;
+    const now = this.runners.get(conn.entry.id);
+    if (now?.ws.readyState === 1) now.ws.send(JSON.stringify({ type: 'remote_worker_result', id, ...res }));
+    if (now) this.ack(now, id);
+  }
+
+  /** A runner id or machine name ("homepc", "Home PC") -> the configured runner id. */
+  private runnerByName(name: string): string | null {
+    const want = name.trim().toLowerCase();
+    if (!want) return null;
+    const byId = this.entries.find((e) => e.id.toLowerCase() === want);
+    if (byId) return byId.id;
+    const byMachine = this.entries.find((e) => (this.machineName(e.id) ?? '').toLowerCase() === want);
+    return byMachine?.id ?? null;
+  }
+
+  /**
+   * The runner is connected, woken if it was not (the Wake button's path)
+   * and waited for. Throws the reason it is not: no wake entry, the wake
+   * could not be sent (each relay's reason), or it did not come up in time.
+   */
+  async ensureRunnerUp(runnerId: string, by: string): Promise<{ woke: boolean; ms: number }> {
+    const t0 = Date.now();
+    if (this.online(runnerId)) return { woke: false, ms: 0 };
+    if (!this.wakeEntry(runnerId)) throw new Error(`${runnerId} is offline and casa cannot wake it (no wake entry in CASA_CLAUDE_WAKE): start it by hand, or leave machine out`);
+    const w = await this.wakeRunner(runnerId, by);
+    if (w.already_online) return { woke: false, ms: 0 };
+    const limit = this.deps.remoteWaitMs ?? REMOTE_WAKE_WAIT_MS;
+    const poll = this.deps.remotePollMs ?? 2000;
+    while (!this.online(runnerId)) {
+      const st = this.wakes.get(runnerId);
+      if (st?.state === 'failed') throw new Error(`${runnerId} did not wake: ${st.error ?? 'no runner connected'}`);
+      if (Date.now() - t0 > limit) throw new Error(`${runnerId} did not come up within ${Math.round(limit / 1000)} s of the wake (sent by ${(w.wake?.via ?? []).join(' + ') || 'its relays'}${w.wake?.verified === false ? ', unverified' : ''})`);
+      await new Promise((res) => setTimeout(res, poll));
+    }
+    return { woke: true, ms: Date.now() - t0 };
+  }
+
+  private async remoteWorkerStart(conn: RunnerConn, f: any): Promise<Record<string, unknown>> {
+    const from = this.store.get(String(f.sid ?? ''));
+    if (!from || from.runner !== conn.entry.id || from.role !== 'manager') throw new Error('only a manager can start workers');
+    const want = String(f.machine ?? '').trim();
+    const target = this.runnerByName(want);
+    if (!target) throw new Error(`no machine "${want}": casa's runners are ${this.entries.map((e) => e.id).join(', ')}`);
+    if (target === conn.entry.id) throw new Error(`${target} is this manager's own machine: leave machine out`);
+    const args = f.args && typeof f.args === 'object' ? f.args : {};
+    if (!String(args.task ?? '').trim()) throw new Error('task is required');
+    const audit = (decision: 'allow' | 'deny', reason: string) => this.deps.audit?.log({ user: `${from.project} manager`, role: 'admin', source: 'system', method: 'claude.remote_worker', target, params: { from: from.id, runner: from.runner }, decision, reason: reason.slice(0, 300) });
+    try {
+      const up = await this.ensureRunnerUp(target, `${from.project} manager (start_worker)`);
+      if (up.woke) this.ingest(from, null, Date.now(), { k: 'note', text: `Woke ${this.machineName(target) ?? target} for a worker (${Math.round(up.ms / 1000)} s)` });
+      const tc = this.runners.get(target)!;
+      const h = tc.hello!;
+      if (!(h.features ?? []).includes('rworker1')) throw new Error(`${target}'s runner predates workers for other machines (feature rworker1): update it first (POST /api/v1/claude/runners/${target}/update)`);
+      const proj = (h.projects ?? []).find((p) => p.name.trim().toLowerCase() === from.project.trim().toLowerCase());
+      if (!proj) throw new Error(`the project "${from.project}" is not registered on ${target}: add it with POST /api/v1/claude/runners/${target}/projects ${JSON.stringify({ name: from.project, path: `<the ${from.project} checkout on ${this.machineName(target) ?? target}>` })} (or the Claude page's Projects -> New project), then start_worker {"again":true}`);
+      const accts = h.accounts?.accounts ?? null;
+      if (accts && !accts.some((a) => tokenStateOf(a) === 'ok')) {
+        throw new Error(`${target} has no usable Claude token (${accts.map((a) => `${a.name}: ${tokenStateOf(a) ?? 'unknown'}`).join(', ') || 'no accounts'}): a login there is Devon's step`);
+      }
+      const set = this.remoteParents.get(from.id) ?? new Set<string>();
+      set.add(target);
+      this.remoteParents.set(from.id, set);
+      const res = await this.request<any>(target, 'start_remote_worker', {
+        project: proj.name,
+        manager: { runner: from.runner, machine: this.machineOf(from), sid: from.id, root: from.root_id ?? from.id, depth: from.depth ?? 0, branch: this.lastBranch(from), scope: from.scope ? JSON.parse(from.scope) : null },
+        args,
+      }, 120_000);
+      audit('allow', `started ${String(res?.sid ?? '').slice(0, 8)}`);
+      return { ...res, machine: target };
+    } catch (e) {
+      audit('deny', (e as Error).message);
+      throw e;
+    }
+  }
+
+  /** The branch a manager's workers merge into, when casa knows it (its row's branch); else the runner's own. */
+  private lastBranch(row: SessionRow): string | null {
+    return row.branch ?? null;
+  }
+
+  private async remoteWorkerOp(conn: RunnerConn, f: any): Promise<unknown> {
+    const mgr = this.store.get(String(f.sid ?? ''));
+    if (!mgr || mgr.runner !== conn.entry.id || mgr.role !== 'manager') throw new Error('only its manager can do that');
+    const w = this.store.get(String(f.worker ?? ''));
+    if (!w || w.parent_id !== mgr.id) throw new Error('not a worker of this manager');
+    const op = String(f.op ?? '');
+    if (op !== 'message' && op !== 'stop') throw new Error(`unknown op ${op}`);
+    // A message to a worker on a machine that went to sleep wakes it (the worker resumes there); a stop does not.
+    if (op === 'message') await this.ensureRunnerUp(w.runner, `${mgr.project} manager (message_worker)`);
+    else if (!this.online(w.runner)) throw new Error(`${w.runner} is offline: the worker is not running there now; stop it when it is back (or it stays stopped by the sleep)`);
+    return this.request(w.runner, 'remote_worker_op', { manager: mgr.id, worker: w.id, op, args: f.args && typeof f.args === 'object' ? f.args : {} }, 60_000);
+  }
+
+  /** remote_team from a worker's runner: to the manager's runner now, or at its next hello. */
+  private remoteTeam(conn: RunnerConn, f: any): void {
+    const to = this.store.get(String(f.to_sid ?? ''));
+    if (!to || to.role !== 'manager') { this.deps.log(`claude: remote_team from ${conn.entry.id} for an unknown manager`); return; }
+    const items = (Array.isArray(f.items) ? f.items : []).filter((i: any) => {
+      const w = this.store.get(String(i?.sid ?? ''));
+      return w && w.runner === conn.entry.id && w.parent_id === to.id;
+    });
+    if (!items.length) return;
+    const frame = { type: 'remote_team', to_sid: to.id, items };
+    const c = this.runners.get(to.runner);
+    if (c?.hello && c.ws.readyState === 1) { c.ws.send(JSON.stringify(frame)); return; }
+    const held = this.remoteTeamHeld.get(to.runner) ?? [];
+    held.push(frame);
+    this.remoteTeamHeld.set(to.runner, held.slice(-200));
+  }
+
+  private flushRemoteTeam(runnerId: string): void {
+    const held = this.remoteTeamHeld.get(runnerId);
+    if (!held?.length) return;
+    this.remoteTeamHeld.delete(runnerId);
+    const c = this.runners.get(runnerId);
+    for (const fr of held) c?.ws.send(JSON.stringify(fr));
   }
 
   /**
