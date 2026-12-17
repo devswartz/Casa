@@ -127,3 +127,11 @@ test('an old reading from the current window is used under 12h, labelled; older 
   // a fresh reading shows no age
   assert.equal(paceAccount(acct('work', 0.55, 84), NOW).age_ms, null);
 });
+
+test('the pace card shows the same weekly % as the account cards: a 98% reading is "98%", not "100%"', () => {
+  const s = paceSummary([acct('stavro', 0.98, 30)], null, NOW, al);
+  assert.ok(s.accounts[0].full); // counts as full for staleness...
+  const html = paceCardHtml({ pace: s }, NOW);
+  assert.match(html, /Stavro <small>98%<\/small>/); // ...but is shown as read
+  assert.doesNotMatch(html, /<small>100%<\/small>/);
+});

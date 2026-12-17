@@ -8,7 +8,9 @@ const left = (t, now) => { const h = Math.max(0, (t - now) / 3_600_000); return 
 function rowHtml(a, now) {
   if (!a.ok) return `<div class="pcrow nod"><span>${esc(cap(a.name))}</span><u></u><b>no data: ${esc(a.why)}</b></div>`;
   const d = a.pace_pct == null ? '–' : `${a.pace_pct}%`;
-  const used = a.full ? '100%' : `${Math.round(a.used * 100)}%`;
+  // The reading itself, rounded like every other 7-day figure (windowView's pct). `full` only decides how
+  // old a reading may be; it must not print 100% for a 97-99% reading.
+  const used = `${Math.round(a.used * 100)}%`;
   return `<div class="pcrow ${a.word === 'ahead' ? 'hot' : a.word === 'behind' ? 'cool' : ''}" title="${esc(cap(a.name))}: used ${Math.round(a.used * 100)}% of its week, should be ~${Math.round(a.expected * 100)}% by now (pace ${d}, 100% = on pace); aims to run dry ${esc(when(a.dry_by))}, resets ${esc(when(a.resets))}">
     <span>${esc(cap(a.name))} <small>${used}</small></span><div class="ptrack"><u style="width:${Math.round((a.width ?? 1) * 100)}%;--p:${Math.round(a.used * 100)}%;--m:${Math.round(a.expected * 100)}%"><i></i></u></div><b><em class="d">${esc(d)}</em> · ${esc(left(a.resets, now))}${a.age_ms != null ? ` <small>(${ago(a.age_ms)} old)</small>` : ''}</b></div>`;
 }
