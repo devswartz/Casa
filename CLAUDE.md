@@ -140,9 +140,12 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 - **Place-alert toggles**: Devon to set.
 - **App Store 1.0.1 build 79 is READY_FOR_SALE** (released); Devon then set the
   app to Removed From Sale on his request (updates still reach existing installs).
-  **1.0.2 build 103** (not 80) is staged, AFTER_APPROVAL; Devon confirmed the App
-  Privacy label 2026-12-09 and authorised submitting it; SUBMITTED 2026-12-09 (reviewSubmission 08f7d26d, WAITING_FOR_REVIEW; runbook:
-  `/home/agent/casa-work-jobs/asc/submit-1.0.2/RUNBOOK.md`).
+  **1.0.2 build 103** is READY_FOR_SALE (released; reviewSubmission 08f7d26d).
+  **1.0.3 build 107** (share extension) submitted (reviewSubmission 24714224,
+  WAITING_FOR_REVIEW).
+- **Heavy work belongs on homepc** (CT105 froze on a Stavro ffmpeg 2026-12-17).
+  Runner memory caps are `memoryCaps` in config.jsonc; wake has fallback relays
+  via `CASA_CLAUDE_WAKE`; `start_worker` accepts `machine:"homepc"`.
 - **Work PC runner offline** (endpoint security killed it; do not work around
   it). When back: update it, resume Product Encyclopedia manager `997ad8f2` and
   workers `c39ea077` / `582bd1a2`, retry its handoff (#1 failed self-check;
