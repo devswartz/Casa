@@ -187,7 +187,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const c = S.crouton;
     if (!c) return '';
     const m = c.summary;
-    const odd = c.items.filter((i) => i.status !== 'new' || i.warnings.length);
+    const fromPhoto = c.items.filter((i) => i.status === 'new' && i.photo_fill?.length);
+    const odd = c.items.filter((i) => i.status !== 'new' || (i.warnings.length && !i.photo_fill?.length));
     const rb = S.rb;
     const by = (f) => rb?.items.find((x) => x.file === f);
     const busy = rb && (rb.progress.running + rb.progress.queued) > 0;
@@ -204,6 +205,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
           <label class="kchk"><input type="checkbox" data-crouton-pick="${esc(i.file)}"${p ? ' checked' : ''}> Use rebuilt</label></div>` : ''}</li>`;
     }).join('') : '';
     return `<div class="kcrouton"><p><b>${m.recipes} recipe${m.recipes === 1 ? '' : 's'}</b>: ${m.new} new, ${m.existing} already in Kitchen${m.duplicate ? `, ${m.duplicate} repeated in the file (skipped)` : ''}${m.failed ? `, ${m.failed} cannot be imported` : ''}. ${m.with_photo} new with a photo.</p>
+      ${fromPhoto.length ? `<div class="kcrouton-photo"><p><b>${fromPhoto.length}</b> ${fromPhoto.length === 1 ? 'has' : 'have'} no recipe text and will be read from ${fromPhoto.length === 1 ? 'its' : 'their'} photo when imported (a picture of the dish is imported as it is and marked “needs a recipe”):</p>
+        <ul>${fromPhoto.map((i) => `<li>${esc(i.title)}: ${esc(i.photo_fill.length === 2 ? 'no text; will read from photo' : `no ${i.photo_fill[0]}; will read ${i.photo_fill[0]} from photo`)}${by(i.file)?.filled?.length ? ` · rebuilt: filled ${esc(by(i.file).filled.join(' and '))} from the photo` : ''}</li>`).join('')}</ul></div>` : ''}
       ${odd.length ? `<details${m.failed ? ' open' : ''}><summary>Details</summary><ul>${odd.map((i) => `<li>${esc(i.title)}: ${esc(i.status === 'failed' ? i.reason : i.status === 'existing' ? 'already in Kitchen' : i.status === 'duplicate' ? 'repeated in the file' : i.warnings.join(' '))}</li>`).join('')}</ul></details>` : ''}
       ${c.rebuild_available && m.new ? `<div class="krow small"><button type="button" class="kbtn" data-crouton-rebuild${busy ? ' disabled' : ''}>${busy ? `Rebuilding ${rb.progress.done + rb.progress.failed} of ${rb.progress.total}…` : rb ? 'Rebuild again' : 'Rebuild all with Claude'}</button>
         <small>Re-reads each recipe from its link, its recipe-page photo, or tidies the Crouton text. Nothing changes until you pick it.</small></div>` : ''}
@@ -228,6 +231,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       <ol>${(r.steps || []).map((x) => `<li>${esc(x.text)}</li>`).join('')}</ol></div>`;
     const img = d.image ? `<p><small>Picture: ${d.image.unsure ? esc(d.image.note) : d.image.type === 'recipe_text' ? 'a photo of the recipe itself (read as text, not kept as the picture)' : 'a photo of the dish (kept as the picture)'}${d.image.confidence !== null ? ` (${Math.round(d.image.confidence * 100)}% sure)` : ''}</small></p>` : '';
     return `<div class="kcmp"><div class="krow small"><b>${esc(d.original.title)}</b><button type="button" class="kbtn ghost" data-crouton-compare-close>Close</button></div>${img}
+      ${d.filled?.length ? `<p><small>Filled from the photo: ${esc(d.filled.join(' and '))}. Text the export already had is kept as it was.</small></p>` : d.missing?.length ? `<p><small>The export has no ${esc(d.missing.join(' or '))}; Rebuild reads ${d.missing.length === 2 ? 'them' : 'it'} from the photo.</small></p>` : ''}
       ${d.rebuild?.flags?.length ? `<p class="kerr">${esc(d.rebuild.flags.join('; '))}</p>` : ''}
       ${(d.warnings || []).map((w) => `<p><small>${esc(w)}</small></p>`).join('')}
       <div class="kcols">${col('Crouton (original)', d.original)}${col(`Rebuilt${d.rebuild?.via ? ' via ' + esc(d.rebuild.via) : ''}`, d.rebuilt)}</div></div>`;
@@ -268,6 +272,15 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       <div class="kchips">${chips}</div>${list}`;
   }
 
+  /** A recipe saved without its text: the reason, and a Retry that reads its picture again. */
+  function needsHtml(r) {
+    if (!(r.tags || []).includes('needs recipe')) return '';
+    const why = /^Needs a recipe: (.*)$/m.exec(r.notes || '')?.[1] || 'it has no ingredients or steps.';
+    const busy = S.reading === r.id;
+    return `<div class="kneeds" role="status"><p class="kerr"><b>Needs a recipe:</b> ${esc(why)}</p>
+      ${r.photo ? `<button type="button" class="kbtn" data-read-photo${busy ? ' disabled' : ''}>${busy ? 'Reading the photo…' : 'Read the photo again'}</button>` : '<small>Add a photo of the recipe, or edit it to type the recipe in.</small>'}</div>`;
+  }
+
   function recipeHtml() {
     if (S.recipeErr) return `<p class="kerr" role="alert">${esc(S.recipeErr)}</p><button type="button" class="kbtn ghost" data-go="kitchen">All recipes</button>`;
     const r = S.recipe;
@@ -293,6 +306,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       ${r.photo ? `<div class="khero"><img src="${photoUrl(r.photo)}" alt=""></div>` : ''}
       <div class="kcard">
         <div class="ktitle"><h3>${esc(r.title)}</h3><button type="button" class="kfav${r.fav ? ' on' : ''}" data-fav aria-pressed="${!!r.fav}" aria-label="${r.fav ? 'Remove from my favourites' : 'Add to my favourites'}">${r.fav ? '★' : '☆'}</button></div>
+        ${needsHtml(r)}
         ${r.description ? `<p class="kdesc">${esc(r.description)}</p>` : ''}
         ${meta.length || src ? `<p class="kmeta">${meta.map(esc).join(' · ')}${meta.length && src ? ' · ' : ''}${src}</p>` : ''}
         ${r.tags?.length ? `<div class="kchips small">${r.tags.map((t) => `<span class="kchip">${esc(t)}</span>`).join('')}</div>` : ''}
@@ -647,6 +661,16 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
         S.shop = d;
         say(`Added to the shopping list: ${d.added} new, ${d.merged} merged with what was there.`);
       } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (t.closest('[data-read-photo]') && r && S.reading !== r.id) {
+      S.reading = r.id; paint();
+      try {
+        const d = await call(`/api/v1/kitchen/recipes/${r.id}/read-photo`, { method: 'POST' });
+        S.recipe = d.recipe; S.recipes = null;
+        say(d.state === 'filled' ? `Read ${d.filled.join(' and ')} from the photo: check the quantities.` : `Could not read it: ${d.reason}`, d.state !== 'filled');
+      } catch (e) { say(e.message, true); }
+      S.reading = null; paint();
       return;
     }
     if (t.closest('[data-delete]') && r) {

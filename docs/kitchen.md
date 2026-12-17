@@ -386,3 +386,29 @@ look right" (`sane`). Commit takes `{choices:{file:'rebuilt'|'original'}, accept
   counts as a dish photo and the preview says it is unsure. The type shows in the
   compare view.
 - Tests use fakes; nothing calls Anthropic.
+
+### Recipes with no text (the recipe is in the photo)
+
+Some Crouton recipes have no ingredients and/or no steps because the recipe is a
+**picture of the recipe** (a page or card). They are never refused for that (only a
+recipe with no text *and* no picture is, "empty … and has no picture"). The preview
+lists them as "no text; will read from photo" (or "no steps; will read steps from
+photo"); `photo_fill` per item, `summary.from_photo`.
+
+- **Import** (`readPhotoRecipe`): classify the picture, then
+  - `recipe_text` → the vision extraction; **only the missing parts** are taken
+    (ingredients and/or steps, plus empty servings/times); text the export had is
+    never overwritten. The title stays; the photo stays as the recipe's picture.
+  - `dish_photo` (or unsure) → imported with what exists, tagged **`needs recipe`**,
+    first line of the notes `Needs a recipe: <reason>`.
+  - Claude/budget/key failure → the same draft with the reason (retryable).
+  Nothing is lost silently; re-import stays idempotent (same title + source key).
+- **Retry**: the recipe page shows the reason and **Read the photo again**
+  (`POST /api/v1/kitchen/recipes/:id/read-photo`): fills only the empty parts, removes
+  the tag and the note line on success; on failure keeps the flag with the newest reason.
+- **Rebuild** applies the same rule to these recipes (and to the ones with no steps):
+  a recipe-text photo fills only the missing parts (`filled` on the item, shown in
+  Compare); a dish photo or no picture fails visibly, since the Claude clean-up would
+  have to invent the missing part. Picking "original" imports it as exported, flagged.
+- Vision answers are cached by picture (`vis:v1:`), so a retry after a budget/key fix
+  costs one call at most.
