@@ -313,6 +313,13 @@ export class Runner {
     this.team = this.c.teams !== false ? this.makeTeam() : null;
     this.makeHygiene();
     this.makeProcGuard();
+    // The manager hold also changes with no session event (archived, resumed, a
+    // restart that finds managers on disk), so look again now and every minute.
+    if (this.o.awake) {
+      this.noteBusy();
+      const t = setInterval(() => this.noteBusy(), 60_000);
+      t.unref?.();
+    }
   }
 
   // --------------------------------------------------- worker processes ---
@@ -744,7 +751,20 @@ export class Runner {
   /** Tells the keep-awake whether any session here is mid-turn. */
   noteBusy() {
     if (!this.o.awake) return;
-    this.o.awake.update([...this.sessions.values()].some((s) => !s.closed && MID_TURN.includes(s.status)));
+    this.o.awake.update([...this.sessions.values()].some((s) => !s.closed && MID_TURN.includes(s.status)), this.managerOpen());
+  }
+
+  /**
+   * A manager (no parent) is open here, or resumable: its team node is not
+   * archived or finished, so a message from Devon would continue it. Only when
+   * config keepAwakeManagers is on. Called on every status change, so cheap.
+   */
+  managerOpen() {
+    if (!this.c.keepAwakeManagers || !this.team) return false;
+    for (const n of this.team.nodes.values()) {
+      if (n.role === 'manager' && !n.parent && !n.retired && !['stopped', 'rotated', 'done', 'failed', 'merged'].includes(n.state)) return true;
+    }
+    return false;
   }
 
   emitFor(sid) {

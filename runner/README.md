@@ -536,6 +536,18 @@ runner's process exits, so a crashed runner never leaves the PC held. Each
 transition is one `keep-awake:` line in the log; `powercfg /requests` shows
 the hold under SYSTEM while it is on. Other platforms do nothing.
 
+Managers (config `keepAwakeManagers`, default `true`; 2026-12-18): the hold is
+also kept, with no 2 min limit, while any manager session (a top session with
+role manager, no parent) is open or resumable on this runner: its team node is
+not archived and not stopped/rotated/done/failed/merged. A sleeping PC made
+the Game Design manager read offline in the Claude page. It is re-checked on
+every status change and each minute, so archiving the last manager starts the
+2 min grace. Exiting the runner (or a crash) still releases it, as above. Set
+`"keepAwakeManagers": false` to hold only mid-turn, as before. The Claude page
+tells the two apart: a machine casa can wake reads "PC asleep" (a message sent
+wakes it); otherwise "Runner offline"; a wake that found the PC up with no
+runner says "Runner not running".
+
 ## Remote update (feature `update1`)
 
 The hello carries `code: {commit, short, branch, date, dirty, dirtyFiles}`

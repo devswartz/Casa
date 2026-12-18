@@ -162,7 +162,57 @@ test('awake: the runner reports busy while a session is mid-turn and idle once i
   link.emit('frame', { type: 'req', rid: 'a', op: 'start', args: { sid: SID, project: 'proj', mode: 'default', content: [{ type: 'text', text: 'hi' }], title: 't' } });
   const t0 = Date.now();
   while (!link.durable.some((f) => f.e?.k === 'status' && f.e.status === 'idle')) { if (Date.now() - t0 > 2000) throw new Error('timeout'); await new Promise((x) => setTimeout(x, 5)); }
-  assert.equal(seen[0], true, 'busy as soon as the session exists (starting)');
+  assert.ok(seen.includes(true), 'busy as soon as the session exists (starting)');
   assert.equal(seen.at(-1), false, 'idle once the turn ended');
   r.sessions.get(SID)?.close();
+});
+
+test('awake: a manager open holds the PC with nothing running; releasing needs the grace; stop releases', () => {
+  const calls = [];
+  const timers = { set: (f) => { calls.push('timer'); return { f }; }, clear: () => calls.push('clear') };
+  const inhibitor = { acquire: () => calls.push('acquire'), release: () => calls.push('release') };
+  const k = new KeepAwake({ inhibitor, log: () => {}, timers });
+  k.update(false, true);
+  assert.deepEqual(calls, ['acquire']);
+  k.update(false, true);
+  assert.deepEqual(calls, ['acquire'], 'steady hold is a no-op');
+  k.update(true, true); k.update(false, true);
+  assert.equal(k.state, 'hold');
+  assert.equal(calls.filter((c) => c === 'acquire').length, 1, 'one hold throughout');
+  k.update(false, false);
+  assert.equal(k.state, 'grace');
+  k.update(false, true);
+  assert.equal(k.state, 'hold', 'a manager reopening cancels the grace');
+  k.stop();
+  assert.equal(calls.at(-1), 'release');
+  assert.equal(k.state, 'idle');
+});
+
+test('awake: the runner holds for an open manager only when keepAwakeManagers is on', () => {
+  const mk = (extra) => {
+    const root = mkdtempSync(join(tmpdir(), 'casa-awake-'));
+    const proj = join(root, 'proj');
+    mkdirSync(proj);
+    const config = parseConfig(JSON.stringify({
+      runner: 'homepc', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/x',
+      secretFile: '/dev/null', tokenFile: '/dev/null', configDir: join(root, 'cfg'), projects: [{ name: 'proj', path: proj }], ...extra,
+    }));
+    const link = Object.assign(new EventEmitter(), { durable: [], sent: [] });
+    link.sendDurable = () => {}; link.send = () => {};
+    const seen = [];
+    const r = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {}, awake: { update: (b, h) => seen.push([b, h]) } });
+    return { r, seen };
+  };
+  for (const [extra, want] of [[{}, true], [{ keepAwakeManagers: false }, false]]) {
+    const { r, seen } = mk(extra);
+    r.team.nodes.set('m1', { sid: 'm1', role: 'manager', parent: null, state: 'working' });
+    r.noteBusy();
+    assert.deepEqual(seen.at(-1), [false, want]);
+    r.team.nodes.get('m1').retired = true;
+    r.noteBusy();
+    assert.deepEqual(seen.at(-1), [false, false], 'archived manager: no hold');
+    r.team.nodes.set('w1', { sid: 'w1', role: 'worker', parent: 'm1', state: 'working' });
+    r.noteBusy();
+    assert.deepEqual(seen.at(-1), [false, false], 'a worker alone never holds');
+  }
 });

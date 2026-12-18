@@ -73,6 +73,8 @@ export function parseConfig(text) {
     // The usage scanner (src/scanner.mjs): on unless turned off. Its offsets
     // persist beside the config file unless scanStateFile says otherwise.
     scan: c.scan !== false,
+    // Hold a Windows PC awake while any manager session is open or resumable (src/awake.mjs). Default on.
+    keepAwakeManagers: c.keepAwakeManagers !== false,
     scanStateFile: c.scanStateFile ? String(c.scanStateFile) : null,
     scanIntervalSec: Number.isFinite(c.scanIntervalSec) && c.scanIntervalSec >= 2 ? c.scanIntervalSec : 15,
     // Manager/worker teams (src/team.mjs). Worktrees live in a runner-owned

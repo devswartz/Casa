@@ -75,6 +75,10 @@
   // The usage scanner: reads every transcript under the Claude config dir and
   // sends per-response usage to casa. Read-only. On unless false.
   "scan": true,
+  // Windows only: keep the PC out of idle sleep while any manager session is
+  // open or resumable here (not only mid-turn), so a manager is never "offline"
+  // because the PC dozed off. Default true; set false to sleep as soon as work ends.
+  "keepAwakeManagers": true,
   // How often to look for new transcript lines, in seconds.
   "scanIntervalSec": 15
   // Offsets persist in scan-state.json beside this file unless

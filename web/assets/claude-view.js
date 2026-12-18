@@ -30,10 +30,10 @@ const STATUS = {
   idle: ['Ready', 'ok'], done: ['Done', 'ok'], error: ['Error', 'bad'], fault: ['Stopped: billing guard', 'bad'],
   lost: ['Session ended', 'idle'],
 };
-export function badge(status, online = true) {
+export function badge(status, online = true, runner = null) {
   const [label, cls] = STATUS[status] || [status, 'idle'];
   // (fault = a billing guard tripped: an API key, the wrong credential, or paid overage)
-  return `<span class="cbadge ${cls}">${esc(label)}</span>${online ? '' : '<span class="cbadge off">Offline</span>'}`;
+  return `<span class="cbadge ${cls}">${esc(label)}</span>${online ? '' : `<span class="cbadge off">${esc(offlineKind(runner).badge)}</span>`}`;
 }
 
 export function ago(ms, now = Date.now()) {
@@ -618,6 +618,20 @@ export function runnerState(r, ov) {
 // --- waking a sleeping machine (Wake-on-LAN, sent by another runner; src/claude.ts wakeRunner) ---
 /** Offline with a wake entry: casa calls it asleep. Wake works only from sleep, so this is the one case the button is offered. */
 export const asleep = (r) => !!r && !r.online && !!r.wake;
+/**
+ * Why a machine is not connected, in plain words (wake1 state on the runner row):
+ *   asleep     offline and casa can wake it: a message sent now wakes it.
+ *   notrunning a wake found the PC awake but its runner not running (needs Devon at the PC).
+ *   offline    anything else: off, or no way to wake it.
+ * `badge` is the short tag, `note` the sentence for the session header; `machine` fills the name.
+ */
+export function offlineKind(r, machine = 'The machine') {
+  if (asleep(r) && r.wake.state === 'failed' && /IS awake|runner is not running/i.test(String(r.wake.error ?? ''))) {
+    return { kind: 'notrunning', badge: 'Runner not running', note: `${machine} is awake but its casa runner is not running. Someone has to sign in on it; a message sent now is queued.` };
+  }
+  if (asleep(r)) return { kind: 'asleep', badge: 'PC asleep', note: `${machine} is asleep. A message sent now wakes it and is delivered when it is back.` };
+  return { kind: 'offline', badge: 'Runner offline', note: `${machine} is offline. The history is here; a message sent now is queued and delivered when it is back.` };
+}
 /** The Wake button's words: progress while waiting, and the retry after a failure. */
 export function wakeLabel(r, now = Date.now()) {
   const w = r?.wake;
@@ -1045,11 +1059,11 @@ export function sessionHeadHtml(s, ov, online) {
   const crew = s.role === 'manager' && !s.parent_id ? (ov?.sessions || []).filter((x) => x.parent_id && x.root_id === s.id).map((x) => (down ? { ...x, runner_offline: true } : x)) : [];
   const line = [idleCrewLine(s, crew) || staleCrewLine(s, crew, machineOf(ov, s.runner, s.machine)) || HEAD_WORD[s.status] || s.status, machineOf(ov, s.runner, s.machine), s.parent_id ? `${s.project} team` : acct ? accountLabel(acct) : ''].filter(Boolean).map(esc).join(' · ');
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}</button>
-      <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ' · <em class="coff">Offline</em>'}</s></span>
+      <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ` · <em class="coff">${esc(offlineKind(runnerOf(ov, s.runner)).badge)}</em>`}</s></span>
       ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>
     ${resumeBannerHtml(s)}
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
-    ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; a message sent now is queued and delivered when it is back.</div>` : ''}`;
+    ${!online ? `<div class="cwarn">${esc(offlineKind(runnerOf(ov, s.runner), machineOf(ov, s.runner, s.machine)).note)}</div>` : ''}`;
 }
 
 export const MAX_IMAGES = 6;

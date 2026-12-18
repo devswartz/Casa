@@ -5,6 +5,9 @@
  * of a chat. While ANY session on this runner is mid-turn (starting, running
  * or waiting on Devon), and for GRACE_MS after the last one stops, the PC
  * must not idle-sleep. Once nothing is working, normal sleep applies again.
+ * 2026-12-18: also held (no grace needed) while a manager session is open or
+ * resumable here (config keepAwakeManagers, default true): a sleeping PC made
+ * Devon's manager there read offline.
  *
  * KeepAwake is the state machine (idle -> busy -> grace -> idle); it is told
  * `update(busy)` whenever a session's status changes and drives an
@@ -37,12 +40,17 @@ export class KeepAwake {
     this.timer = null;
   }
 
-  /** `busy`: some session on this runner is mid-turn right now. */
-  update(busy) {
+  /**
+   * `busy`: some session on this runner is mid-turn right now.
+   * `hold`: a manager session is open or resumable here (keepAwakeManagers):
+   * the PC stays held with nothing running, so a sleeping PC never makes the
+   * manager read "offline". The 2 min grace follows the last of either.
+   */
+  update(busy, hold = false) {
     if (busy) {
       if (this.state === 'busy') return;
-      if (this.state === 'grace') {
-        this.timers.clear(this.timer);
+      if (this.state === 'grace' || this.state === 'hold') {
+        if (this.timer) this.timers.clear(this.timer);
         this.timer = null;
         this.state = 'busy';
         this.log('keep-awake: working again; still holding the PC awake');
@@ -53,7 +61,17 @@ export class KeepAwake {
       this.log('keep-awake: a session is working; holding the PC awake (idle sleep blocked, display may sleep)');
       return;
     }
-    if (this.state !== 'busy') return;
+    if (hold) {
+      if (this.state === 'hold') return;
+      const fresh = this.state === 'idle';
+      if (this.timer) this.timers.clear(this.timer);
+      this.timer = null;
+      this.state = 'hold';
+      if (fresh) { try { this.inhibitor.acquire(); } catch (e) { this.log(`keep-awake: FAILED to hold the PC awake: ${e?.message ?? e}`); } }
+      this.log('keep-awake: a manager session is open; holding the PC awake so it stays reachable (idle sleep blocked, display may sleep)');
+      return;
+    }
+    if (this.state !== 'busy' && this.state !== 'hold') return;
     this.state = 'grace';
     this.timer = this.timers.set(() => this.expire(), this.graceMs);
     this.log(`keep-awake: nothing working; normal sleep resumes in ${Math.round(this.graceMs / 1000)} s unless work starts again`);

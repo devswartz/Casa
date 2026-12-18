@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   LIVE_MS, askHtml, badge, bucketOf, buildLog, composerHtml, diffHtml, diffLines, extComposer, extHeadHtml, extState,
   extViewState, homeVerdict, listHtml, logHtml, machineName, md, mediaHtml, mergeSessions, newHtml, runnerState,
-  attachVerdict, isHeic, limitNote, sessionHeadHtml, usageLine, whenLabel,
+  attachVerdict, isHeic, offlineKind, limitNote, sessionHeadHtml, usageLine, whenLabel,
 } from '../web/assets/claude-view.js';
 
 const ev = (list) => list.map((e, i) => ({ seq: i + 1, ts: 0, e }));
@@ -327,7 +327,7 @@ test('the fault and offline states are loud, and the composer stands down', () =
   const head = sessionHeadHtml(s, { runners: [] }, false);
   assert.match(head, /Stopped by the billing guard/);
   assert.match(head, /is offline/);
-  assert.match(badge('fault', false), /billing guard.*Offline/);
+  assert.match(badge('fault', false), /billing guard.*Runner offline/);
   assert.match(composerHtml({ online: false, status: 'idle' }), /disabled/);
   assert.match(composerHtml({ online: true, status: 'running' }), /data-stop/);
   const slash = composerHtml({ online: true, status: 'idle', commands: [{ name: 'review', description: 'Review' }, { name: 'compact', description: 'c' }], slash: 'rev' });
@@ -418,4 +418,20 @@ test('homeVerdict: a session fault clears once the session is archived, handed o
   assert.equal(homeVerdict({ runners: [R], sessions: [{ ...f, rotated_to: 'x' }] }), null);
   assert.equal(homeVerdict({ runners: [R], sessions: [f, { ...f, id: 'b', status: 'idle', created_at: 2 }] }), null);
   assert.deepEqual(homeVerdict({ runners: [R], sessions: [f, { ...f, id: 'b', status: 'idle', created_at: 0 }] }), ['bad', '1 billing-guard fault']);
+});
+
+test('an offline manager says "PC asleep" when casa can wake it, "Runner offline" when not', () => {
+  const m = { id: 'm', runner: 'homepc', project: 'Game Design', machine: 'HOMEPC', title: 'Game Design', status: 'idle', role: 'manager', mode: 'default' };
+  const run = (extra) => ({ runners: [{ id: 'homepc', name: 'Home PC', online: false, ...extra }] });
+  const asleepHead = sessionHeadHtml(m, run({ wake: { state: null, ready: true } }), false);
+  assert.match(asleepHead, /PC asleep/);
+  assert.match(asleepHead, /wakes it/);
+  assert.doesNotMatch(asleepHead, /Runner offline/);
+  const deadHead = sessionHeadHtml(m, run({}), false);
+  assert.match(deadHead, /Runner offline/);
+  assert.doesNotMatch(deadHead, /PC asleep/);
+  const awake = offlineKind(run({ wake: { state: 'failed', error: 'x did not wake: it IS awake: its casa runner is not running' } }).runners[0]);
+  assert.equal(awake.kind, 'notrunning');
+  assert.equal(offlineKind(null).kind, 'offline');
+  assert.match(badge('idle', false, run({ wake: { state: 'waiting' } }).runners[0]), /PC asleep/);
 });

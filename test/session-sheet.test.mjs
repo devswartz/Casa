@@ -20,7 +20,7 @@ test('the header is slim: back, title, one status line, ⋯. No selects, tokens 
   assert.doesNotMatch(h, /<select|data-handoff|data-archive|cusage|in · /);
   assert.match(sessionHeadHtml({ ...MGR, status: 'waiting' }, OV, true), /cst wait/, 'amber = needs you');
   assert.match(sessionHeadHtml({ ...MGR, status: 'fault', fault: 'x' }, OV, true), /cst bad[\s\S]*Stopped by the billing guard/, 'a fault stays loud');
-  assert.match(sessionHeadHtml(MGR, OV, false), /Offline[\s\S]*is offline/);
+  assert.match(sessionHeadHtml(MGR, OV, false), /Runner offline[\s\S]*is offline/);
 });
 
 test('the sheet holds model, permissions, ask-before-deploy, context, Hand off, Move machine and Archive', () => {
