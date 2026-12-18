@@ -31,10 +31,10 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=110';
-import { svg } from './icons.js?v=110';
-import { createReceipts } from './receipts-view.js?v=110';
-import { openLightbox } from './kitchen-lightbox.js?v=110';
+import { esc } from './parts.js?v=111';
+import { svg } from './icons.js?v=111';
+import { createReceipts } from './receipts-view.js?v=111';
+import { openLightbox } from './kitchen-lightbox.js?v=111';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -130,6 +130,14 @@ function art(r, cls = 'kc-art') {
     ? `<span class="${cls}"><img src="${photoUrl(r.photo)}" alt="" loading="lazy" decoding="async"></span>`
     : `<span class="${cls} none" style="--h:${hue(r.title)}"><b>${letter}</b></span>`;
 }
+
+/** Open rows of one item (same catalogue item, or same name) on several store lists: one group each, in order. */
+export function groupOpen(open) {
+    const mergeKey = (i) => (i.item_id ? `i${i.item_id}` : `n${String(i.name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`);
+    const by = new Map();
+    for (const i of open) { const k = mergeKey(i); (by.get(k) || by.set(k, []).get(k)).push(i); }
+    return [...by.values()];
+  }
 
 /** 1234 → "$12.34". */
 export const money = (c) => (c === null || c === undefined || !Number.isFinite(Number(c)) ? '' : `$${(Number(c) / 100).toFixed(2)}`);
@@ -437,12 +445,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const old = i.price_age_days !== null && i.price_age_days !== undefined && i.price_age_days > 60 ? `price ${i.price_age_days} d old` : '';
     const priced = i.checked ? '' : [S.store ? '' : i.store_name, i.product_label, i.est_price ? `≈ ${i.est_price}` : '', i.unit_price, old].filter(Boolean).map(esc).join(' · ');
     const named = i.item_name && nameKeyish(i.item_name) !== nameKeyish(i.name) ? ` <small>(${esc(i.item_name)})</small>` : '';
-    const edit = S.editItem === i.id ? `<form class="kitem-edit" data-item-edit="${i.id}">
-        <label class="kfield grow"><span>Item</span><input name="name" value="${esc(i.name)}" required></label>
-        <div class="krow"><label class="kfield"><span>Qty</span><input name="qty" type="number" step="any" min="0" inputmode="decimal" value="${esc(i.qty ?? '')}"></label>
-        <label class="kfield"><span>Unit</span><input name="unit" value="${esc(i.unit ?? '')}"></label>
-        <label class="kfield"><span>Aisle</span><select name="category">${cats.map((c) => `<option${c === i.category ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
-        <div class="krow end"><button type="button" class="kbtn bad" data-item-del="${i.id}">Remove</button><button type="submit" class="kbtn pri">Save</button></div></form>${shopExtras(i)}` : '';
+    const edit = editHtml(i, cats);
     return `<li class="kitem${i.checked ? ' done' : ''}">
       <button type="button" class="kcheck" data-check="${i.id}" aria-pressed="${i.checked}" aria-label="${i.checked ? 'Put back' : 'Got it'}: ${esc(i.name)}">${i.checked ? svg('check') : ''}</button>
       <button type="button" class="kitem-t" data-item="${i.id}"><span>${a ? `<b>${esc(a)}</b> ` : ''}${esc(i.name)}${named}${i.note ? ` <small>(${esc(i.note)})</small>` : ''}</span>${from}${priced ? `<small class="kprice">${priced}</small>` : ''}</button>
@@ -452,6 +455,31 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
 
   const nameKeyish = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const storeOpts = (sel) => (S.shop?.stores || []).map((s) => `<option value="${s.id}"${String(sel) === String(s.id) ? ' selected' : ''}>${esc(s.name)}</option>`).join('');
+
+  function editHtml(i, cats) {
+    return S.editItem === i.id ? `<form class="kitem-edit" data-item-edit="${i.id}">
+        <label class="kfield grow"><span>Item</span><input name="name" value="${esc(i.name)}" required></label>
+        <div class="krow"><label class="kfield"><span>Qty</span><input name="qty" type="number" step="any" min="0" inputmode="decimal" value="${esc(i.qty ?? '')}"></label>
+        <label class="kfield"><span>Unit</span><input name="unit" value="${esc(i.unit ?? '')}"></label>
+        <label class="kfield"><span>Aisle</span><select name="category">${cats.map((c) => `<option${c === i.category ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+        <div class="krow end"><button type="button" class="kbtn bad" data-item-del="${i.id}">Remove</button><button type="submit" class="kbtn pri">Save</button></div></form>${shopExtras(i)}` : '';
+  }
+
+  /** Open entries of one item on several store lists, as one row for the All view (null = not a merge). */
+  /** All view: one row for an item on several store lists. Each store chip ticks / opens its own entry. */
+  function mergedHtml(g, cats) {
+    const first = g[0];
+    const a = amount(first.qty, null, first.unit);
+    const same = g.every((o) => o.qty === first.qty && o.unit === first.unit);
+    const chips = g.map((o) => {
+      const where = esc(o.store_name || 'Anywhere');
+      const q = !same && amount(o.qty, null, o.unit) ? ` <b>${esc(amount(o.qty, null, o.unit))}</b>` : '';
+      return `<span class="kmchip"><button type="button" class="kcheck" data-check="${o.id}" aria-pressed="false" aria-label="Got it at ${where}: ${esc(o.name)}"></button><button type="button" class="kmstore" data-item="${o.id}">${where}${q}</button></span>`;
+    }).join('');
+    return `<li class="kitem kmerged"><div class="kmbody"><button type="button" class="kitem-t" data-item="${first.id}"><span>${same && a ? `<b>${esc(a)}</b> ` : ''}${esc(first.name)}${first.note ? ` <small>(${esc(first.note)})</small>` : ''}</span></button>
+      <div class="kmchips">${chips}</div></div>${g.some(needsMatch) ? '<span class="ktag ask" title="Not matched to a catalogue item yet">check</span>' : ''}</li>${g.map((o) => editHtml(o, cats)).join('')}`;
+  }
+
 
   /** Under a row: move it to another store's list, or put it on another one too (one tap each). */
   function storeMoves(i) {
@@ -553,9 +581,11 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const open = S.shop.items.filter((i) => !i.checked && inStore(i));
     const done = S.shop.items.filter((i) => i.checked);
     const asks = S.shop.items.filter(needsMatch);
-    const groups = cats.map((c) => [c, open.filter((i) => i.category === c)]).filter(([, l]) => l.length);
+    // All view: an item on several store lists is ONE row (each store's entry stays its own, ticked on its chip).
+    const rows = S.store ? open.map((i) => [i]) : groupOpen(open);
+    const groups = cats.map((c) => [c, rows.filter((g) => g[0].category === c)]).filter(([, l]) => l.length);
     return `${add}${mirrorHtml()}${matchHtml(asks)}${storesHtml(open)}
-      ${open.length ? groups.map(([c, l]) => `<h4 class="kaisle">${esc(c)}</h4><ul class="klist kcard">${l.map((i) => itemHtml(i, cats)).join('')}</ul>`).join('')
+      ${open.length ? groups.map(([c, l]) => `<h4 class="kaisle">${esc(c)}</h4><ul class="klist kcard">${l.map((g) => (g.length > 1 ? mergedHtml(g, cats) : itemHtml(g[0], cats))).join('')}</ul>`).join('')
         : `<p class="empty">${S.store ? 'Nothing on the list for this store.' : 'The list is empty.'}</p>`}
       ${done.length ? `<div class="kdone-h"><h4 class="kaisle">In the cart (${done.length})</h4><button type="button" class="klink" data-clear>Clear</button></div>
         <ul class="klist kcard dim">${done.map((i) => itemHtml(i, cats)).join('')}</ul>` : ''}`;

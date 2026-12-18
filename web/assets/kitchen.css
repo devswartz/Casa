@@ -297,3 +297,9 @@
 .klight-bar{position:absolute;bottom:max(18px,env(safe-area-inset-bottom));left:0;right:0;display:flex;justify-content:center;gap:18px;pointer-events:none}
 .klight-bar button{position:static;pointer-events:auto;font-size:24px}
 .klight-bar button:disabled{opacity:.4}
+#view-kitchen .kmerged{flex-wrap:wrap}
+#view-kitchen .kmbody{flex:1;min-width:0;padding-left:12px}
+#view-kitchen .kmchips{display:flex;flex-wrap:wrap;gap:6px;padding:0 4px 8px}
+#view-kitchen .kmchip{display:inline-flex;align-items:center;gap:2px;border:.75px solid rgba(255,255,255,.14);border-radius:999px;padding-right:10px}
+#view-kitchen .kmstore{min-height:40px;font-size:13.5px;color:var(--ink-2)}
+#view-kitchen .kmstore b{color:var(--k-acc);font-weight:650}

@@ -517,15 +517,32 @@ test('web: quantities, units, editor lines, week start', () => {
 test('web: wiring (More link, view, stylesheet, cache version)', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/kitchen-view\.js\?v=110'\)/);
+  assert.match(app, /import\('\.\/kitchen-view\.js\?v=111'\)/);
   assert.match(app, /\['kitchen', 'Kitchen', 'restaurant'\]/, 'Kitchen is a primary tab');
   assert.match(app, /\['lab', 'Lab', 'monitoring', 'metrics'/, 'Lab lives under More');
   assert.match(app, /S\.me\.kitchen === true/);
   assert.match(html, /<section id="view-kitchen" class="view panelui">/);
-  assert.match(html, /kitchen\.css\?v=110/);
+  assert.match(html, /kitchen\.css\?v=111/);
   assert.doesNotMatch(html, /\?v=9[234]\b/);
   const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
-  assert.match(kv, /kitchen-lightbox\.js\?v=110/);
+  assert.match(kv, /kitchen-lightbox\.js\?v=111/);
   assert.match(kv, /class="khero" data-zoom/);
   assert.match(readFileSync(new URL('../web/assets/kitchen.css', import.meta.url), 'utf8'), /\.klight\{[^}]*touch-action:none/);
+});
+
+test('web: All view shows an item on several store lists once (groupOpen), each entry stays its own', async () => {
+  const { groupOpen } = await import('../web/assets/kitchen-view.js');
+  const rows = [
+    { id: 1, name: 'Milk', item_id: 7, store_id: 1, store_name: 'Walmart' },
+    { id: 2, name: 'eggs', item_id: null, store_id: null },
+    { id: 3, name: 'milk', item_id: 7, store_id: 2, store_name: 'Costco' },
+    { id: 4, name: 'Eggs!', item_id: null, store_id: 2 },
+    { id: 5, name: 'bread', item_id: null, store_id: null },
+  ];
+  const g = groupOpen(rows);
+  assert.deepEqual(g.map((x) => x.map((r) => r.id)), [[1, 3], [2, 4], [5]], 'merged by item, else by name; order kept; no entry lost');
+  assert.equal(g.flat().length, rows.length);
+  const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
+  assert.match(kv, /S\.store \? open\.map\(\(i\) => \[i\]\) : groupOpen\(open\)/, 'a store tab never merges');
+  assert.match(kv, /class="kcheck" data-check="\$\{o\.id\}"/, 'each store chip ticks its own entry');
 });
