@@ -33,7 +33,11 @@ export interface Attempt { step: Step; label: string; error: string }
 /** A page rendered by a real browser. Throws a KitchenError with the reason. */
 export type BrowserFetch = (url: URL) => Promise<{ html: string; finalUrl: string }>;
 /** Public words of a social post or video (caption, description, transcript). Throws a KitchenError with the reason. */
-export interface SocialText { text: string; title: string | null; image_url: string | null }
+export interface SocialText {
+  text: string; title: string | null; image_url: string | null;
+  /** The post's canonical address when the reader resolved one (a Facebook share link → /reel/<id>/); kept as the source. */
+  url?: string;
+}
 export type SocialReader = (url: URL) => Promise<SocialText>;
 
 export interface LinkDeps {
@@ -45,6 +49,8 @@ export interface LinkDeps {
   post?: SocialReader;
   /** c) yt-dlp (description + captions); null = not set up. */
   video?: SocialReader | null;
+  /** Deadline for one Claude read (LLM_DEADLINE_MS). */
+  llmTimeoutMs?: number;
 }
 
 export type Via = ImportResult['via'] | 'claude-browser' | 'claude-post' | 'claude-video' | 'claude-text';
@@ -104,6 +110,105 @@ export function youtubeDescription(html: string): string | null {
   try { return (JSON.parse(`"${m[1]}"`) as string).trim() || null; } catch { return null; }
 }
 
+/* ------------------------------------------------------------ Facebook */
+
+/** The hosts a Facebook link may move between while it resolves (never anywhere else). */
+const isFacebookHost = (h: string) => /(^|\.)(facebook\.com|fb\.watch|fb\.com)$/i.test(h);
+
+/** The reel/video id in a Facebook address, if it carries one. */
+export function facebookVideoId(u: URL): string | null {
+  const m = /\/(?:reel|reels|videos(?:\/[^/]+)?)\/(\d{6,})/.exec(u.pathname) ?? /^\/watch\/?$/.exec(u.pathname);
+  if (m && m[1]) return m[1];
+  const v = u.searchParams.get('v');
+  return m && v && /^\d{6,}$/.test(v) ? v : null;
+}
+
+/** The short canonical address of a Facebook reel/video (tracking parameters dropped), else the link itself. */
+export function canonicalFacebookUrl(u: URL): string {
+  const id = facebookVideoId(u);
+  return id ? `https://www.facebook.com/reel/${id}/` : u.toString();
+}
+
+/**
+ * Facebook's "Redirecting..." page (what /share/v/… and fb.watch answer a reader
+ * that does not run JavaScript): the target from its meta refresh or location.replace.
+ */
+export function facebookRedirectTarget(html: string, base: string): string | null {
+  if (html.length > 20_000) return null;
+  const meta = /<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["']\s*\d+\s*;\s*url=([^"']+)["']/i.exec(html);
+  const js = /location\.replace\(\s*"((?:[^"\\]|\\.)*)"\s*\)/.exec(html);
+  let target: string | null = meta ? decodeEntities(meta[1]!) : null;
+  if (!target && js) { try { target = JSON.parse(`"${js[1]}"`) as string; } catch { target = null; } }
+  if (!target) return null;
+  try {
+    const t = new URL(target, base);
+    return /^https?:$/.test(t.protocol) && isFacebookHost(t.hostname) ? t.toString() : null;
+  } catch { return null; }
+}
+
+/** og:title is "11M views · 227K reactions | <caption> | <page name>": keep the caption. */
+export function facebookTitle(t: string): string {
+  const parts = t.split(/\s+\|\s+/);
+  if (parts.length >= 2 && /\b(views?|reactions?|likes?|comments?|shares?)\b/i.test(parts[0]!)) parts.shift();
+  if (parts.length >= 2) parts.pop();
+  return parts.join(' | ').trim();
+}
+
+const capKey = (t: string) => t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/**
+ * The post's full caption from the page's embedded JSON ("message":{"text"},
+ * "savable_description":{"text"}). The page also carries the captions of other
+ * reels it recommends, so only a caption that starts like this post's own
+ * og:description / title (`anchor`) is taken; with no anchor nothing is.
+ */
+export function facebookJsonCaption(html: string, anchor: string | null): string | null {
+  const want = anchor ? capKey(anchor.replace(/(\.\.\.|…)\s*$/, '')).slice(0, 40) : '';
+  if (want.length < 8) return null;
+  let best = '';
+  const re = /"(?:message|savable_description)":\{"text":"((?:[^"\\]|\\.){1,20000})"/g;
+  for (let m = re.exec(html); m; m = re.exec(html)) {
+    let t: string;
+    try { t = (JSON.parse(`"${m[1]}"`) as string).trim(); } catch { continue; }
+    if (capKey(t).startsWith(want) && t.length > best.length) best = t;
+  }
+  return best || null;
+}
+
+/**
+ * A Facebook page as a reader that is not logged in sees it. Facebook answers 400
+ * unless the request carries the Sec-Fetch headers every browser sends when an
+ * address is opened from the address bar, and answers share links with a
+ * JavaScript "Redirecting..." page; both are followed here (Facebook hosts only,
+ * at most 4 hops). Returns the reel page and its canonical address.
+ */
+export async function fetchFacebookPage(url: URL, fetchImpl: FetchLike = fetch): Promise<{ html: string; finalUrl: string }> {
+  let at = url;
+  for (let hop = 0; hop < 5; hop++) {
+    let res: Response;
+    try {
+      res = await fetchImpl(at.toString(), {
+        headers: {
+          'User-Agent': UA, Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5', 'Accept-Language': 'en',
+          'Sec-Fetch-Site': 'none', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (e) { throw new KitchenError(502, `Facebook could not be reached: ${reasonOf(e)}`); }
+    if (!res.ok) throw new KitchenError(502, `Facebook did not show the post (it answered ${res.status}).`);
+    const html = (await res.text()).slice(0, 3_000_000);
+    const here = res.url || at.toString();
+    const next = facebookRedirectTarget(html, here);
+    if (!next) return { html, finalUrl: here };
+    at = new URL(next);
+  }
+  throw new KitchenError(502, 'Facebook kept redirecting the link and never showed the post.');
+}
+
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+const PASTE_HINT = 'Open the post, copy its caption (or the recipe from the comments) and paste that text here instead.';
+
 /**
  * c) The public caption of a post, without a login: TikTok's open oEmbed, YouTube's
  * description from the watch page, otherwise the page's og:/description metadata.
@@ -126,6 +231,7 @@ export function metaSocialReader(fetchImpl: FetchLike = fetch): SocialReader {
       if (text.length < 30) throw new KitchenError(422, `${site} shows no caption long enough to hold a recipe for this post.`);
       return { text, title: null, image_url: typeof o?.thumbnail_url === 'string' ? o.thumbnail_url : null };
     }
+    if (kind === 'facebook') return readFacebook(url, fetchImpl);
     let page: { html: string; finalUrl: string };
     try { page = await fetchPage(url, fetchImpl); } catch (e) {
       throw new KitchenError(statusOf(e), `${site} did not show the post: ${reasonOf(e).replace(/^Could not fetch the page: /, '')}`);
@@ -139,11 +245,35 @@ export function metaSocialReader(fetchImpl: FetchLike = fetch): SocialReader {
     if (!desc || text.length < 30) {
       const login = /login|log in|sign in|accounts\/login/i.test(finalUrl) || /<title>[^<]*(log ?in|sign ?in)/i.test(html);
       throw new KitchenError(422, login
-        ? `${site} asked for a login instead of showing the post, so its caption cannot be read.`
-        : `${site} shows no caption long enough to hold a recipe for this post.`);
+        ? `${site} asked for a login instead of showing the post, so its caption cannot be read. ${PASTE_HINT}`
+        : `${site} shows no caption long enough to hold a recipe for this post. ${PASTE_HINT}`);
     }
     return { text, title, image_url: pageImage(html, finalUrl) };
   };
+}
+
+/** c) A Facebook post/reel: resolve the share link, then the caption from the embedded JSON or og: tags. */
+async function readFacebook(url: URL, fetchImpl: FetchLike): Promise<SocialText> {
+  const { html, finalUrl } = await fetchFacebookPage(url, fetchImpl);
+  const final = new URL(finalUrl);
+  const canonical = canonicalFacebookUrl(final);
+  const login = /\/login|checkpoint/i.test(final.pathname) || /<title>[^<]*(log ?in|sign ?in)/i.test(html);
+  const ogTitle = metaTag(html, 'og:title');
+  const title = ogTitle ? facebookTitle(ogTitle) || null : null;
+  const ogDesc = metaTag(html, 'og:description') ?? metaTag(html, 'description');
+  const candidates = [facebookJsonCaption(html, ogDesc ?? title), ogDesc, title]
+    .filter((t): t is string => !!t);
+  const caption = candidates.sort((a, b) => b.length - a.length)[0] ?? '';
+  // A reel's og: tags usually repeat its title; one short line cannot hold a recipe, so Claude is not asked to make one up.
+  if (caption.length < 30 || (!/\n/.test(caption) && caption.length < 100)) {
+    throw new KitchenError(422, login && !caption
+      ? `Facebook asked for a login instead of showing the post, so casa cannot read it. ${PASTE_HINT}`
+      : caption
+        ? `Facebook shows only a short caption for this post ("${caption.slice(0, 120)}"), not a recipe; the recipe is probably spoken in the video or written in the comments. ${PASTE_HINT}`
+        : `Facebook shows no caption for this post. ${PASTE_HINT}`);
+  }
+  const text = title && !caption.includes(title) ? `${title}\n\n${caption}` : caption;
+  return { text, title, image_url: pageImage(html, finalUrl), url: canonical };
 }
 
 /* ------------------------------------------------------------- yt-dlp */
@@ -267,6 +397,19 @@ export function browserFetcher(spec: string, opts: { run?: RunCmd; fetch?: Fetch
   };
 }
 
+/* ------------------------------------------------------------ deadline */
+
+/** How long one Claude read may take before the request ends with a reason (the page waits a little longer). */
+export const LLM_DEADLINE_MS = 60_000;
+
+/** The recipe reader with a deadline: past it, a 504 in plain words instead of a request that hangs. */
+export function withDeadline(llm: RecipeLlm, ms: number = LLM_DEADLINE_MS): RecipeLlm {
+  return (input) => new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new KitchenError(504, `Claude took longer than ${Math.round(ms / 1000)} seconds to read the recipe, so casa stopped waiting. Try again in a moment.`)), ms);
+    llm(input).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
+
 /* -------------------------------------------------------------- chain */
 
 /** Would a real browser plausibly get what the plain fetch did not? (refused, rate-limited, or a JavaScript-only page) */
@@ -275,10 +418,10 @@ export function browserMayHelp(e: unknown): boolean {
   return /^Could not fetch the page: the site answered (4\d\d|5\d\d)/.test(e.message) || /almost no text/.test(e.message);
 }
 
-async function readSocial(text: SocialText, url: URL, llm: RecipeLlm, what: string): Promise<Draft> {
-  const obj = await llm({ kind: 'text', text: `${what}:\n\n${text.text}`, url: url.toString() });
+async function readSocial(text: SocialText, url: URL, llm: RecipeLlm, what: string, ms?: number): Promise<Draft> {
+  const obj = await withDeadline(llm, ms)({ kind: 'text', text: `${what}:\n\n${text.text}`, url: text.url ?? url.toString() });
   try {
-    return draftFromModel(obj, { source_url: url.toString(), source_type: 'url', image_url: text.image_url });
+    return draftFromModel(obj, { source_url: text.url ?? url.toString(), source_type: 'url', image_url: text.image_url });
   } catch (e) {
     if (e instanceof KitchenError && e.status === 422) throw new KitchenError(422, e.message.replace(' on that page', ` in the ${what.toLowerCase()}`));
     throw e;
@@ -299,7 +442,7 @@ export async function importLink(raw: unknown, deps: LinkDeps): Promise<LinkResu
   if (!social) {
     let first: unknown;
     try {
-      const r = await importFromUrl(url.toString(), { llm: deps.llm, fetch: deps.fetch });
+      const r = await importFromUrl(url.toString(), { llm: deps.llm && withDeadline(deps.llm, deps.llmTimeoutMs), fetch: deps.fetch });
       return { ...r, attempts };
     } catch (e) { first = e; failed('page', e); }
     if (!browserMayHelp(first)) return give(first);
@@ -310,7 +453,7 @@ export async function importLink(raw: unknown, deps: LinkDeps): Promise<LinkResu
     try {
       const page = await deps.browser(url);
       if (isBotCheck(page.html)) throw new KitchenError(502, 'The site showed the browser a bot check; casa does not get past those.');
-      const r = await importFromHtml(page.html, page.finalUrl, url, { llm: deps.llm });
+      const r = await importFromHtml(page.html, page.finalUrl, url, { llm: deps.llm && withDeadline(deps.llm, deps.llmTimeoutMs) });
       return { ...r, via: r.via === 'claude' ? 'claude-browser' : r.via, warnings: ['Read in a real browser (the site refused the plain reader).', ...r.warnings], attempts };
     } catch (e) { failed('browser', e); }
     return give(first);
@@ -325,7 +468,7 @@ export async function importLink(raw: unknown, deps: LinkDeps): Promise<LinkResu
   let first: unknown = null;
   try {
     const text = await (deps.post ?? metaSocialReader(deps.fetch))(url);
-    const draft = await readSocial(text, url, deps.llm, `${site} post caption`);
+    const draft = await readSocial(text, url, deps.llm, `${site} post caption`, deps.llmTimeoutMs);
     return { draft, via: 'claude-post', warnings: [`Read by Claude from the ${site} caption: check the amounts (posts often leave some out).`], attempts };
   } catch (e) { first = e; failed('post', e); }
   if (!deps.video) {
@@ -334,7 +477,7 @@ export async function importLink(raw: unknown, deps: LinkDeps): Promise<LinkResu
   }
   try {
     const text = await deps.video(url);
-    const draft = await readSocial(text, url, deps.llm, `${site} video description and captions`);
+    const draft = await readSocial(text, url, deps.llm, `${site} video description and captions`, deps.llmTimeoutMs);
     return { draft, via: 'claude-video', warnings: [`Read by Claude from the ${site} video's description and captions: check the amounts.`], attempts };
   } catch (e) { failed('video', e); }
   return give(first);
@@ -348,8 +491,9 @@ const looksHtml = (s: string) => /<(html|body|div|article|script|p|li)\b/i.test(
  * d) Text a person pasted (the page they could open, a message, a caption).
  * Pasted page source with recipe data is read for free; anything else goes to Claude.
  */
-export async function importFromText(raw: unknown, deps: { llm: RecipeLlm | null; url?: unknown }): Promise<LinkResult> {
-  const src = typeof deps.url === 'string' && deps.url.trim() ? checkUrl(deps.url).toString() : null;
+export async function importFromText(raw: unknown, deps: { llm: RecipeLlm | null; url?: unknown; llmTimeoutMs?: number }): Promise<LinkResult> {
+  const srcUrl = typeof deps.url === 'string' && deps.url.trim() ? checkUrl(deps.url) : null;
+  const src = srcUrl ? (socialKind(srcUrl) === 'facebook' ? canonicalFacebookUrl(srcUrl) : srcUrl.toString()) : null;
   let text = typeof raw === 'string' ? raw.trim() : '';
   if (!text) throw new KitchenError(400, 'Paste the recipe text first.');
   if (looksHtml(text)) {
@@ -363,7 +507,7 @@ export async function importFromText(raw: unknown, deps: { llm: RecipeLlm | null
   }
   if (text.replace(/\s+/g, ' ').length < 40) throw new KitchenError(422, 'That is too little text to hold a recipe: paste the whole recipe (ingredients and steps).');
   if (!deps.llm) throw new KitchenError(503, 'Reading pasted text needs the Claude key (ANTHROPIC_API_KEY), which is not set.');
-  const obj = await deps.llm({ kind: 'text', text: text.slice(0, 40_000), url: src });
+  const obj = await withDeadline(deps.llm, deps.llmTimeoutMs)({ kind: 'text', text: text.slice(0, 40_000), url: src });
   let draft: Draft;
   try {
     draft = draftFromModel(obj, { source_url: src, source_type: 'url' });

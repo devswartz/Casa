@@ -122,6 +122,8 @@ export function mondayOf(iso) {
 const addDays = (iso, n) => { const d = new Date(`${iso}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 const mins = (m) => (!m ? '' : m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}` : `${m} min`);
 const hue = (s) => { let h = 0; for (const c of String(s || '')) h = (h * 31 + c.codePointAt(0)) % 360; return h; };
+/** Seconds an add request may take before the page stops waiting (a link may go through a browser and yt-dlp). */
+export const ADD_DEADLINE_S = { text: 90, photo: 90, link: 150 };
 const photoUrl = (f) => `/api/v1/kitchen/photos/${encodeURIComponent(f)}`;
 
 function art(r, cls = 'kc-art') {
@@ -376,6 +378,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const A = S.add;
     const busy = A.busy ? `<p class="knote" role="status">${esc(A.busy)}</p>` : '';
     const fail = A.err ? `<div class="kerr kadd-fail" role="alert"><p><b>${esc(A.err)}</b></p>
+        ${A.retry ? '<div class="krow small"><button type="button" class="kbtn" data-add-retry>Try again</button></div>' : ''}
         ${A.attempts.length > 1 || (A.attempts.length && A.attempts[0].error !== A.err) ? `<ol class="kattempts">${A.attempts.map((x) => `<li><b>${esc(x.label)}</b>: ${esc(x.error)}</li>`).join('')}</ol>` : ''}
         ${A.manual ? `<p>You can still add it: ${A.link ? `<a href="${esc(A.link)}" target="_blank" rel="noopener noreferrer">open the page</a>, ` : ''}select all of its text and paste it in the box above, or take a screenshot of the recipe and add it as a photo.${A.link ? ' The link is kept as the source.' : ''}</p>` : ''}
       </div>` : '';
@@ -445,7 +448,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const old = i.price_age_days !== null && i.price_age_days !== undefined && i.price_age_days > 60 ? `price ${i.price_age_days} d old` : '';
     const priced = i.checked ? '' : [S.store ? '' : i.store_name, i.product_label, i.est_price ? `≈ ${i.est_price}` : '', i.unit_price, old].filter(Boolean).map(esc).join(' · ');
     const named = i.item_name && nameKeyish(i.item_name) !== nameKeyish(i.name) ? ` <small>(${esc(i.item_name)})</small>` : '';
-    const edit = editHtml(i, cats);
+    const edit = itemEditHtml(i, cats);
     return `<li class="kitem${i.checked ? ' done' : ''}">
       <button type="button" class="kcheck" data-check="${i.id}" aria-pressed="${i.checked}" aria-label="${i.checked ? 'Put back' : 'Got it'}: ${esc(i.name)}">${i.checked ? svg('check') : ''}</button>
       <button type="button" class="kitem-t" data-item="${i.id}"><span>${a ? `<b>${esc(a)}</b> ` : ''}${esc(i.name)}${named}${i.note ? ` <small>(${esc(i.note)})</small>` : ''}</span>${from}${priced ? `<small class="kprice">${priced}</small>` : ''}</button>
@@ -456,7 +459,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   const nameKeyish = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const storeOpts = (sel) => (S.shop?.stores || []).map((s) => `<option value="${s.id}"${String(sel) === String(s.id) ? ' selected' : ''}>${esc(s.name)}</option>`).join('');
 
-  function editHtml(i, cats) {
+  /** The inline editor under one shopping-list item (not the recipe editor, editHtml). */
+  function itemEditHtml(i, cats) {
     return S.editItem === i.id ? `<form class="kitem-edit" data-item-edit="${i.id}">
         <label class="kfield grow"><span>Item</span><input name="name" value="${esc(i.name)}" required></label>
         <div class="krow"><label class="kfield"><span>Qty</span><input name="qty" type="number" step="any" min="0" inputmode="decimal" value="${esc(i.qty ?? '')}"></label>
@@ -477,7 +481,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       return `<span class="kmchip"><button type="button" class="kcheck" data-check="${o.id}" aria-pressed="false" aria-label="Got it at ${where}: ${esc(o.name)}"></button><button type="button" class="kmstore" data-item="${o.id}">${where}${q}</button></span>`;
     }).join('');
     return `<li class="kitem kmerged"><div class="kmbody"><button type="button" class="kitem-t" data-item="${first.id}"><span>${same && a ? `<b>${esc(a)}</b> ` : ''}${esc(first.name)}${first.note ? ` <small>(${esc(first.note)})</small>` : ''}</span></button>
-      <div class="kmchips">${chips}</div></div>${g.some(needsMatch) ? '<span class="ktag ask" title="Not matched to a catalogue item yet">check</span>' : ''}</li>${g.map((o) => editHtml(o, cats)).join('')}`;
+      <div class="kmchips">${chips}</div></div>${g.some(needsMatch) ? '<span class="ktag ask" title="Not matched to a catalogue item yet">check</span>' : ''}</li>${g.map((o) => itemEditHtml(o, cats)).join('')}`;
   }
 
 
@@ -621,13 +625,18 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const focus = document.activeElement?.matches?.('[data-q]') ? document.activeElement.selectionStart : null;
     const [, a, b] = S.route.split('/');
     let body;
-    if (a === 'r') body = recipeHtml();
-    else if (a === 'edit') body = editHtml();
-    else if (a === 'add') body = addHtml();
-    else if (a === 'shop') body = shopHtml();
-    else if (a === 'plan') body = planHtml();
-    else if (a === 'receipts') body = RX.html(S.route.split('/'));
-    else body = recipesHtml();
+    try {
+      if (a === 'r') body = recipeHtml();
+      else if (a === 'edit') body = editHtml();
+      else if (a === 'add') body = addHtml();
+      else if (a === 'shop') body = shopHtml();
+      else if (a === 'plan') body = planHtml();
+      else if (a === 'receipts') body = RX.html(S.route.split('/'));
+      else body = recipesHtml();
+    } catch (e) {
+      // Never leave the previous screen (a "Reading…" spinner) up when this one cannot draw.
+      body = `<div class="kerr" role="alert"><p><b>This screen could not be shown: ${esc(String(e?.message || e))}</b></p><div class="krow small"><button type="button" class="kbtn" data-reload>Try again</button></div></div>`;
+    }
     // Keep what is being typed in the add box across a repaint.
     const typed = el().querySelector('[data-add] textarea')?.value ?? '';
     const addTyped = el().querySelector('[data-add-in] textarea')?.value ?? '';
@@ -725,22 +734,33 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     S.add = { busy: null, err: null, attempts: [], manual: false, link: null, lost: false };
     go('kitchen/edit/new');
   }
-  function addFailed(e, link) {
-    S.add = { ...S.add, busy: null, err: e.message, attempts: e.data?.attempts || [], manual: !!e.data?.manual || (!!link && e.status !== 400), link: link || S.add.link };
+  function addFailed(e, link, retry) {
+    S.add = { ...S.add, busy: null, err: e.message, attempts: e.data?.attempts || [], manual: !!e.data?.manual || (!!link && e.status !== 400), link: link || S.add.link, retry: e.status === 400 || e.status === 422 ? null : retry };
     paint();
   }
+  /**
+   * One add request with a deadline (ADD_DEADLINE_S): past it the request is
+   * stopped and the reason shows with Try again, never an endless "Reading…".
+   */
+  async function addCall(path, opts, secs, link, retry) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), secs * 1000);
+    try { toEditor(await call(path, { ...opts, signal: ctl.signal })); } catch (e) {
+      addFailed(ctl.signal.aborted ? Object.assign(new Error(`Reading it took longer than ${secs} seconds, so casa stopped waiting. Try again, or paste the text or add a photo instead.`), { status: 504 }) : e, link, retry);
+    } finally { clearTimeout(t); }
+  }
   async function addLink(url) {
-    S.add = { ...S.add, busy: 'Reading the link… (a page that refuses readers takes a little longer)', err: null, attempts: [], link: url }; paint();
-    try { toEditor(await call('/api/v1/kitchen/import/url', json('POST', { url }))); } catch (e) { addFailed(e, url); }
+    S.add = { ...S.add, busy: 'Reading the link… (a page that refuses readers takes a little longer)', err: null, attempts: [], link: url, retry: null }; paint();
+    await addCall('/api/v1/kitchen/import/url', json('POST', { url }), ADD_DEADLINE_S.link, url, () => addLink(url));
   }
   async function addText(text, url) {
-    S.add = { ...S.add, busy: 'Reading the text…', err: null, attempts: [] }; paint();
-    try { toEditor(await call('/api/v1/kitchen/import/text', json('POST', { text, url: url || undefined }))); } catch (e) { addFailed(e, url); }
+    S.add = { ...S.add, busy: 'Reading the text…', err: null, attempts: [], retry: null }; paint();
+    await addCall('/api/v1/kitchen/import/text', json('POST', { text, url: url || undefined }), ADD_DEADLINE_S.text, url, () => addText(text, url));
   }
   async function addPhoto(file, url) {
-    S.add = { ...S.add, busy: 'Reading the picture…', err: null, attempts: [] }; paint();
+    S.add = { ...S.add, busy: 'Reading the picture…', err: null, attempts: [], retry: null }; paint();
     const q = url ? `?url=${encodeURIComponent(url)}` : '';
-    try { toEditor(await call(`/api/v1/kitchen/import/photo${q}`, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file })); } catch (e) { addFailed(e, url); }
+    await addCall(`/api/v1/kitchen/import/photo${q}`, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file }, ADD_DEADLINE_S.photo, url, () => addPhoto(file, url));
   }
   /** A photo shared through the CasaHub share extension: the app hands it over its `casa` bridge. */
   async function nativePhoto(id, link) {
@@ -788,6 +808,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const g = t.closest('[data-go]');
     if (g) { S.note = null; if (g.dataset.go === 'kitchen/edit/new') { S.draft = { title: '', ingredients: [], steps: [], tags: [] }; S.draftVia = null; S.draftWarn = []; } go(g.dataset.go); return; }
     if (t.closest('[data-reload]')) { route(S.route); return; }
+    if (t.closest('[data-add-retry]') && S.add.retry && !S.add.busy) { void S.add.retry(); return; }
     if (t.closest('[data-crouton-close]')) {
       if (S.crouton) call(`/api/v1/kitchen/import/crouton/${S.crouton.session}`, { method: 'DELETE' }).catch(() => {});
       S.crouton = null; S.croutonResult = null; S.rb = null; S.pick = {}; S.acceptSane = false; S.cmp = null; paint(); return;

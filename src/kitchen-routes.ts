@@ -11,7 +11,7 @@ import { CATEGORIES, Kitchen, KitchenError, cleanRecipe, isIsoDate, mondayOf, pa
 import { fetchImage, importFromPhoto, importFromUrl, rotateStoredPhoto, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
 import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, contentHash, croutonKey, ensureDir, knownRecipes, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
-import { ImportFailed, duplicateReason, findDuplicates, formFields, importFromText, importLink, recipeRows, shareRedirect, suggestTitle, type BrowserFetch, type SocialReader } from './kitchen-add.js';
+import { ImportFailed, duplicateReason, findDuplicates, formFields, importFromText, importLink, recipeRows, shareRedirect, suggestTitle, withDeadline, type BrowserFetch, type SocialReader } from './kitchen-add.js';
 import { mergeMissing } from './kitchen-crouton.js';
 import { registerCatalogRoutes, type CatalogRouteDeps } from './kitchen-catalog-routes.js';
 
@@ -181,7 +181,8 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     sub.post('/api/v1/kitchen/import/photo', { bodyLimit: UPLOAD_MAX }, guard(async (req, reply, p) => {
       const buf = req.body;
       if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'Send the photo as the request body (JPEG, PNG or WebP).' });
-      const out = await importFromPhoto(buf, { llm: deps.llm() });
+      const llm = deps.llm();
+      const out = await importFromPhoto(buf, { llm: llm && withDeadline(llm) });
       // A screenshot of a page that refused the reader keeps its link (?url=).
       const src = typeof req.query?.url === 'string' && /^https?:\/\//i.test(req.query.url) ? req.query.url.slice(0, 2000) : null;
       if (src) { out.draft.source_url = src; out.draft.source_type = 'url'; }

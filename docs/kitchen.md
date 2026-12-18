@@ -149,6 +149,28 @@ import above; tests in `test/kitchen-add.test.mjs` use fakes only.
 | c) The post's caption (Instagram, TikTok, YouTube, Facebook, Threads) | TikTok's public oEmbed, YouTube's description, else the page's `og:description`; Claude reads it (`via: claude-post`) | "Instagram asked for a login instead of showing the post…" / "shows no caption long enough to hold a recipe" |
 | c) The video (yt-dlp) | `yt-dlp --dump-json --skip-download`: title, description and the English caption track as a transcript; Claude reads it (`via: claude-video`) | "Not set up on this server (yt-dlp, CASA_KITCHEN_YTDLP)"; yt-dlp's own error |
 
+**Facebook** (`/share/v/…`, `/reel/…`, `fb.watch`): Facebook answers 400 to a
+request without the `Sec-Fetch-*` headers every browser sends when an address
+is opened, and answers a share link with a JavaScript "Redirecting..." page.
+The caption step sends those headers, follows that redirect (Facebook hosts
+only, at most 4 hops) to `/reel/<id>/`, keeps that canonical address as the
+source, and reads the caption from the page's embedded JSON
+(`"message":{"text"}`; only a caption that starts like the post's own
+`og:description`, because the page also carries the captions of other reels
+it recommends), else `og:description`. Many reels show readers that are
+not logged in only their title ("Making The Creamiest Cheesecake Ever 🤤"); a
+single short line is never sent to Claude to be turned into a recipe. The
+answer then says so and asks for the caption text to be pasted (d). yt-dlp,
+when set up, gets the same title for such a reel and no caption track, so it
+does not help there either.
+
+**Deadlines**: one Claude read may take 60 s (`LLM_DEADLINE_MS`), then the
+request ends with a 504 and a plain reason. The page stops waiting after 90 s
+for text or a photo and 150 s for a link (`ADD_DEADLINE_S`), and shows the
+reason with **Try again** (not offered for "not a recipe" / "too little text").
+If a screen cannot be drawn, it shows that error with Try again instead of
+leaving the previous screen (a "Reading…" spinner) up.
+
 A social link goes c) then c); any other link a) then b). When nothing works
 the answer is the first step's status and reason plus
 `attempts: [{step, label, error}]` and `manual: ["text", "photo"]`; the page
