@@ -19,7 +19,7 @@
 import type Database from 'better-sqlite3';
 import { CATEGORIES, KitchenError, categoryFor, mergeQty, nameKey, parseIngredientLine, type ShoppingItem } from './kitchen.js';
 import type { LineMatcher, PriceSink } from './receipts.js';
-import { formatCents, formatUnitPrice, packFrom, parsePackSize, pickStore, toBase, unitPriceMicro, convertUnitPrice, type PackDim } from './kitchen-pack.js';
+import { formatCents, formatUnitPrice, packFrom, parsePackSize, toBase, unitPriceMicro, convertUnitPrice, type PackDim } from './kitchen-pack.js';
 
 /* ------------------------------------------------------------ pure logic */
 
@@ -87,7 +87,8 @@ export type Resolution =
 /* ---------------------------------------------------------------- types */
 
 export interface Item { id: number; name: string; name_key: string; category: string | null; dimension: PackDim | null; density_g_per_ml: number | null; staple: number; created_by: string; created_at: string }
-export interface Store { id: number; name: string; chain: string; channel: string; location_ref: string | null; active: number; sort: number }
+/** A store is just a name ("Costco", "Walmart"). */
+export interface Store { id: number; name: string; active: number; sort: number }
 export interface Product { id: number; item_id: number; chain: string; label: string; brand: string | null; variant: string | null; size_qty: number | null; size_unit: string | null; pack_count: number; source: string }
 export interface PriceObs { id: number; product_id: number | null; item_id: number; store_id: number | null; price_cents: number; promo: number; unit_price_micro: number | null; unit_dim: PackDim | null; kind: string; source: string; receipt_line_id: number | null; observed_at: string; observed_by: string | null }
 export interface Offer { store_id: number; product_id: number | null; unit_price_micro: number; dim: PackDim; price_cents: number; kind: string; observed_at: string; label: string | null }
@@ -95,10 +96,16 @@ export interface Offer { store_id: number; product_id: number | null; unit_price
 export const PRICE_KINDS = ['paid', 'shelf', 'listed', 'estimate'] as const;
 export const ORIGINS = ['ui', 'recipe', 'plan', 'alexa', 'receipt', 'api'] as const;
 export const CHAINS = ['costco', 'kroger', 'walmart', 'amazon', 'aldi', 'target', 'other'] as const;
-export const CHANNELS = ['in_store', 'pickup', 'delivery', 'ship', 'same_day'] as const;
 
-/** Prices older than this do not choose a store (they still show, with their age). */
+/** Prices older than this give no estimate (they still show, with their age). */
 export const FRESH_DAYS = 180;
+
+/** The chain a store name belongs to, for receipts and products ("Costco Pewaukee" → costco); never asked of a person. */
+export function chainOf(name: string): string {
+  const n = String(name ?? '').toLowerCase();
+  if (/\b(pick ?n ?save|mariano'?s|metro market)\b/.test(n)) return 'kroger';
+  return CHAINS.find((c) => c !== 'other' && new RegExp(`\\b${c}\\b`).test(n)) ?? 'other';
+}
 
 const str = (v: unknown, max = 200): string | null => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
 const idOrNull = (v: unknown): number | null => {
@@ -178,6 +185,10 @@ export class KitchenCatalog {
         confidence REAL, created_at TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS kitchen_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by TEXT, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS kitchen_item_stores (
+        item_id INTEGER NOT NULL, store_id INTEGER NOT NULL,
+        PRIMARY KEY (item_id, store_id)
+      );
     `);
     // Rich detail on each list row (guarded: CREATE TABLE does not touch a live table).
     const have = new Set((db.prepare('PRAGMA table_info(kitchen_shopping)').all() as Array<{ name: string }>).map((c) => c.name));
@@ -188,6 +199,21 @@ export class KitchenCatalog {
     ];
     for (const [col, type] of add) if (!have.has(col)) db.exec(`ALTER TABLE kitchen_shopping ADD COLUMN ${col} ${type}`);
     this.seed();
+    this.simpleStores();
+  }
+
+  /**
+   * Once (2026-12-18): stores became plain names and an item goes where a
+   * person puts it, not where it was cheapest. Every row stays exactly where
+   * it is, now as a person's placement, so nothing moves or is lost. A
+   * store's old chain/channel columns stay in the table, unused.
+   */
+  private simpleStores() {
+    if (this.setting('stores_simple')) return;
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE kitchen_shopping SET store_locked = 1 WHERE store_id IS NOT NULL').run();
+      this.setSetting('stores_simple', this.now(), 'migration');
+    })();
   }
 
   private now() { return new Date(this.clock()).toISOString(); }
@@ -293,6 +319,7 @@ export class KitchenCatalog {
   deleteItem(id: number): boolean {
     return this.db.transaction(() => {
       this.db.prepare("UPDATE kitchen_shopping SET item_id = NULL, product_id = NULL, match_state = NULL, match_info = NULL WHERE item_id = ?").run(id);
+      this.db.prepare('DELETE FROM kitchen_item_stores WHERE item_id = ?').run(id);
       return this.db.prepare('DELETE FROM kitchen_items WHERE id = ?').run(id).changes > 0;
     })();
   }
@@ -309,6 +336,8 @@ export class KitchenCatalog {
       this.db.prepare('UPDATE kitchen_price_obs SET item_id = ? WHERE item_id = ?').run(into, from);
       this.db.prepare('UPDATE OR IGNORE kitchen_product_prefs SET item_id = ? WHERE item_id = ?').run(into, from);
       this.db.prepare('UPDATE kitchen_shopping SET item_id = ? WHERE item_id = ?').run(into, from);
+      this.db.prepare('INSERT OR IGNORE INTO kitchen_item_stores (item_id, store_id) SELECT ?, store_id FROM kitchen_item_stores WHERE item_id = ?').run(into, from);
+      this.db.prepare('DELETE FROM kitchen_item_stores WHERE item_id = ?').run(from);
       this.db.prepare('DELETE FROM kitchen_items WHERE id = ?').run(from);
     })();
     return this.item(into)!;
@@ -407,7 +436,8 @@ export class KitchenCatalog {
    * The receipts PriceSink, through addPrice (kind paid, source receipt), so
    * unit prices are computed and open list rows are placed again. The store
    * is the receipt's when it is a Kitchen store, else the only active Kitchen
-   * store of the receipt's chain, else none.
+   * store of the receipt's chain (by its name: "Costco Pewaukee" is costco),
+   * else none.
    */
   receiptPriceSink(): PriceSink {
     return {
@@ -415,7 +445,7 @@ export class KitchenCatalog {
         const usable = obs.filter((o) => o.item_id != null || o.product_id != null);
         if (!usable.length) return { written: 0, skipped: obs.length ? 'No line is matched to a Kitchen item yet, so no price was recorded.' : null };
         const rc = this.db.prepare('SELECT chain FROM receipts WHERE id = ?').get(receiptId) as { chain: string | null } | undefined;
-        const byChain = rc?.chain ? this.db.prepare('SELECT id FROM kitchen_stores WHERE chain = lower(?) AND active = 1').all(rc.chain) as { id: number }[] : [];
+        const byChain = rc?.chain ? this.storesOfChain(rc.chain) : [];
         const storeFor = (id: number | null) => (id != null && this.store(id) ? id : byChain.length === 1 ? byChain[0]!.id : null);
         let written = 0;
         const failed: string[] = [];
@@ -447,29 +477,43 @@ export class KitchenCatalog {
   /* ----------------------------------------------------------- stores */
 
   stores(all = false): Store[] {
-    return this.db.prepare(`SELECT id, name, chain, channel, location_ref, active, sort FROM kitchen_stores ${all ? '' : 'WHERE active = 1'} ORDER BY sort, lower(name)`).all() as Store[];
+    return this.db.prepare(`SELECT id, name, active, sort FROM kitchen_stores ${all ? '' : 'WHERE active = 1'} ORDER BY sort, lower(name)`).all() as Store[];
   }
 
   store(id: number): Store | null {
-    return (this.db.prepare('SELECT id, name, chain, channel, location_ref, active, sort FROM kitchen_stores WHERE id = ?').get(id) as Store | undefined) ?? null;
+    return (this.db.prepare('SELECT id, name, active, sort FROM kitchen_stores WHERE id = ?').get(id) as Store | undefined) ?? null;
   }
 
-  createStore(b: { name?: unknown; chain?: unknown; channel?: unknown; location_ref?: unknown; sort?: unknown }, user: string): Store {
+  /** Active stores of a receipt's chain: the chain recorded before, or the chain's word in the name. */
+  private storesOfChain(chain: string): Array<{ id: number }> {
+    const c = chain.toLowerCase();
+    return (this.db.prepare('SELECT id, name, chain FROM kitchen_stores WHERE active = 1').all() as Array<{ id: number; name: string; chain: string }>)
+      .filter((s) => s.chain === c || chainOf(s.name) === c).map((s) => ({ id: s.id }));
+  }
+
+  /** A store is a name. Another active store with the same name is refused. */
+  createStore(b: { name?: unknown; sort?: unknown }, user: string): Store {
     const name = str(b.name, 80);
     if (!name) throw new KitchenError(400, 'A store needs a name.');
-    const chain = this.chain(b.chain ?? 'other');
-    const channel = this.channel(b.channel ?? 'in_store');
-    const r = this.db.prepare('INSERT INTO kitchen_stores (name, chain, channel, location_ref, sort, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(name, chain, channel, str(b.location_ref, 80), Number.isInteger(b.sort) ? b.sort : 0, user, this.now());
+    this.sameName(name, null);
+    const r = this.db.prepare('INSERT INTO kitchen_stores (name, chain, channel, sort, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(name, chainOf(name), 'in_store', Number.isInteger(b.sort) ? b.sort : 0, user, this.now());
     return this.store(Number(r.lastInsertRowid))!;
   }
 
-  patchStore(id: number, b: { name?: unknown; chain?: unknown; channel?: unknown; location_ref?: unknown; active?: unknown; sort?: unknown }): Store {
+  private sameName(name: string, id: number | null) {
+    const clash = this.stores().find((s) => s.id !== id && s.name.toLowerCase() === name.toLowerCase());
+    if (clash) throw new KitchenError(409, `${clash.name} is already one of your stores.`);
+  }
+
+  patchStore(id: number, b: { name?: unknown; active?: unknown; sort?: unknown }): Store {
     if (!this.store(id)) throw new KitchenError(404, 'No such store.');
-    if (b.name !== undefined) { const n = str(b.name, 80); if (!n) throw new KitchenError(400, 'A store needs a name.'); this.db.prepare('UPDATE kitchen_stores SET name = ? WHERE id = ?').run(n, id); }
-    if (b.chain !== undefined) this.db.prepare('UPDATE kitchen_stores SET chain = ? WHERE id = ?').run(this.chain(b.chain), id);
-    if (b.channel !== undefined) this.db.prepare('UPDATE kitchen_stores SET channel = ? WHERE id = ?').run(this.channel(b.channel), id);
-    if (b.location_ref !== undefined) this.db.prepare('UPDATE kitchen_stores SET location_ref = ? WHERE id = ?').run(str(b.location_ref, 80), id);
+    if (b.name !== undefined) {
+      const n = str(b.name, 80);
+      if (!n) throw new KitchenError(400, 'A store needs a name.');
+      this.sameName(n, id);
+      this.db.prepare('UPDATE kitchen_stores SET name = ?, chain = ? WHERE id = ?').run(n, chainOf(n), id);
+    }
     if (b.sort !== undefined) this.db.prepare('UPDATE kitchen_stores SET sort = ? WHERE id = ?').run(Number(b.sort) || 0, id);
     if (b.active !== undefined) {
       this.db.prepare('UPDATE kitchen_stores SET active = ? WHERE id = ?').run(b.active ? 1 : 0, id);
@@ -478,7 +522,7 @@ export class KitchenCatalog {
     return this.store(id)!;
   }
 
-  /** Delete a store: its list rows become unassigned (and are placed again), its prices stay without a store. */
+  /** Delete a store: its open items move to Anywhere (none is lost), its prices stay without a store. */
   deleteStore(id: number): boolean {
     return this.db.transaction(() => {
       this.releaseStore(id);
@@ -488,7 +532,8 @@ export class KitchenCatalog {
 
   private releaseStore(id: number) {
     const rows = this.db.prepare('SELECT id FROM kitchen_shopping WHERE store_id = ?').all(id) as Array<{ id: number }>;
-    this.db.prepare('UPDATE kitchen_shopping SET store_id = NULL, store_locked = 0, product_id = NULL, est_price_cents = NULL, price_source = NULL, price_observed_at = NULL WHERE store_id = ?').run(id);
+    this.db.prepare('UPDATE kitchen_shopping SET store_id = NULL, store_locked = 1, product_id = NULL, est_price_cents = NULL, price_source = NULL, price_observed_at = NULL WHERE store_id = ?').run(id);
+    this.db.prepare('DELETE FROM kitchen_item_stores WHERE store_id = ?').run(id);
     for (const r of rows) this.assign(r.id);
   }
 
@@ -498,11 +543,7 @@ export class KitchenCatalog {
     return c;
   }
 
-  private channel(v: unknown): string {
-    const c = String(v ?? '').toLowerCase().trim();
-    if (!(CHANNELS as readonly string[]).includes(c)) throw new KitchenError(400, `channel must be one of: ${CHANNELS.join(', ')}`);
-    return c;
-  }
+
 
   /* --------------------------------------------------------- products */
 
@@ -654,26 +695,24 @@ export class KitchenCatalog {
     return out;
   }
 
-  /* ---------------------------------------------- list rows: placement */
+  /* ---------------------------------------------- list rows: stores */
 
   /**
-   * Place one list row: a locked row keeps its store; otherwise the store
-   * with the best fresh unit price (sticky within 5 %), else unassigned. The
-   * product is the preferred one at that store, else the cheapest offer's.
-   * The estimate is unit price × the row's amount when the units meet, else
-   * one pack.
+   * A row's estimate at its store: the preferred product there, else the
+   * cheapest fresh offer's; unit price × the row's amount when the units
+   * meet, else one pack. Never moves the row: where an item goes is a
+   * person's choice (its usual stores, or move / also add).
    */
   assign(shoppingId: number): void {
     const row = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ?').get(shoppingId) as any;
     if (!row || row.checked) return;
-    if (!row.item_id) {
-      if (!row.store_locked && row.store_id !== null) this.db.prepare('UPDATE kitchen_shopping SET store_id = NULL, product_id = NULL, est_price_cents = NULL, price_source = NULL, price_observed_at = NULL WHERE id = ?').run(shoppingId);
+    if (!row.item_id || row.store_id === null) {
+      this.db.prepare('UPDATE kitchen_shopping SET product_id = ?, est_price_cents = NULL, price_source = NULL, price_observed_at = NULL WHERE id = ?')
+        .run(row.item_id ? this.preferred(row.item_id, null) ?? row.product_id : null, shoppingId);
       return;
     }
-    const offers = this.offers(row.item_id);
-    const storeId = row.store_locked ? row.store_id : pickStore(row.store_id, offers.map((o) => ({ store_id: o.store_id, unit_price_micro: o.unit_price_micro })));
-    const here = offers.filter((o) => o.store_id === storeId);
-    const pref = storeId !== null ? this.preferred(row.item_id, storeId) : this.preferred(row.item_id, null);
+    const here = this.offers(row.item_id).filter((o) => o.store_id === row.store_id);
+    const pref = this.preferred(row.item_id, row.store_id);
     const offer = here.find((o) => o.product_id === pref) ?? [...here].sort((a, b) => a.unit_price_micro - b.unit_price_micro)[0] ?? null;
     const productId = pref ?? offer?.product_id ?? null;
     let est: number | null = null;
@@ -683,11 +722,8 @@ export class KitchenCatalog {
       const inDim = base ? (base.dim === offer.dim ? base.qty : this.crossDim(base.qty, base.dim, offer.dim, it.density_g_per_ml)) : null;
       est = inDim !== null ? Math.max(1, Math.round((offer.unit_price_micro * inDim) / 1_000_000)) : offer.price_cents;
     }
-    this.db.prepare('UPDATE kitchen_shopping SET store_id = ?, product_id = ?, est_price_cents = ?, price_source = ?, price_observed_at = ? WHERE id = ?')
-      .run(storeId, productId, est, offer?.kind ?? null, offer?.observed_at ?? null, shoppingId);
-    if (storeId !== row.store_id && !row.store_locked) {
-      this.event(shoppingId, 'casa', 'api', 'assigned', { from: row.store_id, to: storeId, reason: offers.length ? 'price' : 'no price' });
-    }
+    this.db.prepare('UPDATE kitchen_shopping SET product_id = ?, est_price_cents = ?, price_source = ?, price_observed_at = ? WHERE id = ?')
+      .run(productId, est, offer?.kind ?? null, offer?.observed_at ?? null, shoppingId);
   }
 
   private crossDim(qty: number, from: PackDim, to: PackDim, density: number | null): number | null {
@@ -697,34 +733,117 @@ export class KitchenCatalog {
     return null;
   }
 
-  /** Place every open row of an item again (after a price or preference change). */
+  /** Estimate every open row of an item again (after a price or preference change). */
   reassignItem(itemId: number) {
     for (const r of this.db.prepare('SELECT id FROM kitchen_shopping WHERE item_id = ? AND checked = 0').all(itemId) as Array<{ id: number }>) this.assign(r.id);
   }
 
-  /** Place every open row again. */
+  /** Estimate every open row again. */
   reassignAll() {
     for (const r of this.db.prepare('SELECT id FROM kitchen_shopping WHERE checked = 0').all() as Array<{ id: number }>) this.assign(r.id);
   }
 
+  /** The stores an item usually goes to (active ones, in store order). */
+  itemStores(itemId: number): number[] {
+    const mine = new Set((this.db.prepare('SELECT store_id FROM kitchen_item_stores WHERE item_id = ?').all(itemId) as Array<{ store_id: number }>).map((r) => r.store_id));
+    return this.stores().filter((s) => mine.has(s.id)).map((s) => s.id);
+  }
+
+  /** Set an item's usual stores (none = Anywhere). Rows already on the list do not move. */
+  setItemStores(itemId: number, stores: unknown) {
+    if (!this.item(itemId)) throw new KitchenError(404, 'No such item.');
+    if (!Array.isArray(stores)) throw new KitchenError(400, 'stores must be a list of store ids (empty = Anywhere).');
+    const ids = [...new Set(stores.map((v) => idOrNull(v)).filter((v): v is number => v !== null))];
+    for (const id of ids) if (!this.store(id)) throw new KitchenError(404, 'No such store.');
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM kitchen_item_stores WHERE item_id = ?').run(itemId);
+      const ins = this.db.prepare('INSERT INTO kitchen_item_stores (item_id, store_id) VALUES (?, ?)');
+      for (const id of ids) ins.run(itemId, id);
+    })();
+  }
+
+  /** After a person moves or adds an item: its usual stores are where it now is on the list. */
+  private remember(itemId: number | null) {
+    if (!itemId) return;
+    const at = (this.db.prepare('SELECT DISTINCT store_id FROM kitchen_shopping WHERE item_id = ? AND checked = 0 AND store_id IS NOT NULL').all(itemId) as Array<{ store_id: number }>).map((r) => r.store_id);
+    this.setItemStores(itemId, at);
+  }
+
+  /** The open row of the same thing (same item, or same words when free text) on a store's list (null = Anywhere). */
+  private twin(row: any, storeId: number | null): any | null {
+    const open = this.db.prepare('SELECT * FROM kitchen_shopping WHERE checked = 0 AND id <> ? AND store_id IS ? ORDER BY id').all(row.id, storeId) as any[];
+    return open.find((o) => (row.item_id ? o.item_id === row.item_id : !o.item_id && nameKey(o.name) === nameKey(row.name))) ?? null;
+  }
+
+  private shoppingRow(id: number): any {
+    const row = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ?').get(id) as any;
+    if (!row) throw new KitchenError(404, 'No such list item.');
+    return row;
+  }
+
+  private storeName(id: number | null) { return id === null ? 'Anywhere' : this.store(id)?.name ?? 'that store'; }
+
   /**
-   * Set a row's store by hand (locks it: prices never move it) or give it
-   * back to automatic placement (`store_id: 'auto'`).
+   * A new matched row goes to its item's usual stores: the row itself to the
+   * first, a copy to each other one (each list entry is its own: ticking it
+   * off one list leaves the others). No usual store: Anywhere. A row put on
+   * a list on purpose (or an Anywhere a person chose) stays. Then each lands
+   * in an open row of the same item on that list when the amounts add up.
+   */
+  place(shoppingId: number, user: string) {
+    const row = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ?').get(shoppingId) as any;
+    if (!row || row.checked) return;
+    const ids = [row.id];
+    if (row.item_id && row.store_id === null && !row.store_locked) {
+      const stores = this.itemStores(row.item_id);
+      if (stores.length) {
+        this.db.prepare('UPDATE kitchen_shopping SET store_id = ?, store_locked = 1 WHERE id = ?').run(stores[0], row.id);
+        this.event(row.id, 'casa', row.origin ?? 'api', 'assigned', { to: stores[0], reason: 'usual store' });
+        for (const s of stores.slice(1)) {
+          const id = this.copyRow(row, s);
+          this.event(id, 'casa', row.origin ?? 'api', 'added', { name: row.name, qty: row.qty, unit: row.unit, also: true, from: row.id, store: s });
+          ids.push(id);
+        }
+      }
+    }
+    for (const id of ids) if (!this.foldInto(id, row.item_id, user)) this.assign(id);
+  }
+
+  private copyRow(row: any, storeId: number | null): number {
+    const r = this.db.prepare(`INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources, item_id, product_id, store_id, store_locked, origin, match_state, match_info, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?)`)
+      .run(row.name, row.qty, row.unit, row.note, row.category, row.added_by, row.added_at, row.sources ?? '[]', row.item_id, storeId, row.origin ?? 'ui', row.match_state, row.match_info, this.now());
+    return Number(r.lastInsertRowid);
+  }
+
+  /**
+   * Move a row to another store's list (null = Anywhere). When that list
+   * already has the same thing open, the amounts add up there (or both stay
+   * when the units cannot be added). The item remembers where it now goes.
    */
   setStore(shoppingId: number, store: unknown, user: string) {
-    const row = this.db.prepare('SELECT store_id FROM kitchen_shopping WHERE id = ?').get(shoppingId) as { store_id: number | null } | undefined;
-    if (!row) throw new KitchenError(404, 'No such list item.');
-    if (store === 'auto') {
-      this.db.prepare('UPDATE kitchen_shopping SET store_locked = 0 WHERE id = ?').run(shoppingId);
-      this.event(shoppingId, user, 'ui', 'assigned', { to: 'auto' });
-      this.assign(shoppingId);
-      return;
-    }
-    const id = idOrNull(store);
+    const row = this.shoppingRow(shoppingId);
+    const id = store === 'auto' ? null : idOrNull(store);
     if (id !== null && !this.store(id)) throw new KitchenError(404, 'No such store.');
+    if (id === row.store_id) return;
     this.db.prepare('UPDATE kitchen_shopping SET store_id = ?, store_locked = 1, updated_at = ? WHERE id = ?').run(id, this.now(), shoppingId);
-    this.event(shoppingId, user, 'ui', 'assigned', { from: row.store_id, to: id, locked: true });
-    this.assign(shoppingId);
+    this.event(shoppingId, user, 'ui', 'assigned', { from: row.store_id, to: id });
+    if (!row.checked && !this.foldInto(shoppingId, row.item_id, user)) this.assign(shoppingId);
+    if (!row.checked) this.remember(row.item_id);
+  }
+
+  /** Put a row on another store's list too: a separate entry there, ticked off on its own. */
+  alsoAt(shoppingId: number, store: unknown, user: string): number {
+    const row = this.shoppingRow(shoppingId);
+    const id = idOrNull(store);
+    if (id === null) throw new KitchenError(400, 'Choose a store to also put it on.');
+    if (!this.store(id)) throw new KitchenError(404, 'No such store.');
+    if (id === row.store_id || this.twin(row, id)) throw new KitchenError(409, `${row.name} is already on the ${this.storeName(id)} list.`);
+    const copy = this.copyRow({ ...row, added_by: user, added_at: this.now() }, id);
+    this.event(copy, user, 'ui', 'added', { name: row.name, qty: row.qty, unit: row.unit, also: true, from: row.id, store: id });
+    this.assign(copy);
+    this.remember(row.item_id);
+    return copy;
   }
 
   /** Choose the product on a row; it must be the row's item. */
@@ -768,7 +887,7 @@ export class KitchenCatalog {
       this.db.prepare("UPDATE kitchen_shopping SET item_id = ?, match_state = 'matched', match_info = ? WHERE id = ?").run(res.item_id, JSON.stringify({ via: res.via, attrs: res.attrs }), r.id);
       this.event(r.id, 'casa', origin, 'matched', { item_id: res.item_id, via: res.via });
       this.takeCategory(r.id, res.item_id);
-      if (!this.foldInto(r.id, res.item_id, user)) this.assign(r.id);
+      this.place(r.id, user);
       return true;
     }
     this.db.prepare("UPDATE kitchen_shopping SET item_id = NULL, product_id = NULL, match_state = 'unmatched', match_info = ? WHERE id = ?").run(JSON.stringify({ candidates: res.candidates, attrs: res.attrs }), r.id);
@@ -790,14 +909,16 @@ export class KitchenCatalog {
   }
 
   /**
-   * "AP flour" added while "all-purpose flour" is open: the same item, so
-   * the amounts add up in the older row and the new row goes. Not when the
-   * units cannot be added (then both stay, as today).
+   * "AP flour" added while "all-purpose flour" is open on the same list: the
+   * same item, so the amounts add up in the older row and the new row goes.
+   * Only on the same store's list (each list's entry is its own), and not
+   * when the units cannot be added (then both stay, as today).
    */
-  private foldInto(id: number, itemId: number, user: string): boolean {
+  private foldInto(id: number, _itemId: number | null, user: string): boolean {
     const row = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ?').get(id) as any;
-    const other = this.db.prepare('SELECT * FROM kitchen_shopping WHERE item_id = ? AND checked = 0 AND id <> ? ORDER BY id LIMIT 1').get(itemId, id) as any;
-    if (!row || !other) return false;
+    if (!row || row.checked) return false;
+    const other = this.twin(row, row.store_id);
+    if (!other) return false;
     const merged = mergeQty({ name: other.name, qty: other.qty, unit: other.unit }, { name: row.name, qty: row.qty, unit: row.unit });
     if (!merged) return false;
     const sources = [...JSON.parse(other.sources ?? '[]')];
@@ -844,7 +965,7 @@ export class KitchenCatalog {
       .run(item.id, JSON.stringify({ via: 'confirmed', by: user, attrs: info.attrs ?? [] }), this.now(), id);
     this.takeCategory(id, item.id);
     this.event(id, user, 'ui', 'matched', { item_id: item.id, name: item.name, confirmed: true, suggested: info.llm?.item_id ?? info.llm?.new_name ?? null });
-    if (!this.foldInto(id, item.id, user)) this.assign(id);
+    this.place(id, user);
   }
 
   /** Rows waiting for a decision: unmatched (no confident match) and suggested (Claude proposed one). */
@@ -867,10 +988,14 @@ export class KitchenCatalog {
 
   /* ------------------------------------------------------------ views */
 
-  /** List rows with names for their item, product and store, and their estimate shown. */
+  /** List rows with names for their item, product and store, the item's usual stores, and their estimate shown. */
   decorate(items: ShoppingItem[]) {
     const names = new Map((this.db.prepare('SELECT id, name FROM kitchen_items').all() as any[]).map((r) => [r.id, r.name]));
     const stores = new Map(this.stores(true).map((s) => [s.id, s.name]));
+    const usual = new Map<number, number[]>();
+    for (const r of this.db.prepare('SELECT item_id, store_id FROM kitchen_item_stores').all() as Array<{ item_id: number; store_id: number }>) {
+      if (stores.has(r.store_id)) usual.set(r.item_id, [...(usual.get(r.item_id) ?? []), r.store_id]);
+    }
     const now = this.clock();
     return items.map((i: any) => {
       const p = i.product_id ? this.product(i.product_id) : null;
@@ -880,6 +1005,7 @@ export class KitchenCatalog {
         store_locked: !!i.store_locked,
         item_name: i.item_id ? names.get(i.item_id) ?? null : null,
         store_name: i.store_id ? stores.get(i.store_id) ?? null : null,
+        usual_stores: i.item_id ? usual.get(i.item_id) ?? [] : [],
         product_label: p?.label ?? null,
         est_price: formatCents(i.est_price_cents),
         unit_price: offer ? formatUnitPrice(offer.unit_price_micro, offer.dim) : '',
@@ -889,7 +1015,7 @@ export class KitchenCatalog {
     });
   }
 
-  /** Totals per store for open rows ("unassigned" is store null). */
+  /** Totals per store for open rows (Anywhere is store null). */
   storeTotals(items: Array<{ checked: boolean; store_id: number | null; est_price_cents: number | null }>) {
     const out = new Map<number | null, { store_id: number | null; items: number; priced: number; est_cents: number }>();
     for (const i of items) {

@@ -14,10 +14,14 @@
  *                         The CasaHub share extension adds image=<id>: the
  *                         photo comes over the shell's `sharedImage` bridge
  *                         (docs/ops/ios-share-extension.md).
- *   #kitchen/shop         the shopping list: per-store tabs with estimated
- *                         totals, a "check these" card for items the
+ *   #kitchen/shop         the shopping list: a tab per store (a store is just
+ *                         a name) plus Anywhere, with estimated totals; an
+ *                         item goes where a person puts it (move it, or also
+ *                         put it on another store's list: each entry is
+ *                         ticked off on its own); new items of the same kind
+ *                         follow; a "check these" card for items the
  *                         catalogue could not place (Claude only suggests),
- *                         per-row store / product / price per unit, prices,
+ *                         per-row product / price per unit, prices,
  *                         history; a plain warning only when the Alexa
  *                         mirror (always on) is genuinely stuck
  *   #kitchen/plan         the week plan
@@ -27,10 +31,10 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=109';
-import { svg } from './icons.js?v=109';
-import { createReceipts } from './receipts-view.js?v=109';
-import { openLightbox } from './kitchen-lightbox.js?v=109';
+import { esc } from './parts.js?v=110';
+import { svg } from './icons.js?v=110';
+import { createReceipts } from './receipts-view.js?v=110';
+import { openLightbox } from './kitchen-lightbox.js?v=110';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -129,8 +133,6 @@ function art(r, cls = 'kc-art') {
 
 /** 1234 → "$12.34". */
 export const money = (c) => (c === null || c === undefined || !Number.isFinite(Number(c)) ? '' : `$${(Number(c) / 100).toFixed(2)}`);
-const CHAINS = [['costco', 'Costco'], ['kroger', 'Kroger / Pick n Save'], ['walmart', 'Walmart'], ['amazon', 'Amazon'], ['aldi', 'Aldi'], ['target', 'Target'], ['other', 'Other']];
-const CHANNELS = [['in_store', 'In store'], ['pickup', 'Pickup'], ['delivery', 'Delivery'], ['ship', 'Shipped'], ['same_day', 'Same day']];
 const ago = (iso) => {
   const t = Date.parse(iso); if (!Number.isFinite(t)) return '';
   const m = Math.round((Date.now() - t) / 60_000);
@@ -445,18 +447,37 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       <button type="button" class="kcheck" data-check="${i.id}" aria-pressed="${i.checked}" aria-label="${i.checked ? 'Put back' : 'Got it'}: ${esc(i.name)}">${i.checked ? svg('check') : ''}</button>
       <button type="button" class="kitem-t" data-item="${i.id}"><span>${a ? `<b>${esc(a)}</b> ` : ''}${esc(i.name)}${named}${i.note ? ` <small>(${esc(i.note)})</small>` : ''}</span>${from}${priced ? `<small class="kprice">${priced}</small>` : ''}</button>
       ${needsMatch(i) ? '<span class="ktag ask" title="Not matched to a catalogue item yet">check</span>' : ''}
-      ${i.store_locked && !i.checked ? '<span class="ktag" title="Store chosen by hand">pinned</span>' : ''}
     </li>${edit}`;
   }
 
   const nameKeyish = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  const storeOpts = (sel, withAuto) => `${withAuto ? `<option value="auto"${sel === 'auto' ? ' selected' : ''}>Automatic (best price)</option>` : ''}${(S.shop?.stores || []).map((s) => `<option value="${s.id}"${String(sel) === String(s.id) ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}`;
+  const storeOpts = (sel) => (S.shop?.stores || []).map((s) => `<option value="${s.id}"${String(sel) === String(s.id) ? ' selected' : ''}>${esc(s.name)}</option>`).join('');
 
-  /** Under an open row: store override, where it is cheapest, add a price, history. */
+  /** Under a row: move it to another store's list, or put it on another one too (one tap each). */
+  function storeMoves(i) {
+    const stores = S.shop?.stores || [];
+    if (!stores.length) return '';
+    const here = i.store_id ?? null;
+    const name = (id) => (id === null ? 'Anywhere' : stores.find((s) => s.id === id)?.name ?? 'a removed store');
+    // Lists that already have this item open (each one its own entry).
+    const same = (o) => (i.item_id ? o.item_id === i.item_id : !o.item_id && nameKeyish(o.name) === nameKeyish(i.name));
+    const on = new Set(S.shop.items.filter((o) => !o.checked && o.id !== i.id && same(o)).map((o) => o.store_id ?? null));
+    const moveTo = [...stores.filter((s) => s.id !== here).map((s) => [s.id, s.name]), ...(here !== null ? [['', 'Anywhere']] : [])];
+    const also = i.checked ? [] : stores.filter((s) => s.id !== here && !on.has(s.id));
+    const usual = (i.usual_stores || []).map((id) => stores.find((s) => s.id === id)?.name).filter(Boolean);
+    return `<div class="kstore-moves">
+      <p class="sm"><b>${esc(name(here))}</b>${on.size ? ` <small>also on ${esc([...on].map(name).join(', '))}</small>` : ''}</p>
+      <div class="krow small"><span class="klbl">Move to</span>${moveTo.map(([id, n]) => `<button type="button" class="kbtn ghost sm" data-store-move="${i.id}" data-to="${id}">${esc(n)}</button>`).join('')}</div>
+      ${also.length ? `<div class="krow small"><span class="klbl">Also on</span>${also.map((s) => `<button type="button" class="kbtn ghost sm" data-store-also="${i.id}" data-to="${s.id}">+ ${esc(s.name)}</button>`).join('')}</div>` : ''}
+      ${i.item_id ? `<p class="sm"><small>${usual.length ? `New ${esc(i.item_name || i.name)} goes to ${esc(usual.join(' and '))}.` : `New ${esc(i.item_name || i.name)} goes to Anywhere.`}</small></p>` : ''}
+    </div>`;
+  }
+
+  /** Under an open row: its store, where it is cheapest, add a price, history. */
   function shopExtras(i) {
     if (!S.shop?.stores) return '';
     const stores = S.shop.stores;
-    const pick = stores.length ? `<label class="kfield"><span>Store</span><select data-store-pick="${i.id}">${storeOpts(i.store_locked ? i.store_id : 'auto', true)}</select></label>` : '';
+    const pick = storeMoves(i);
     let offers = '';
     if (i.item_id) {
       const d = S.detail?.item?.id === i.item_id ? S.detail : null;
@@ -472,7 +493,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       }
       if (stores.length) {
         offers += `<form class="krow kprice-add" data-price-add="${i.item_id}">
-          <label class="kfield"><span>Store</span><select name="store_id" required>${storeOpts(i.store_id ?? stores[0].id, false)}</select></label>
+          <label class="kfield"><span>Store</span><select name="store_id" required>${storeOpts(i.store_id ?? stores[0].id)}</select></label>
           <label class="kfield grow"><span>Product and size</span><input name="label" placeholder="e.g. Kirkland flour 2x10 lb" required></label>
           <label class="kfield"><span>Price</span><input name="price" inputmode="decimal" placeholder="12.99" required></label>
           <button type="submit" class="kbtn">Add price</button></form>`;
@@ -480,7 +501,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     } else if (!needsMatch(i)) offers = '<p class="empty sm">Kept as typed: no catalogue item, so no prices.</p>';
     const hist = S.hist?.id === i.id ? (S.hist.err ? `<p class="kerr" role="alert">${esc(S.hist.err)}</p>`
       : `<ul class="khist">${S.hist.list.map((e) => `<li><small>${esc(ago(e.at))}</small> ${esc(e.actor)} ${esc(EVENT[e.kind] || e.kind)}${e.origin && e.kind === 'added' ? ` <small>(${esc(e.origin)})</small>` : ''}</li>`).join('') || '<li class="empty">nothing yet</li>'}</ul>`) : '';
-    return `<div class="kitem-more">${pick ? `<div class="krow">${pick}</div>` : ''}${offers}
+    return `<div class="kitem-more">${pick}${offers}
       <div class="krow end"><button type="button" class="klink" data-hist="${i.id}">${S.hist?.id === i.id ? 'Hide history' : 'History'}</button></div>${hist}</div>`;
   }
 
@@ -503,18 +524,16 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     if (!st) return '';
     const tot = new Map((S.shop.totals || []).map((t) => [t.store_id, t]));
     const chip = (key, label, t) => `<button type="button" class="kchip${S.store === key ? ' on' : ''}" data-store="${key}">${esc(label)}${t ? ` <small>${t.items}${t.est_cents ? ` · ${money(t.est_cents)}` : ''}</small>` : ''}</button>`;
-    const chips = [chip('', 'All', null), ...st.map((s) => chip(String(s.id), s.name, tot.get(s.id))), ...(tot.get(null) && st.length ? [chip('none', 'No store', tot.get(null))] : []),
+    const chips = [chip('', 'All', null), ...st.map((s) => chip(String(s.id), s.name, tot.get(s.id))), ...(tot.get(null) && st.length ? [chip('none', 'Anywhere', tot.get(null))] : []),
       `<button type="button" class="kchip${S.manage ? ' on' : ''}" data-manage>${st.length ? 'Stores…' : '+ Add your stores'}</button>`].join('');
     let sum = '';
     if (S.store) {
       const t = tot.get(S.store === 'none' ? null : Number(S.store));
       sum = `<p class="ktotal">${t ? `${t.items} item${t.items === 1 ? '' : 's'}${t.est_cents ? `, about <b>${money(t.est_cents)}</b>${t.priced < t.items ? ` (${t.priced} priced)` : ''}` : ', no prices yet'}` : 'Nothing for this store.'}</p>`;
     }
-    const manage = S.manage ? `<div class="kcard kstores"><ul>${st.map((s) => `<li><span><b>${esc(s.name)}</b> <small>${esc([CHAINS.find((c) => c[0] === s.chain)?.[1], CHANNELS.find((c) => c[0] === s.channel)?.[1]].filter(Boolean).join(' · '))}</small></span><button type="button" class="kx" data-store-del="${s.id}" aria-label="Remove ${esc(s.name)}">${svg('close')}</button></li>`).join('') || '<li class="empty">No stores yet. Add where you shop; items go to the one with the best price you have recorded.</li>'}</ul>
-      <form class="krow" data-store-add><label class="kfield grow"><span>Name</span><input name="name" placeholder="Costco Pewaukee" required></label>
-        <label class="kfield"><span>Chain</span><select name="chain">${CHAINS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></label>
-        <label class="kfield"><span>How</span><select name="channel">${CHANNELS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></label>
-        <button type="submit" class="kbtn pri">Add store</button></form></div>` : '';
+    const manage = S.manage ? `<div class="kcard kstores">${st.length ? `<ul>${st.map((s) => `<li><span><b>${esc(s.name)}</b></span><button type="button" class="kx" data-store-del="${s.id}" aria-label="Remove ${esc(s.name)}">${svg('close')}</button></li>`).join('')}</ul>` : ''}
+      <form class="krow" data-store-add><input name="name" class="grow" placeholder="Store name, e.g. Costco" aria-label="Store name" maxlength="80" required>
+        <button type="submit" class="kbtn pri">Add</button></form></div>` : '';
     void open;
     return `<div class="kchips kstorebar">${chips}</div>${sum}${manage}`;
   }
@@ -525,7 +544,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   }
 
   function shopHtml() {
-    const add = `<form class="kcard kadd" data-add><textarea name="text" rows="1" placeholder="Add an item, e.g. 2 lb chicken" aria-label="Add to the list" required></textarea><button type="submit" class="kbtn pri" aria-label="Add">${svg('add')}</button></form>`;
+    const toStore = S.store && S.store !== 'none' ? S.shop?.stores?.find((s) => String(s.id) === S.store) : null;
+    const add = `<form class="kcard kadd" data-add><textarea name="text" rows="1" placeholder="${toStore ? `Add to ${esc(toStore.name)}, e.g. milk` : 'Add an item, e.g. 2 lb chicken'}" aria-label="${toStore ? `Add to the ${esc(toStore.name)} list` : 'Add to the list'}" required></textarea><button type="submit" class="kbtn pri" aria-label="Add">${svg('add')}</button></form>`;
     if (S.shopErr) return `${add}<p class="kerr" role="alert">The list could not load: ${esc(S.shopErr)} <button type="button" class="kbtn ghost" data-reload>Try again</button></p>`;
     if (!S.shop) return `${add}<p class="empty">loading…</p>`;
     const cats = S.shop.categories || [];
@@ -854,7 +874,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const sd = t.closest('[data-store-del]');
     if (sd) {
       const s = S.shop?.stores?.find((x) => String(x.id) === sd.dataset.storeDel);
-      if (!(await ask(`Remove ${s?.name ?? 'this store'}? Its items go back to automatic.`))) return;
+      if (!(await ask(`Remove ${s?.name ?? 'this store'}? Its items move to Anywhere.`))) return;
       try { await call(`/api/v1/kitchen/stores/${sd.dataset.storeDel}`, { method: 'DELETE' }); if (S.store === sd.dataset.storeDel) S.store = ''; await loadShop(); } catch (e) { say(e.message, true); }
       return;
     }
@@ -863,6 +883,16 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       const body = mt.dataset.to ? { item_id: Number(mt.dataset.to) } : mt.dataset.new !== undefined ? { new_item: { name: mt.dataset.new, category: mt.dataset.cat || undefined } } : { free: true };
       mt.disabled = true;
       try { S.shop = await call(`/api/v1/kitchen/shopping/${mt.dataset.match}/match`, json('POST', body)); paint(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    const mv = t.closest('[data-store-move]');
+    if (mv) {
+      try { S.shop = await call(`/api/v1/kitchen/shopping/${mv.dataset.storeMove}`, json('PATCH', { store_id: mv.dataset.to ? Number(mv.dataset.to) : null })); paint(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    const al = t.closest('[data-store-also]');
+    if (al) {
+      try { S.shop = await call(`/api/v1/kitchen/shopping/${al.dataset.storeAlso}/also`, json('POST', { store_id: Number(al.dataset.to) })); paint(); } catch (e) { say(e.message, true); }
       return;
     }
     const use = t.closest('[data-use]');
@@ -964,7 +994,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     if (f.matches('[data-add]')) {
       const text = f.text.value.trim();
       if (!text) return;
-      try { const d = await call('/api/v1/kitchen/shopping', json('POST', { text })); S.shop = d; f.text.value = ''; S.note = null; paint(); el().querySelector('[data-add] textarea')?.focus(); } catch (e) { say(e.message, true); }
+      const store = S.store && S.store !== 'none' && S.shop?.stores?.some((s) => String(s.id) === S.store) ? Number(S.store) : null;
+      try { const d = await call('/api/v1/kitchen/shopping', json('POST', { text, ...(store ? { store_id: store } : {}) })); S.shop = d; f.text.value = ''; S.note = null; paint(); el().querySelector('[data-add] textarea')?.focus(); } catch (e) { say(e.message, true); }
       return;
     }
     if (f.matches('[data-item-edit]')) {
@@ -977,7 +1008,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     }
     if (f.matches('[data-store-add]')) {
       const v = form(f);
-      try { await call('/api/v1/kitchen/stores', json('POST', v)); f.reset(); await loadShop(); say(`Added ${v.name}.`); } catch (e) { say(e.message, true); }
+      try { await call('/api/v1/kitchen/stores', json('POST', { name: v.name })); f.reset(); await loadShop(); say(`Added ${v.name}.`); } catch (e) { say(e.message, true); }
       return;
     }
     if (f.matches('[data-price-add]')) {
@@ -1006,11 +1037,6 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   async function onChange(ev) {
     const t = ev.target;
     if (S.route.startsWith('kitchen/receipts') && await RX.onChange(ev)) return;
-    if (t.matches('[data-store-pick]')) {
-      const v = t.value;
-      try { S.shop = await call(`/api/v1/kitchen/shopping/${t.dataset.storePick}`, json('PATCH', { store_id: v === 'auto' ? 'auto' : Number(v) })); paint(); } catch (e) { say(e.message, true); }
-      return;
-    }
     if (t.matches('[data-crouton-pick]')) { S.pick[t.dataset.croutonPick] = t.checked ? 'rebuilt' : 'original'; paint(); return; }
     if (t.matches('[data-crouton-sane]')) { S.acceptSane = t.checked; paint(); return; }
     if (t.matches('[data-import-crouton]') && t.files?.length) {

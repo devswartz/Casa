@@ -1,14 +1,14 @@
 // Kitchen catalogue (docs/kitchen.md "Catalogue, stores and prices", "Matching
 // items", "Alexa mirror"): pack sizes and unit prices, the deterministic
-// resolver, store placement, the Claude normaliser with a fake model, the
+// resolver, stores (a name; items go where a person puts them), the Claude normaliser with a fake model, the
 // two-way Alexa mirror against a fake Home Assistant, and the routes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { tmpDir } from './tmp.mjs';
 import { Kitchen, KitchenError } from '../dist/kitchen.js';
-import { parsePackSize, packFrom, unitPriceMicro, formatUnitPrice, convertUnitPrice, pickStore, parsePrice, toBase } from '../dist/kitchen-pack.js';
-import { KitchenCatalog, stripQualifiers, stripAmount, similarity, fuzzyCandidates } from '../dist/kitchen-catalog.js';
+import { parsePackSize, packFrom, unitPriceMicro, formatUnitPrice, convertUnitPrice, parsePrice, toBase } from '../dist/kitchen-pack.js';
+import { KitchenCatalog, chainOf, stripQualifiers, stripAmount, similarity, fuzzyCandidates } from '../dist/kitchen-catalog.js';
 import { normalizePending, checkAnswer, NORMALIZE_SCHEMA } from '../dist/kitchen-normalize.js';
 import { planAlexaSync, AlexaMirror, kitchenMirrorList, readTodo, stuckReason, DONE_GRACE_MS } from '../dist/kitchen-alexa.js';
 import { registerKitchenRoutes } from '../dist/kitchen-routes.js';
@@ -42,7 +42,7 @@ test('parsePackSize: multipacks, sizes, counts', () => {
   assert.equal(toBase(1, 'can'), null, 'a can has no base to compare');
 });
 
-test('unit prices: integer micro-cents, display, density, store choice with hysteresis', () => {
+test('unit prices: integer micro-cents, display, density', () => {
   const flour = parsePackSize('2x10 lb');
   const micro = unitPriceMicro(1299, flour.total_base);
   assert.equal(micro, 143190);
@@ -59,12 +59,6 @@ test('unit prices: integer micro-cents, display, density, store choice with hyst
   assert.equal(parsePrice('$3.49'), 349);
   assert.equal(parsePrice('12'), 1200);
   assert.equal(parsePrice('abc'), null);
-  // Cheapest wins from nothing; a store already chosen keeps the row within 5 %.
-  assert.equal(pickStore(null, [{ store_id: 1, unit_price_micro: 100 }, { store_id: 2, unit_price_micro: 90 }]), 2);
-  assert.equal(pickStore(1, [{ store_id: 1, unit_price_micro: 100 }, { store_id: 2, unit_price_micro: 97 }]), 1);
-  assert.equal(pickStore(1, [{ store_id: 1, unit_price_micro: 100 }, { store_id: 2, unit_price_micro: 90 }]), 2);
-  assert.equal(pickStore(3, [{ store_id: 1, unit_price_micro: 100 }]), 1, 'a store with no price loses to one with a price');
-  assert.equal(pickStore(3, []), 3);
 });
 
 /* ------------------------------------------------------- name matching */
@@ -136,46 +130,36 @@ test('resolve: exact, alias, stripped, strict fuzzy, otherwise unmatched with ca
 
 /* ----------------------------------------------------- stores & prices */
 
-test('placement: cheapest fresh unit price picks the store; locks hold; estimates; paid only from receipts', () => {
+test('stores: just a name; prices never move a row; estimates at its store; paid only from receipts', () => {
   const { kitchen, cat, tick } = setup();
   const flour = cat.createItem({ name: 'all-purpose flour' }, 'devon');
   cat.addAlias(flour.id, 'flour', 'manual', 'devon');
-  const costco = cat.createStore({ name: 'Costco', chain: 'costco' }, 'devon');
-  const walmart = cat.createStore({ name: 'Walmart', chain: 'walmart', channel: 'pickup' }, 'devon');
+  const costco = cat.createStore({ name: 'Costco', chain: 'ignored', channel: 'ignored' }, 'devon');
+  const walmart = cat.createStore({ name: 'Walmart' }, 'devon');
+  assert.deepEqual(Object.keys(costco).sort(), ['active', 'id', 'name', 'sort'], 'a store is a name');
+  assert.throws(() => cat.createStore({ name: 'costco' }, 'devon'), (e) => e.status === 409 && /already one of your stores/.test(e.message));
+  assert.throws(() => cat.createStore({ name: '  ' }, 'devon'), (e) => e.status === 400);
+  assert.deepEqual([chainOf('Costco Pewaukee'), chainOf('Pick n Save'), chainOf("Trader Joe's")], ['costco', 'kroger', 'other']);
   kitchen.addToShopping([{ name: 'flour', qty: 2, unit: 'lb' }], 'vida');
   cat.afterAdd('ui', 'vida');
   let row = cat.decorate(kitchen.shopping())[0];
-  assert.deepEqual([row.item_id, row.store_id, row.origin, row.est_price_cents], [flour.id, null, 'ui', null], 'matched, no price yet: unassigned');
+  assert.deepEqual([row.item_id, row.store_id, row.origin, row.est_price_cents, row.usual_stores], [flour.id, null, 'ui', null, []], 'no usual store: Anywhere');
 
   const k = cat.createProduct({ item_id: flour.id, chain: 'costco', label: 'Kirkland AP flour 2x10 lb' }, 'devon');
   assert.deepEqual([k.pack_count, k.size_qty, k.size_unit], [2, 10, 'lb']);
   assert.equal(cat.item(flour.id).dimension, 'mass', 'the first sized product says how it is compared');
   cat.addPrice({ product_id: k.id, store_id: costco.id, price: '12.99' }, 'devon');
-  row = cat.decorate(kitchen.shopping())[0];
-  assert.equal(row.store_id, costco.id);
-  assert.equal(row.store_name, 'Costco');
-  assert.equal(row.product_label, 'Kirkland AP flour 2x10 lb');
-  assert.equal(row.est_price_cents, 130, '2 lb at 4.1¢/oz');
-  assert.equal(row.price_source, 'shelf');
-  assert.equal(row.unit_price, '4.1¢/oz');
+  assert.equal(kitchen.shopping()[0].store_id, null, 'a price does not move a row');
 
-  // Walmart a little cheaper (under 5 %): the row stays; much cheaper: it moves.
-  const gv = cat.createProduct({ item_id: flour.id, chain: 'walmart', label: 'Great Value flour 5 lb' }, 'devon');
-  cat.addPrice({ product_id: gv.id, store_id: walmart.id, price_cents: 320 }, 'devon');
-  assert.equal(kitchen.shopping()[0].store_id, costco.id);
-  cat.addPrice({ product_id: gv.id, store_id: walmart.id, price_cents: 249 }, 'devon');
-  row = kitchen.shopping()[0];
-  assert.equal(row.store_id, walmart.id);
-  assert.equal(row.product_id, gv.id);
-
-  // A person's choice locks the row: prices never move it; "auto" gives it back.
+  // A person moves it: it is estimated there, and new flour goes there next time.
   cat.setStore(row.id, costco.id, 'devon');
+  row = cat.decorate(kitchen.shopping())[0];
+  assert.deepEqual([row.store_id, row.store_name, row.product_label, row.est_price_cents, row.price_source, row.unit_price], [costco.id, 'Costco', 'Kirkland AP flour 2x10 lb', 130, 'shelf', '4.1¢/oz']);
+  assert.deepEqual(row.usual_stores, [costco.id]);
+  const gv = cat.createProduct({ item_id: flour.id, chain: 'walmart', label: 'Great Value flour 5 lb' }, 'devon');
   cat.addPrice({ product_id: gv.id, store_id: walmart.id, price_cents: 100 }, 'devon');
-  assert.deepEqual([kitchen.shopping()[0].store_id, kitchen.shopping()[0].store_locked], [costco.id, 1]);
-  cat.setStore(row.id, 'auto', 'devon');
-  assert.deepEqual([kitchen.shopping()[0].store_id, kitchen.shopping()[0].store_locked], [walmart.id, 0]);
-  const kinds = cat.history(row.id).map((e) => e.kind);
-  assert.ok(kinds.includes('added') && kinds.includes('matched') && kinds.includes('assigned'));
+  assert.equal(kitchen.shopping()[0].store_id, costco.id, 'much cheaper elsewhere: still where a person put it');
+  assert.ok(cat.history(row.id).some((e) => e.kind === 'assigned' && e.actor === 'devon'));
 
   // Kind rules: paid only from a receipt or a check-off; bad input says why.
   assert.throws(() => cat.addPrice({ item_id: flour.id, price_cents: 100, kind: 'paid' }, 'devon'), (e) => e.status === 400);
@@ -184,28 +168,109 @@ test('placement: cheapest fresh unit price picks the store; locks hold; estimate
   assert.throws(() => cat.addPrice({ item_id: flour.id, price: 'free' }, 'devon'), (e) => e.status === 400);
   assert.throws(() => cat.addPrice({ item_id: 999, price_cents: 1 }, 'devon'), (e) => e.status === 404);
 
-  // Old prices do not place rows.
+  // Old prices give no estimate; the row stays.
   tick(200 * 86_400_000);
   assert.equal(cat.offers(flour.id).length, 0);
   cat.reassignAll();
-  assert.equal(kitchen.shopping()[0].store_id, walmart.id, 'no fresh price: the row stays where it was');
+  assert.deepEqual([kitchen.shopping()[0].store_id, kitchen.shopping()[0].est_price_cents], [costco.id, null]);
   assert.equal(cat.prices(flour.id)[0].age_days, 200);
 
-  // Deleting a store frees its rows.
-  cat.deleteStore(walmart.id);
+  // Deleting a store keeps its items, on Anywhere, and forgets it as usual store.
+  cat.deleteStore(costco.id);
+  assert.equal(kitchen.shopping().length, 1);
   assert.equal(kitchen.shopping()[0].store_id, null);
+  assert.deepEqual(cat.itemStores(flour.id), []);
+});
+
+test('stores: an item on several lists is an entry on each; move, also add, tick off on its own', () => {
+  const { kitchen, cat } = setup();
+  const milk = cat.createItem({ name: 'milk' }, 'devon');
+  const tp = cat.createItem({ name: 'toilet paper' }, 'devon');
+  const costco = cat.createStore({ name: 'Costco' }, 'devon');
+  const walmart = cat.createStore({ name: 'Walmart' }, 'devon');
+  const aldi = cat.createStore({ name: 'Aldi' }, 'devon');
+  cat.setItemStores(milk.id, [costco.id, walmart.id]);
+  assert.throws(() => cat.setItemStores(milk.id, [999]), (e) => e.status === 404);
+  assert.throws(() => cat.setItemStores(milk.id, 'costco'), (e) => e.status === 400);
+  kitchen.addToShopping([{ name: 'milk', qty: 1, unit: 'gal' }, { name: 'toilet paper', qty: null, unit: null }], 'vida');
+  cat.afterAdd('ui', 'vida');
+  const at = (name) => kitchen.shopping().filter((i) => i.name === name && !i.checked).map((i) => i.store_id).sort();
+  assert.deepEqual(at('milk'), [costco.id, walmart.id].sort(), 'milk is on both lists');
+  assert.deepEqual(at('toilet paper'), [null], 'no usual store: Anywhere');
+
+  // Toilet paper: Walmart as a stopgap, also Costco for bulk. Both remembered.
+  const tpRow = kitchen.shopping().find((i) => i.name === 'toilet paper');
+  cat.setStore(tpRow.id, walmart.id, 'devon');
+  const copy = cat.alsoAt(tpRow.id, costco.id, 'devon');
+  assert.deepEqual(at('toilet paper'), [costco.id, walmart.id].sort());
+  assert.deepEqual(cat.itemStores(tp.id).sort(), [costco.id, walmart.id].sort());
+  assert.throws(() => cat.alsoAt(tpRow.id, costco.id, 'devon'), (e) => e.status === 409 && /already on the Costco list/.test(e.message));
+  assert.throws(() => cat.alsoAt(tpRow.id, null, 'devon'), (e) => e.status === 400);
+  assert.ok(cat.history(copy).some((e) => e.kind === 'added' && e.detail.also));
+
+  // Ticking it off at Walmart leaves Costco's entry open.
+  kitchen.patchItem(tpRow.id, { checked: true }, 'vida');
+  assert.deepEqual(at('toilet paper'), [costco.id]);
+
+  // Milk moves from Walmart to Aldi; adding more milk on the Costco list adds up there only.
+  const wm = kitchen.shopping().find((i) => i.name === 'milk' && i.store_id === walmart.id);
+  cat.setStore(wm.id, aldi.id, 'devon');
+  assert.deepEqual(cat.itemStores(milk.id).sort(), [costco.id, aldi.id].sort());
+  kitchen.addToShopping([{ name: 'milk', qty: 1, unit: 'gal' }], 'devon', null, { store_id: costco.id });
+  cat.afterAdd('ui', 'devon');
+  const milks = kitchen.shopping().filter((i) => i.name === 'milk');
+  assert.deepEqual(milks.map((i) => [i.store_id, i.qty]).sort(), [[costco.id, 2], [aldi.id, 1]].sort());
+
+  // Moving onto a list that has it already adds up there; moving to Anywhere forgets the store.
+  const ald = milks.find((i) => i.store_id === aldi.id);
+  cat.setStore(ald.id, costco.id, 'devon');
+  assert.deepEqual(kitchen.shopping().filter((i) => i.name === 'milk').map((i) => [i.store_id, i.qty]), [[costco.id, 3]]);
+  const last = kitchen.shopping().find((i) => i.name === 'milk');
+  cat.setStore(last.id, null, 'devon');
+  assert.deepEqual([at('milk'), cat.itemStores(milk.id)], [[null], []]);
+
+  // A store's list: a new item added there stays there, whatever its usual stores.
+  kitchen.addToShopping([{ name: 'toilet paper', qty: null, unit: null }], 'devon', null, { store_id: aldi.id });
+  cat.afterAdd('ui', 'devon');
+  assert.deepEqual(at('toilet paper'), [costco.id, aldi.id].sort());
+});
+
+test('stores: the old store data is kept as it was (names; rows stay where they are)', () => {
+  const dir = tmpDir('casa-kcat-');
+  const kitchen = new Kitchen({ dataDir: dir });
+  const cat0 = new KitchenCatalog(kitchen.db);
+  // As it was before: a chain and a channel, a row placed by price (not locked).
+  kitchen.db.prepare("INSERT INTO kitchen_stores (name, chain, channel, created_by, created_at) VALUES ('Costco Pewaukee', 'costco', 'pickup', 'devon', '2026-12-01')").run();
+  kitchen.addToShopping([{ name: 'eggs', qty: 24, unit: null }, { name: 'bread', qty: null, unit: null }], 'devon');
+  cat0.afterAdd('ui', 'devon');
+  const sid = kitchen.db.prepare('SELECT id FROM kitchen_stores').get().id;
+  kitchen.db.prepare("UPDATE kitchen_shopping SET store_id = ?, store_locked = 0 WHERE name = 'eggs'").run(sid);
+  kitchen.db.prepare("DELETE FROM kitchen_settings WHERE key = 'stores_simple'").run();
+  const cat = new KitchenCatalog(kitchen.db);
+  assert.deepEqual(cat.stores().map((s) => s.name), ['Costco Pewaukee']);
+  const rows = kitchen.shopping();
+  assert.equal(rows.length, 2, 'no item lost');
+  assert.deepEqual(rows.map((r) => [r.name, r.store_id, r.store_locked]).sort(), [['bread', null, 0], ['eggs', sid, 1]]);
+  cat.reassignAll();
+  assert.equal(kitchen.shopping().find((r) => r.name === 'eggs').store_id, sid);
+  // Runs once.
+  kitchen.db.prepare("UPDATE kitchen_shopping SET store_locked = 0 WHERE name = 'eggs'").run();
+  new KitchenCatalog(kitchen.db);
+  assert.equal(kitchen.shopping().find((r) => r.name === 'eggs').store_locked, 0);
 });
 
 test('a preferred product at a store is the one estimated', () => {
   const { kitchen, cat } = setup();
   const milk = cat.createItem({ name: 'milk' }, 'devon');
-  const s = cat.createStore({ name: 'Pick n Save', chain: 'kroger' }, 'devon');
+  const s = cat.createStore({ name: 'Pick n Save' }, 'devon');
   const a = cat.createProduct({ item_id: milk.id, chain: 'kroger', label: 'Kroger 2% milk 1 gal' }, 'devon');
   const b = cat.createProduct({ item_id: milk.id, chain: 'kroger', label: 'Fairlife 52 fl oz' }, 'devon');
   cat.addPrice({ product_id: a.id, store_id: s.id, price_cents: 299 }, 'devon');
   cat.addPrice({ product_id: b.id, store_id: s.id, price_cents: 449 }, 'devon');
+  cat.setItemStores(milk.id, [s.id]);
   kitchen.addToShopping([{ name: 'milk', qty: null, unit: null }], 'devon');
   cat.afterAdd('ui', 'devon');
+  assert.equal(kitchen.shopping()[0].store_id, s.id, 'its usual store');
   assert.deepEqual([kitchen.shopping()[0].product_id, kitchen.shopping()[0].est_price_cents], [a.id, 299], 'no amount: one pack of the cheapest');
   cat.setPreference(milk.id, s.id, b.id, 'vida');
   assert.deepEqual([kitchen.shopping()[0].product_id, kitchen.shopping()[0].est_price_cents], [b.id, 449]);
@@ -471,6 +536,22 @@ function mirrorSetup() {
   return { ...s, ha, mirror, asked };
 }
 
+test('Alexa mirror: an item on two stores\' lists is one Alexa item; the other shows once it is ticked off', () => {
+  const { kitchen, cat } = setup();
+  const milk = cat.createItem({ name: 'milk' }, 'devon');
+  const a = cat.createStore({ name: 'Costco' }, 'devon');
+  const b = cat.createStore({ name: 'Walmart' }, 'devon');
+  cat.setItemStores(milk.id, [a.id, b.id]);
+  kitchen.addToShopping([{ name: 'milk', qty: 1, unit: 'gal' }], 'devon');
+  cat.afterAdd('ui', 'devon');
+  const list = kitchenMirrorList(kitchen, cat, () => {});
+  assert.equal(kitchen.shopping().length, 2);
+  const open = list.rows().filter((r) => !r.checked);
+  assert.deepEqual(open.map((r) => r.name), ['milk']);
+  list.check(open[0].id, true);
+  assert.deepEqual(list.rows().map((r) => r.checked).sort(), [false, true]);
+});
+
 test('Alexa mirror: two-way round trip, idempotent, no echo', async () => {
   const { kitchen, cat, ha, mirror, asked } = mirrorSetup();
   cat.createItem({ name: 'milk' }, 'devon');
@@ -683,14 +764,16 @@ async function app({ normalize = null, mirror = null } = {}) {
 }
 const K = '/api/v1/kitchen';
 
-test('routes: items, stores, products with a price, the store list and an override', async () => {
+test('routes: items, stores by name, products with a price, a store list, move and also add', async () => {
   const { call, asked, changes } = await app();
   const flour = (await call('POST', `${K}/items`, { name: 'all-purpose flour', category: 'Pantry' })).body.item;
   assert.equal((await call('POST', `${K}/items`, { name: 'All-purpose flour' })).status, 409);
   assert.equal((await call('POST', `${K}/items/${flour.id}/aliases`, { alias: 'flour' })).body.aliases.includes('flour'), true);
-  const costco = (await call('POST', `${K}/stores`, { name: 'Costco', chain: 'costco' })).body.store;
-  const walmart = (await call('POST', `${K}/stores`, { name: 'Walmart', chain: 'walmart' })).body.store;
-  assert.equal((await call('POST', `${K}/stores`, { name: 'X', chain: 'nope' })).status, 400);
+  const costco = (await call('POST', `${K}/stores`, { name: 'Costco' })).body.store;
+  const walmart = (await call('POST', `${K}/stores`, { name: 'Walmart' })).body.store;
+  assert.deepEqual([costco.name, costco.chain, costco.channel], ['Costco', undefined, undefined]);
+  assert.equal((await call('POST', `${K}/stores`, { name: 'walmart' })).status, 409);
+  assert.equal((await call('POST', `${K}/stores`, {})).status, 400);
 
   const add = await call('POST', `${K}/shopping`, { text: '2 lb flour\ndragonfruit' }, 'vida');
   assert.equal(add.status, 200);
@@ -705,20 +788,35 @@ test('routes: items, stores, products with a price, the store list and an overri
   await call('POST', `${K}/products`, { item_id: flour.id, store_id: walmart.id, label: 'Great Value flour 5 lb', price: '2.49' });
   let list = (await call('GET', `${K}/shopping`)).body;
   const row = list.items.find((i) => i.name === 'flour');
-  assert.deepEqual([row.store_name, row.product_label, row.est_price], ['Walmart', 'Great Value flour 5 lb', '$1.00']);
+  assert.deepEqual([row.store_id, row.est_price_cents], [null, null], 'prices do not choose a store: Anywhere');
   assert.deepEqual(list.stores.map((s) => s.name), ['Costco', 'Walmart']);
-  assert.deepEqual(list.totals.find((t) => t.store_id === walmart.id), { store_id: walmart.id, items: 1, priced: 1, est_cents: 100 });
+  assert.deepEqual((await call('GET', `${K}/stores/none/list`)).body.items.map((i) => i.name).sort(), ['dragonfruit', 'flour']);
 
+  // Move it to Walmart: estimated there, and Walmart is flour's usual store.
+  list = (await call('PATCH', `${K}/shopping/${row.id}`, { store_id: walmart.id })).body;
+  let r0 = list.items.find((i) => i.id === row.id);
+  assert.deepEqual([r0.store_name, r0.product_label, r0.est_price, r0.usual_stores], ['Walmart', 'Great Value flour 5 lb', '$1.00', [walmart.id]]);
+  assert.deepEqual(list.totals.find((t) => t.store_id === walmart.id), { store_id: walmart.id, items: 1, priced: 1, est_cents: 100 });
   const ws = (await call('GET', `${K}/stores/${walmart.id}/list`)).body;
   assert.deepEqual([ws.items.length, ws.est_cents], [1, 100]);
-  assert.deepEqual((await call('GET', `${K}/stores/none/list`)).body.items.map((i) => i.name), ['dragonfruit']);
-
-  // Override: move it to Costco by hand (locked), back to automatic.
-  list = (await call('PATCH', `${K}/shopping/${row.id}`, { store_id: costco.id })).body;
-  assert.deepEqual([list.items.find((i) => i.id === row.id).store_name, list.items.find((i) => i.id === row.id).store_locked], ['Costco', true]);
-  list = (await call('PATCH', `${K}/shopping/${row.id}`, { store_id: 'auto' })).body;
-  assert.equal(list.items.find((i) => i.id === row.id).store_name, 'Walmart');
   assert.equal((await call('PATCH', `${K}/shopping/${row.id}`, { store_id: 999 })).status, 404);
+
+  // Also at Costco: a second, separate entry.
+  const also = await call('POST', `${K}/shopping/${row.id}/also`, { store_id: costco.id });
+  assert.equal(also.status, 200);
+  const flours = also.body.items.filter((i) => i.name === 'flour');
+  assert.deepEqual(flours.map((i) => i.store_name).sort(), ['Costco', 'Walmart']);
+  assert.equal((await call('POST', `${K}/shopping/${row.id}/also`, { store_id: costco.id })).status, 409);
+  assert.equal((await call('POST', `${K}/shopping/${row.id}/also`, { store_id: 999 })).status, 404);
+  assert.deepEqual((await call('GET', `${K}/items/${flour.id}`)).body.stores, [costco.id, walmart.id]);
+  const one = (await call('PUT', `${K}/items/${flour.id}/stores`, { stores: [costco.id] })).body;
+  assert.deepEqual(one.stores, [costco.id]);
+  assert.equal((await call('PUT', `${K}/items/${flour.id}/stores`, { stores: [999] })).status, 404);
+
+  // Added on a store's list: it goes there.
+  const onList = (await call('POST', `${K}/shopping`, { text: 'eggs', store_id: costco.id })).body;
+  assert.equal(onList.items.find((i) => i.name === 'eggs').store_name, 'Costco');
+  assert.equal((await call('POST', `${K}/shopping`, { text: 'eggs', store_id: 999 })).status, 404);
 
   // Paid prices do not come in over the API.
   assert.equal((await call('POST', `${K}/prices`, { item_id: flour.id, price_cents: 1, kind: 'paid' })).status, 400);
@@ -797,7 +895,7 @@ test('receipts hooks: lines match the catalogue; confirming writes paid unit pri
   const { dir, cat } = setup();
   const flour = cat.items().find((i) => i.name === 'flour') ?? cat.createItem({ name: 'flour' }, 'devon');
   const eggs = cat.items().find((i) => i.name === 'eggs') ?? cat.createItem({ name: 'eggs' }, 'devon');
-  const store = cat.createStore({ name: 'Costco Waukesha', chain: 'costco' }, 'devon');
+  const store = cat.createStore({ name: 'Costco Waukesha' }, 'devon'); // its chain comes from the name
   const ks = cat.createProduct({ item_id: flour.id, chain: 'costco', label: 'KS AP FLOUR', size_qty: 10, size_unit: 'lb', pack_count: 2 }, 'devon');
   const rx = new Receipts({ dataDir: dir, matcher: cat.receiptMatcher(), sink: cat.receiptPriceSink() });
   const line = (raw, description, cents) => ({ raw, kind: 'item', item_code: null, code_kind: null, description, qty: 1, qty_unit: null, unit_price_cents: cents, line_cents: cents, applies_to: null, taxable: false });

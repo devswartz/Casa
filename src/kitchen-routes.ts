@@ -555,7 +555,14 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       return reply.code(400).send({ error: 'Type what to add.' });
     }
     if (!lines.length) return reply.code(400).send({ error: 'Type what to add.' });
-    const r = kitchen.addToShopping(lines, p.user);
+    // Added while a store's list is open: it goes on that list.
+    let to: { store_id: number } | null = null;
+    if (b.store_id !== undefined && b.store_id !== null && b.store_id !== '') {
+      const sid = idOf(b.store_id);
+      if (!sid || !deps.catalog?.store(sid)) return reply.code(404).send({ error: 'That store is not on your list of stores any more.' });
+      to = { store_id: sid };
+    }
+    const r = kitchen.addToShopping(lines, p.user, null, to);
     added(b.origin === 'api' ? 'api' : 'ui', p.user);
     log(p, 'POST /api/v1/kitchen/shopping', lines.map((l) => l.name).join(', ').slice(0, 300), r);
     return { ...listView(), ...r };

@@ -151,19 +151,3 @@ export function parsePrice(v: unknown): number | null {
   const m = /^\s*\$?\s*(\d{1,6}(?:\.\d{1,2})?)\s*$/.exec(String(v ?? ''));
   return m ? Math.round(Number(m[1]) * 100) : null;
 }
-
-/**
- * The store to put an item in, from the best fresh unit price per store.
- * Hysteresis: an item already at a priced store stays unless another is
- * more than `minPct` % cheaper per unit, so lists do not churn every time a
- * price arrives. With nothing priced the current store (or null) stands.
- */
-export function pickStore(current: number | null, offers: Array<{ store_id: number; unit_price_micro: number }>, minPct = 5): number | null {
-  if (!offers.length) return current;
-  const best = offers.reduce((a, b) => (b.unit_price_micro < a.unit_price_micro ? b : a));
-  if (current === null) return best.store_id;
-  const here = offers.find((o) => o.store_id === current);
-  if (!here) return best.store_id;
-  if (here.store_id === best.store_id) return current;
-  return here.unit_price_micro > best.unit_price_micro * (1 + minPct / 100) ? best.store_id : current;
-}

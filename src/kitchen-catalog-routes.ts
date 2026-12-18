@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Principal } from './auth.js';
 import { KitchenError, nameKey, parseIngredientLine } from './kitchen.js';
 import { formatUnitPrice, parsePackSize, unitPriceMicro } from './kitchen-pack.js';
-import type { KitchenCatalog } from './kitchen-catalog.js';
+import { chainOf, type KitchenCatalog } from './kitchen-catalog.js';
 import type { NormalizeOutcome } from './kitchen-normalize.js';
 import type { MirrorStatus } from './kitchen-alexa.js';
 
@@ -52,6 +52,7 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
       products: cat.products(id),
       prices: cat.prices(id),
       preferences: cat.preferences(id),
+      stores: cat.itemStores(id),
       offers: cat.offers(id).sort((a, b) => a.unit_price_micro - b.unit_price_micro)
         .map((o) => ({ ...o, store: stores.get(o.store_id) ?? null, unit_price: formatUnitPrice(o.unit_price_micro, o.dim) })),
     };
@@ -108,6 +109,14 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
     return itemDetail(id);
   }));
 
+  /** An item's usual stores: {stores: [ids]} (empty = Anywhere). New rows of it go to each. */
+  app.put(`${K}/items/:id/stores`, guard(async (req, _reply, p) => {
+    const id = need(req.params.id, 'item');
+    cat.setItemStores(id, req.body?.stores);
+    log(p, `PUT ${K}/items/:id/stores`, String(id), { stores: req.body?.stores });
+    return itemDetail(id);
+  }));
+
   /* ---------------------------------------------------------- stores */
 
   app.get(`${K}/stores`, guard(async () => ({ stores: cat.stores(true) })));
@@ -132,7 +141,7 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
     return { stores: cat.stores(true) };
   }));
 
-  /** One store's part of the list (`none` = not placed yet), with its estimate. */
+  /** One store's part of the list (`none` = Anywhere: on no store's list), with its estimate. */
   app.get(`${K}/stores/:id/list`, guard(async (req) => {
     const id = req.params.id === 'none' ? null : need(req.params.id, 'store');
     if (id !== null && !cat.store(id)) throw new KitchenError(404, 'No such store.');
@@ -152,7 +161,7 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
     const b = req.body ?? {};
     const store = b.store_id === undefined || b.store_id === null || b.store_id === '' ? null : cat.store(need(b.store_id, 'store'));
     if (b.store_id && !store) throw new KitchenError(404, 'No such store.');
-    const prod = cat.createProduct({ ...b, chain: b.chain ?? store?.chain ?? 'other' }, p.user);
+    const prod = cat.createProduct({ ...b, chain: b.chain ?? (store ? chainOf(store.name) : 'other') }, p.user);
     const price = b.price !== undefined && b.price !== null && b.price !== ''
       ? cat.addPrice({ product_id: prod.id, store_id: store?.id ?? null, price: b.price, kind: b.kind ?? 'shelf', source: 'manual', promo: b.promo }, p.user)
       : null;
@@ -216,6 +225,15 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
     cat.confirm(id, req.body ?? {}, p.user);
     d.changed();
     log(p, `POST ${K}/shopping/:id/match`, String(id), req.body ?? {});
+    return d.listView();
+  }));
+
+  /** Put a list row on another store's list too ({store_id}); a separate entry there. Moving is PATCH {store_id}. */
+  app.post(`${K}/shopping/:id/also`, guard(async (req, _reply, p) => {
+    const id = need(req.params.id, 'list item');
+    const copy = cat.alsoAt(id, req.body?.store_id, p.user);
+    d.changed();
+    log(p, `POST ${K}/shopping/:id/also`, String(id), { store: req.body?.store_id, copy });
     return d.listView();
   }));
 

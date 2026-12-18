@@ -434,7 +434,17 @@ export async function readTodo(request: <T>(type: string, payload: Record<string
  */
 export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, added: (unmatched: number[]) => void): MirrorList {
   return {
-    rows: () => kitchen.shopping().map((i) => ({ id: i.id, name: i.name, checked: i.checked })),
+    // An item on several stores' lists is one item on Alexa: the first open
+    // entry stands for it; the next one appears when that one is ticked off.
+    rows: () => {
+      const seen = new Set<string>();
+      return kitchen.shopping().sort((a, b) => a.id - b.id).filter((i) => {
+        if (i.checked) return true;
+        const k = nameKey(i.name);
+        if (seen.has(k)) return false;
+        seen.add(k); return true;
+      }).map((i) => ({ id: i.id, name: i.name, checked: i.checked }));
+    },
     check: (id, checked) => {
       if (kitchen.patchItem(id, { checked }, 'alexa')) catalog.event(id, 'alexa', 'alexa', 'checked', { checked });
       if (!checked) catalog.assign(id);

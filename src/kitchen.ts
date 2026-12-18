@@ -816,19 +816,24 @@ export class Kitchen {
   /**
    * Add lines to the list, merging into open items with the same name and a
    * compatible unit (see mergeIntoList). Returns how many were merged vs new.
+   * With `to.store_id` (a store's list chosen while adding; needs the
+   * catalogue's columns) the lines merge only into that list and land on it.
    */
-  addToShopping(lines: Array<{ name: string; qty: number | null; unit: string | null; note?: string | null; category?: string | null }>, user: string, source: { recipe_id: number; title: string } | null = null) {
+  addToShopping(lines: Array<{ name: string; qty: number | null; unit: string | null; note?: string | null; category?: string | null }>, user: string, source: { recipe_id: number; title: string } | null = null, to: { store_id: number } | null = null) {
     return this.db.transaction(() => {
-      const existing = this.shopping();
+      const all = this.shopping();
+      const existing = to ? all.filter((e: any) => e.store_id === to.store_id) : all;
       const plan = mergeIntoList(existing, lines);
       const now = new Date().toISOString();
       const up = this.db.prepare('UPDATE kitchen_shopping SET qty = ?, unit = ?, sources = ? WHERE id = ?');
       for (const [id, r] of plan.updates) {
-        const it = existing.find((e) => e.id === id)!;
+        const it = all.find((e) => e.id === id)!;
         const sources = source && !it.sources.some((s) => s.recipe_id === source.recipe_id) ? [...it.sources, source] : it.sources;
         up.run(r.qty, r.unit, JSON.stringify(sources), id);
       }
-      const ins = this.db.prepare('INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      const ins = to
+        ? this.db.prepare(`INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources, store_id, store_locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${Number(to.store_id)}, 1)`)
+        : this.db.prepare('INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
       for (const l of plan.inserts) {
         const full = lines.find((x) => nameKey(x.name) === nameKey(l.name));
         const cat = full?.category && (CATEGORIES as readonly string[]).includes(full.category) ? full.category : categoryFor(l.name);
