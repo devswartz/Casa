@@ -79,6 +79,15 @@
   // open or resumable here (not only mid-turn), so a manager is never "offline"
   // because the PC dozed off. Default true; set false to sleep as soon as work ends.
   "keepAwakeManagers": true,
+  // Windows only: also keep it awake while a harness or ComfyUI job runs or is
+  // queued on this PC (local harnessd /v1/lock + /v1/jobs and ComfyUI /queue,
+  // polled every 30 s). Sessions always hold it while working: a turn in
+  // progress (no time limit) or background tasks still running. Default true.
+  "keepAwakeJobs": true,
+  // A turn with no tool call in flight, no background task and nothing from
+  // Claude Code for this many minutes is dead and stops holding the PC (the
+  // session is told). 0 = never. Default 30.
+  "keepAwakeStallMinutes": 30,
   // How often to look for new transcript lines, in seconds.
   "scanIntervalSec": 15
   // Offsets persist in scan-state.json beside this file unless

@@ -101,6 +101,9 @@ export class RunnerSession {
     this.attempt = 0;               // the launch attempt whose prompt stream is current (run)
     this.done = null;
     this.bg = new Set();            // live background task ids (SDK background_tasks_changed)
+    // The last sign of life from Claude Code (any SDK message) or a status
+    // change: keep-awake (src/awake.mjs sessionWork) tells a dead turn from a long one.
+    this.lastActivityAt = Date.now();
     // Tool calls of the main thread in flight (tool_use seen, no tool_result
     // yet): a pause's deadline stop waits for these to finish (runner.mjs pauseStop).
     this.tools = new Set();
@@ -120,6 +123,7 @@ export class RunnerSession {
     if (this.status === status && !detail) return;
     if (this.status === 'fault' && status !== 'fault') return;   // a fault is final
     this.status = status;
+    this.lastActivityAt = Date.now();
     this.statusDetail = detail;
     this.o.emit({ k: 'status', status, detail });
   }
@@ -363,6 +367,7 @@ export class RunnerSession {
   }
 
   async handle(m) {
+    this.lastActivityAt = Date.now();
     await this.handleOne(m);
     // A team session's bookkeeping (usage, context, turn ends) sees every
     // message, after the session's own status has been updated.
@@ -425,6 +430,8 @@ export class RunnerSession {
       this.bg = new Set((m.tasks ?? []).filter((t) => !t.ambient).map((t) => t.task_id));
       try { this.o.heavy?.bgTasks((m.tasks ?? []).map((t) => t.task_id)); } catch { /* bookkeeping only */ }
       if (!this.bg.size && this.status === 'idle') this.armIdle();
+      // Background work keeps the PC awake (src/awake.mjs): the runner looks again now.
+      try { this.o.workChanged?.(); } catch { /* bookkeeping only */ }
       return;
     }
     // A turn nobody pushed: the SDK resumed the session itself (a background

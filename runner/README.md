@@ -527,14 +527,49 @@ its own exit, says it was **ended from outside** (TerminateProcess: on Windows
 `Get-Content $env:LOCALAPPDATA\casa-runner\runner.log -Tail 50 -Wait` follows
 it. The bootstrap's switch-over writes `switch-over.log` beside it.
 
-**Keep-awake** (`src/awake.mjs`): while any session is mid-turn (starting,
-running or waiting on Devon), and for 2 min after, the runner holds the PC out
-of idle sleep through one hidden `powershell` child calling
+**Keep-awake** (`src/awake.mjs`): while anything on this runner is working,
+and for 2 min after, the runner holds the PC out of idle sleep through one hidden `powershell` child calling
 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`. No admin, and
 the display may still sleep. The child exits when its stdin closes or the
 runner's process exits, so a crashed runner never leaves the PC held. Each
 transition is one `keep-awake:` line in the log; `powercfg /requests` shows
 the hold under SYSTEM while it is on. Other platforms do nothing.
+
+What counts as working (2026-12-18, `sessionWork` and `JobWatch`). homepc slept
+16:38-17:38 under a Game Design worker whose turn had *ended* while its Godot
+test suite ran as a background task (`run_in_background` Bash plus a Monitor):
+the session was `idle`, so only the 2 min grace stood between it and sleep.
+Now the PC is held, with **no time limit**, while any session here has:
+
+- a turn in progress (starting/running), including one long tool call with no
+  output at all (a 3 h headless test run is fine);
+- a question or approval waiting for an answer;
+- background tasks it started still running (the SDK's
+  `background_tasks_changed`; ambient watchers excluded), whether or not its
+  turn has ended. A worker whose team node is put away (reported done/failed/
+  blocked, stopped, merged, archived) does not hold for leftovers;
+- or this PC has a **harness or ComfyUI job** running or queued (config
+  `keepAwakeJobs`, default `true`). The runner polls its own machine every
+  30 s: harnessd `GET /v1/lock` (GPU/CPU holders including casa imagegen
+  leases, and waiters) and `GET /v1/jobs` (state `queued`, `waiting_gpu` or
+  `running`), and ComfyUI `GET /queue` (running or pending prompts, which also
+  covers a job from Devon's own browser tab). A daemon that is not running or
+  not installed holds nothing (its jobs die with it); any other failure (a
+  timeout, an HTTP error) keeps what that service last said, and each new
+  error is logged once.
+
+A hung turn is never cut off by time alone. The only exception is a turn that
+is **clearly dead**: running, no tool call in flight, no background task, and
+nothing at all from Claude Code (not even a stream event) for
+`keepAwakeStallMinutes` (default 30; 0 = never). It stops holding the PC, and
+the session gets a note ("This turn looks stuck … no longer keeps Home PC
+awake. Interrupt it or send a message.") plus a `WARNING keep-awake:` log
+line; any later sign of life holds again. Long holds stay visible instead: the
+log repeats `keep-awake: still holding the PC awake (N h): <what>` every hour,
+and a session that has held the PC for 4 h gets a note ("Still keeping Home
+PC awake after 4 h (…). Expected for a long job; if it is stuck, stop it."),
+again every 4 h. Each acquire line names what holds it (e.g. `worker
+0c75ca26: 2 background tasks still running`).
 
 Managers (config `keepAwakeManagers`, default `true`; 2026-12-18): the hold is
 also kept, with no 2 min limit, while any manager session (a top session with
@@ -543,7 +578,7 @@ not archived and not stopped/rotated/done/failed/merged. A sleeping PC made
 the Game Design manager read offline in the Claude page. It is re-checked on
 every status change and each minute, so archiving the last manager starts the
 2 min grace. Exiting the runner (or a crash) still releases it, as above. Set
-`"keepAwakeManagers": false` to hold only mid-turn, as before. The Claude page
+`"keepAwakeManagers": false` to hold only while working (above). The Claude page
 tells the two apart: a machine casa can wake reads "PC asleep" (a message sent
 wakes it); otherwise "Runner offline"; a wake that found the PC up with no
 runner says "Runner not running".

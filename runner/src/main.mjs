@@ -23,7 +23,9 @@ import { Runner, RESTART_RESUME_DELAY_MS } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
 import { Updater, makeRun, updateEnv } from './update.mjs';
 import { gitEnv } from './runner.mjs';
-import { keepAwakeFor } from './awake.mjs';
+import { JobWatch, keepAwakeFor } from './awake.mjs';
+import { harnessCall } from './harness.mjs';
+import { comfyCall } from './comfy.mjs';
 
 // LOCK 1. Before anything else is even loaded: an Anthropic credential in
 // this process's own environment is a misconfiguration we refuse to run with,
@@ -110,9 +112,11 @@ const scanner = config.scan ? new Scanner({
 }) : null;
 // Windows only: no idle sleep while a session works (src/awake.mjs).
 const awake = keepAwakeFor(process.platform);
+// ...and while a harness or ComfyUI job runs here (polled locally; config keepAwakeJobs).
+const jobWatch = awake ? new JobWatch({ harness: harnessCall, comfy: comfyCall }) : null;
 runner = new Runner({
   config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
-  updater, code, exit: (c) => stop(c), awake, configPath,
+  updater, code, exit: (c) => stop(c), awake, jobWatch, configPath,
   // save_to_library uploads to the host the link dials, with the link's credential (src/library-save.mjs).
   // A getter: it follows the URL the link is on now (LAN or its fallback).
   casaHttp: { get base() { return httpBase(link.url); }, auth: authHeader(config.runner, secret) },
@@ -158,6 +162,7 @@ function stop(code = 0) {
   runner.stopHygiene();
   runner.vault?.stop();
   for (const s of runner.sessions.values()) s.close('closed');
+  jobWatch?.stop();
   awake?.stop();
   link.stop();
   setTimeout(() => process.exit(code), 1500);

@@ -33,6 +33,7 @@ import { probeHost, sendWake } from './wake.mjs';
 import { comfyCall, generateImage, runWorkflow, imageStatus } from './comfy.mjs';
 import { wakePc } from './wakepc.mjs';
 import { harnessCall, HARNESS_TOOLS } from './harness.mjs';
+import { LONG_HOLD_MS, sessionWork } from './awake.mjs';
 import { compactAtFor, compactEnv, contextConfig, kTok, kindOf } from './context.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
@@ -315,7 +316,12 @@ export class Runner {
     this.makeProcGuard();
     // The manager hold also changes with no session event (archived, resumed, a
     // restart that finds managers on disk), so look again now and every minute.
+    // It also re-checks stalled turns and long holds, and the local harness /
+    // ComfyUI job watch (src/awake.mjs JobWatch) calls it when that changes.
     if (this.o.awake) {
+      this.awakeBook = new Map();   // sid -> {since, stalled, noted} (noteBusy)
+      this.jobWatch = this.c.keepAwakeJobs ? (this.o.jobWatch ?? null) : null;
+      if (this.jobWatch) { this.jobWatch.onChange = () => this.noteBusy(); this.jobWatch.start?.(); }
       this.noteBusy();
       const t = setInterval(() => this.noteBusy(), 60_000);
       t.unref?.();
@@ -748,10 +754,50 @@ export class Runner {
   }
 
   // ------------------------------------------------------------ frames ---
-  /** Tells the keep-awake whether any session here is mid-turn. */
+  /**
+   * Tells the keep-awake whether anything here is working (src/awake.mjs):
+   * a session's turn in progress (no time limit), a question waiting, its
+   * background tasks still running, or a harness/ComfyUI job on this PC. A
+   * turn that is clearly dead (sessionWork 'stalled') does not hold the PC,
+   * and the session is told so; a session holding the PC for LONG_HOLD_MS is
+   * told that too (and again each period), so a hung job stays visible.
+   */
   noteBusy() {
     if (!this.o.awake) return;
-    this.o.awake.update([...this.sessions.values()].some((s) => !s.closed && MID_TURN.includes(s.status)), this.managerOpen());
+    const now = Date.now();
+    const book = this.awakeBook ?? (this.awakeBook = new Map());
+    const why = [];
+    for (const [sid, s] of this.sessions) {
+      const n = this.team?.nodes.get(sid);
+      const finished = !!n && (n.retired || NO_RESUME_STATES.includes(n.state) || n.state === 'merged');
+      const w = sessionWork(s, { now, stallMs: this.c.keepAwakeStallMinutes * 60_000, finished });
+      let b = book.get(sid);
+      if (!w) { book.delete(sid); continue; }
+      if (!b) { b = { since: now, stalled: false, noted: 0 }; book.set(sid, b); }
+      const who = `${n?.role ?? 'session'} ${sid.slice(0, 8)}`;
+      if (w.kind === 'stalled') {
+        if (!b.stalled) {
+          b.stalled = true;
+          const min = Math.round(w.quietMs / 60_000);
+          this.log(`WARNING keep-awake: ${who} looks stuck (running, no tool call in progress, nothing from Claude Code for ${min} min); it no longer keeps this PC awake`);
+          this.emitFor(sid)({ k: 'note', level: 'warn', text: `This turn looks stuck: nothing from Claude Code for ${min} min and no tool call in progress, so it no longer keeps ${this.c.machine} awake. Interrupt it or send a message.` });
+        }
+        continue;
+      }
+      if (b.stalled) { b.stalled = false; b.since = now; b.noted = 0; }
+      why.push(`${who}: ${w.what}`);
+      // Long holds: said in the session every LONG_HOLD_MS (waiting for an answer is already shown as such).
+      const held = now - b.since;
+      if (w.kind !== 'waiting' && held >= (b.noted + 1) * LONG_HOLD_MS) {
+        b.noted = Math.floor(held / LONG_HOLD_MS);
+        const h = Math.round(held / 3600_000);
+        this.log(`keep-awake: ${who} has kept this PC awake for ${h} h (${w.what})`);
+        this.emitFor(sid)({ k: 'note', level: 'warn', text: `Still keeping ${this.c.machine} awake after ${h} h (${w.what}). Expected for a long job; if it is stuck, stop it.` });
+      }
+    }
+    for (const sid of book.keys()) if (!this.sessions.has(sid)) book.delete(sid);
+    if (this.jobWatch?.what) why.push(this.jobWatch.what);
+    this.o.awake.update(why.length > 0, this.managerOpen(), why.join('; ').slice(0, 400));
   }
 
   /**
@@ -855,6 +901,7 @@ export class Runner {
       turnOk: () => this.resumer.clear(sid, 'its next turn finished normally'),
       delta: (text) => this.o.link.send({ type: 'delta', sid, text }),
       upload: this.upload(sid),
+      workChanged: () => this.noteBusy(),
       idleMs: this.c.idleMinutes * 60_000,
       maxFileBytes: this.c.maxFileMB * 1024 * 1024,
       account: acct, accountReason: pick.reason ?? null, machine: this.c.machine,

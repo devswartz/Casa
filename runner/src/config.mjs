@@ -75,6 +75,10 @@ export function parseConfig(text) {
     scan: c.scan !== false,
     // Hold a Windows PC awake while any manager session is open or resumable (src/awake.mjs). Default on.
     keepAwakeManagers: c.keepAwakeManagers !== false,
+    // ...and while a harness or ComfyUI job runs or waits on this PC (local /v1/lock, /v1/jobs, /queue polled every 30 s). Default on.
+    keepAwakeJobs: c.keepAwakeJobs !== false,
+    // A turn with no tool in flight, no background task and nothing from Claude Code for this long is dead: it stops holding the PC (said in the session). 0 = never.
+    keepAwakeStallMinutes: Number.isFinite(c.keepAwakeStallMinutes) && c.keepAwakeStallMinutes >= 0 ? c.keepAwakeStallMinutes : 30,
     scanStateFile: c.scanStateFile ? String(c.scanStateFile) : null,
     scanIntervalSec: Number.isFinite(c.scanIntervalSec) && c.scanIntervalSec >= 2 ? c.scanIntervalSec : 15,
     // Manager/worker teams (src/team.mjs). Worktrees live in a runner-owned

@@ -495,8 +495,13 @@ Job id: `hj_<yyyymmdd>_<hhmmss>_<6 hex>`. Sortable and readable.
   greater than 60 s against its monotonic clock, or a `WM_POWERBROADCAST`
   resume. CUDA contexts are unreliable after S3, so the running step is
   killed and the job becomes `interrupted` ("PC slept 14:40–15:52 during step
-  3"). Retry is the same as above. The harness **never holds the PC awake**.
-  On AC homepc does not sleep, so this only matters on battery.
+  3"). Retry is the same as above. harnessd itself never holds the PC awake;
+  the casa runner on the same PC does (2026-12-18, runner README
+  "Keep-awake"): it polls `GET /v1/lock`, `GET /v1/jobs` and ComfyUI `/queue`
+  every 30 s and keeps the PC out of idle sleep while any job is `queued`,
+  `waiting_gpu` or `running`, or any lock holder/waiter or ComfyUI prompt
+  exists, then 2 min more. (homepc does idle-sleep on AC: it slept under a
+  worker on 2026-12-18.)
 - casa side: if homepc is unreachable, `harness_job` returns 503
   `harness_offline` with the last state casa saw. The job's truth stays on
   homepc and reappears when homepc does.
@@ -1276,7 +1281,7 @@ story.
 | Timeout | `failed` `timeout`, process tree killed, partial outputs kept | |
 | Engine crash | `failed` `engine_crashed`, exit code + stderr tail | |
 | Daemon restart mid-job | `interrupted`, step named; `retry` resumes | |
-| PC slept mid-job | `interrupted` "PC slept HH:MM–HH:MM during step N" | harness never holds the PC awake |
+| PC slept mid-job | `interrupted` "PC slept HH:MM–HH:MM during step N" | the runner holds the PC awake while a job runs (runner README "Keep-awake") unless its runner is down |
 | Devon using the GPU (game) | 409 `gpu_busy_devon` naming the processes; or visible `waiting_gpu` with `wait_for_gpu_s` | never preempts Devon, never preempts a running step |
 | GPU held by an imagegen job | `waiting_gpu`, `holder_ahead: "imagegen job …"` | and vice versa for imagegen |
 | ComfyUI down | comfyui steps `failed` `comfyui_down` with the reason; `capabilities.gpu.comfyui.up=false` | |

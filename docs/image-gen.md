@@ -114,8 +114,10 @@ Devon's own (admin cookie, the Library's surface gate; anyone else 404):
 
 ## Waking homepc
 
-homepc sleeps (S3) only on battery idle; on AC its sleep is "never" (left as
-Devon set it). If it is asleep, `wake: true` (tools and HTTP) makes casa send
+homepc does idle-sleep (S3), on AC too (it slept under a worker on
+2026-12-18). Its runner holds it awake while a session works, while a ComfyUI
+prompt is running or queued, and while a harness job or GPU lease is active,
+then 2 min more (`runner/README.md` "Keep-awake"). If it is asleep, `wake: true` (tools and HTTP) makes casa send
 its existing Wake-on-LAN (the Wake button's path: ct105's runner sends the
 magic packet, see `runner/README.md` "Waking a sleeping machine" and
 `docs/ops/wake-homepc.md`), waits up to 5 min for the runner, then up to 90 s
