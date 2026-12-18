@@ -3,7 +3,8 @@
 // the routes through Fastify inject.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import Fastify from 'fastify';
 import sharp from 'sharp';
 import { tmpDir } from './tmp.mjs';
@@ -12,7 +13,7 @@ import {
   mergeQty, mergeIntoList, categoryFor, extractJsonLdRecipe, isoMinutes, parseYield, htmlToText, decodeEntities,
   mondayOf, addDays, cleanRecipe,
 } from '../dist/kitchen.js';
-import { draftFromModel, importFromUrl, importFromPhoto, checkUrl, RECIPE_SCHEMA } from '../dist/kitchen-import.js';
+import { draftFromModel, importFromUrl, importFromPhoto, rotateStoredPhoto, storePhoto, checkUrl, RECIPE_SCHEMA } from '../dist/kitchen-import.js';
 import { registerKitchenRoutes } from '../dist/kitchen-routes.js';
 import { fmtQty, amount, textToLines, linesToText, factorFor, mondayOf as webMonday } from '../web/assets/kitchen-view.js';
 
@@ -410,6 +411,46 @@ test('routes: week plan and the week to the list', async () => {
   assert.equal((await call('GET', `${K}/plan?week=nope`)).status, 400);
 });
 
+test('photos: every EXIF orientation is applied once and the tag is dropped', async () => {
+  const dir = tmpDir();
+  for (let o = 1; o <= 8; o++) {
+    const src = await sharp({ create: { width: 40, height: 30, channels: 3, background: '#c84' } }).jpeg().withMetadata({ orientation: o }).toBuffer();
+    assert.equal((await sharp(src).metadata()).orientation, o);
+    const file = await storePhoto(dir, 7, src);
+    const m = await sharp(join(dir, file)).metadata();
+    assert.equal(m.orientation === undefined || m.orientation === 1, true, `orientation ${o} dropped`);
+    assert.deepEqual([m.width, m.height], o >= 5 ? [30, 40] : [40, 30], `orientation ${o}`);
+  }
+});
+
+test('photos: rotating keeps the original file', async () => {
+  const dir = tmpDir();
+  const file = await storePhoto(dir, 3, await jpeg());
+  const next = await rotateStoredPhoto(dir, 3, file, 270);
+  assert.notEqual(next, file);
+  assert.ok(existsSync(join(dir, 'originals', file)));
+  const m = await sharp(join(dir, next)).metadata();
+  assert.deepEqual([m.width, m.height], [30, 40]);
+  await assert.rejects(rotateStoredPhoto(dir, 3, file, 45), /90, 180 or 270/);
+});
+
+test('routes: rotate a sideways photo keeps the original', async () => {
+  const { call, f } = await app({ llm: async () => recipeModel, fetch: page(longText) });
+  const id = (await call('POST', `${K}/recipes`, pancakes)).body.recipe.id;
+  assert.equal((await call('POST', `${K}/recipes/${id}/photo/rotate`, { deg: 90 })).status, 404);
+  const up = await f.inject({ method: 'PUT', url: `${K}/recipes/${id}/photo`, payload: await jpeg(), headers: { 'content-type': 'image/jpeg' } });
+  const before = up.json().recipe.photo;
+  assert.equal((await call('POST', `${K}/recipes/${id}/photo/rotate`, { deg: 45 })).status, 400);
+  const r = await call('POST', `${K}/recipes/${id}/photo/rotate`, { deg: 90 });
+  assert.equal(r.status, 200);
+  const after = r.body.recipe.photo;
+  assert.notEqual(after, before);
+  const img = await call('GET', `${K}/photos/${after}`);
+  const m = await sharp(img.body).metadata();
+  assert.deepEqual([m.width, m.height], [30, 40]);
+  assert.equal((await call('GET', `${K}/photos/${before}`)).status, 404);
+});
+
 test('routes: photo upload, serve, delete; import routes', async () => {
   let asked = 0;
   const { call, f } = await app({ llm: async () => { asked++; return recipeModel; }, fetch: page(longText) });
@@ -476,11 +517,15 @@ test('web: quantities, units, editor lines, week start', () => {
 test('web: wiring (More link, view, stylesheet, cache version)', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/kitchen-view\.js\?v=108'\)/);
+  assert.match(app, /import\('\.\/kitchen-view\.js\?v=109'\)/);
   assert.match(app, /\['kitchen', 'Kitchen', 'restaurant'\]/, 'Kitchen is a primary tab');
   assert.match(app, /\['lab', 'Lab', 'monitoring', 'metrics'/, 'Lab lives under More');
   assert.match(app, /S\.me\.kitchen === true/);
   assert.match(html, /<section id="view-kitchen" class="view panelui">/);
-  assert.match(html, /kitchen\.css\?v=108/);
+  assert.match(html, /kitchen\.css\?v=109/);
   assert.doesNotMatch(html, /\?v=9[234]\b/);
+  const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
+  assert.match(kv, /kitchen-lightbox\.js\?v=109/);
+  assert.match(kv, /class="khero" data-zoom/);
+  assert.match(readFileSync(new URL('../web/assets/kitchen.css', import.meta.url), 'utf8'), /\.klight\{[^}]*touch-action:none/);
 });

@@ -12,7 +12,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import sharp from 'sharp';
 import { randomBytes } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   KitchenError, cleanTags, decodeEntities, extractJsonLdRecipe, htmlToText, parseIngredientLine, type Draft,
@@ -273,6 +273,27 @@ export async function storePhoto(dir: string, recipeId: number, buf: Buffer): Pr
   const file = `${recipeId}-${randomBytes(6).toString('hex')}.jpg`;
   writeFileSync(join(dir, file), out);
   return file;
+}
+
+/**
+ * Turn a stored photo by 90/180/270 degrees (for a picture whose pixels are sideways
+ * and carry no EXIF to say so). Writes a new file, never edits the old one, and keeps
+ * the old file under `originals/` so nothing is lost. Returns the new file name.
+ */
+export async function rotateStoredPhoto(dir: string, recipeId: number, file: string, deg: number): Promise<string> {
+  if (![90, 180, 270].includes(deg)) throw new KitchenError(400, 'deg must be 90, 180 or 270.');
+  if (!/^[\w-]+\.jpg$/.test(file)) throw new KitchenError(404, 'No such photo.');
+  let out: Buffer;
+  try {
+    out = await sharp(join(dir, file)).rotate().rotate(deg).jpeg({ quality: 88 }).toBuffer();
+  } catch {
+    throw new KitchenError(422, 'The photo file could not be read.');
+  }
+  mkdirSync(join(dir, 'originals'), { recursive: true });
+  try { copyFileSync(join(dir, file), join(dir, 'originals', file)); } catch { /* keep going: the new file is what matters */ }
+  const next = `${recipeId}-${randomBytes(6).toString('hex')}.jpg`;
+  writeFileSync(join(dir, next), out);
+  return next;
 }
 
 /** Download an imported recipe's picture. Throws a KitchenError with the reason. */

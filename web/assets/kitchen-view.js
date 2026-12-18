@@ -27,9 +27,10 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=108';
-import { svg } from './icons.js?v=108';
-import { createReceipts } from './receipts-view.js?v=108';
+import { esc } from './parts.js?v=109';
+import { svg } from './icons.js?v=109';
+import { createReceipts } from './receipts-view.js?v=109';
+import { openLightbox } from './kitchen-lightbox.js?v=109';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -333,7 +334,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     let src = '';
     if (r.source_url) { try { src = `<a class="ksrc" href="${esc(r.source_url)}" target="_blank" rel="noopener noreferrer">${esc(new URL(r.source_url).hostname.replace(/^www\./, ''))}</a>`; } catch { /* bad url */ } }
     return `<article class="krecipe">
-      ${r.photo ? `<div class="khero"><img src="${photoUrl(r.photo)}" alt=""></div>` : ''}
+      ${r.photo ? `<div class="khero" data-zoom role="button" tabindex="0" aria-label="View the photo full screen"><img src="${photoUrl(r.photo)}" alt=""></div>` : ''}
       <div class="kcard">
         <div class="ktitle"><h3>${esc(r.title)}</h3><button type="button" class="kfav${r.fav ? ' on' : ''}" data-fav aria-pressed="${!!r.fav}" aria-label="${r.fav ? 'Remove from my favourites' : 'Add to my favourites'}">${r.fav ? '★' : '☆'}</button></div>
         ${needsHtml(r)}
@@ -775,6 +776,20 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       loadRecipes(); return;
     }
     const r = S.recipe;
+    if (t.closest('[data-zoom]') && r?.photo) {
+      const id = r.id;
+      openLightbox(photoUrl(r.photo), {
+        // Turn a photo whose pixels are sideways; the old file is kept on the server.
+        onRotate: async (deg) => {
+          try {
+            const d = await call(`/api/v1/kitchen/recipes/${id}/photo/rotate`, json('POST', { deg }));
+            if (S.recipe?.id === id) { S.recipe = d.recipe; S.recipes = null; paint(); }
+            return photoUrl(d.recipe.photo);
+          } catch (e) { say(e.message, true); throw e; }
+        },
+      });
+      return;
+    }
     if (t.closest('[data-fav]') && r) {
       try { const d = await call(`/api/v1/kitchen/recipes/${r.id}/favourite`, json('PUT', { on: !r.fav })); r.fav = d.fav; paint(); } catch (e) { say(e.message, true); }
       return;
@@ -1053,6 +1068,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   }
 
   function onKey(ev) {
+    if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches?.('[data-zoom]')) { ev.preventDefault(); ev.target.click(); return; }
     // Enter adds (Shift+Enter is a new line for several items at once).
     if (ev.key === 'Enter' && !ev.shiftKey && ev.target.matches('[data-add] textarea')) { ev.preventDefault(); ev.target.form.requestSubmit(); }
   }

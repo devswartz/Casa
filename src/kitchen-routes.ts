@@ -8,7 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { CATEGORIES, Kitchen, KitchenError, cleanRecipe, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
-import { fetchImage, importFromPhoto, importFromUrl, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
+import { fetchImage, importFromPhoto, importFromUrl, rotateStoredPhoto, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
 import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, contentHash, croutonKey, ensureDir, knownRecipes, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
 import { ImportFailed, duplicateReason, findDuplicates, formFields, importFromText, importLink, recipeRows, shareRedirect, suggestTitle, type BrowserFetch, type SocialReader } from './kitchen-add.js';
@@ -139,6 +139,18 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     const id = idOf(req.params.id);
     if (!id || !kitchen.setPhoto(id, null, p.user)) return notFound(reply);
     log(p, 'DELETE /api/v1/kitchen/recipes/:id/photo', String(id));
+    return { recipe: kitchen.getRecipe(id, p.user) };
+  }));
+
+  /** Turn a sideways photo (its pixels, not EXIF, are wrong). The old file is kept in photos/originals. */
+  app.post('/api/v1/kitchen/recipes/:id/photo/rotate', guard(async (req, reply, p) => {
+    const id = idOf(req.params.id);
+    const r = id && kitchen.getRecipe(id, p.user);
+    if (!r) return notFound(reply);
+    if (!r.photo) return reply.code(404).send({ error: 'This recipe has no photo.' });
+    const deg = Number((req.body as any)?.deg);
+    kitchen.setPhoto(id, await rotateStoredPhoto(kitchen.photosDir, id, r.photo, deg), p.user);
+    log(p, 'POST /api/v1/kitchen/recipes/:id/photo/rotate', String(id), { deg });
     return { recipe: kitchen.getRecipe(id, p.user) };
   }));
 
