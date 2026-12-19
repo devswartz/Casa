@@ -15,7 +15,7 @@
   color:var(--mute);font-weight:650;font-size:14.5px;text-decoration:none}
 .md-switch a svg{font-size:19px}
 .md-switch a.on{background:#f6f7f9;color:#10141b}
-body.md-on #view-books,body.md-on #view-movies{padding-top:calc(env(safe-area-inset-top) + 68px)}
+body.md-on #view-books,body.md-on #view-movies,body.md-on #view-music{padding-top:calc(env(safe-area-inset-top) + 68px)}
 body.md-on .mv-top,body.md-on .bk-top{top:calc(env(safe-area-inset-top) + 57px)}
 @media (min-width:1024px){.md-bar{left:var(--side,228px)}}
 

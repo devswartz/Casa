@@ -230,6 +230,11 @@ export const env = {
   signingSecret: process.env.CASA_SIGNING_SECRET ?? '',
   publicBase: (process.env.CASA_PUBLIC_BASE ?? '').replace(/\/+$/, ''),
 
+  /** Music: Spotify Connect (docs/spotify.md). No client id = Music says it is not set up. */
+  spotifyClientId: (process.env.SPOTIFY_CLIENT_ID ?? '').trim(),
+  spotifyClientSecret: (process.env.SPOTIFY_CLIENT_SECRET ?? '').trim(),
+  spotifyRedirectUri: (process.env.SPOTIFY_REDIRECT_URI ?? 'https://home.devswartz.com/api/v1/spotify/callback').trim(),
+
   // Upstreams. An empty value disables that surface rather than erroring.
   frigateUrl: (process.env.CASA_FRIGATE_URL ?? '').replace(/\/+$/, ''),
   jellyfinUrl: (process.env.CASA_JELLYFIN_URL ?? '').replace(/\/+$/, ''),

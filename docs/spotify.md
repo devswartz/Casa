@@ -1,0 +1,156 @@
+# Music: Spotify on the Echo Dots
+
+Media → **Music** (`#music`) plays Spotify on the house's Echo Dots through
+**Spotify Connect**, using the Spotify Web API. Each person links **their own**
+Spotify account (Devon and Vida separately); casa never shares one person's
+Spotify with the other.
+
+What it does: link / unlink your Spotify, search (songs, albums, artists,
+playlists), your playlists, the list of speakers Spotify can see (the Echo Dots
+appear here), move playback to a speaker, play / pause / next / previous,
+volume, and what is playing now.
+
+## What it cannot do (honestly)
+
+- **One speaker at a time.** Spotify Connect plays on one device. Alexa
+  multi-room groups ("Everywhere", "Downstairs") are an Alexa feature and are
+  not Spotify Connect devices, so casa cannot start a group. For several Dots
+  at once, ask Alexa: "Alexa, play Spotify everywhere". The page says this
+  under the speaker list.
+- **Premium only for playback.** Spotify allows remote control (transfer, play,
+  pause, skip, volume) for Premium accounts only. A free account can still
+  link, search and see playlists; casa says "not Premium" instead of failing
+  silently.
+- A Dot shows up only while Spotify can reach it, and only for a Spotify account
+  that is linked in the Alexa app (below).
+
+## 1. Create the Spotify developer app (Devon, once)
+
+1. Go to <https://developer.spotify.com/dashboard> and log in with Devon's
+   Spotify account. Accept the developer terms if asked.
+2. **Create app**:
+   - App name: `Casa`
+   - App description: `Casa home app: play Spotify on our speakers`
+   - Website: `https://home.devswartz.com` (optional)
+   - **Redirect URI**: `https://home.devswartz.com/api/v1/spotify/callback`
+     (type it exactly, then press **Add**; no trailing slash)
+   - "Which API/SDKs are you planning to use?": tick **Web API**
+   - Tick the terms box, **Save**.
+3. Open the app → **Settings**. Copy the **Client ID**. A client secret is
+   **not needed**: casa uses the authorization-code flow with PKCE.
+4. Still in the app → **User Management**: the app starts in *development
+   mode*, where only listed Spotify accounts may use it. Add **Devon** and
+   **Vida** (name and the email of each Spotify account). Without this, linking
+   fails or every call says "not on its user list" (casa shows that reason and
+   points here).
+
+## 2. Set the env vars on CT117
+
+Edit `/opt/casa/.env` on CT117 (it is gitignored and lives only on the box):
+
+```
+SPOTIFY_CLIENT_ID=<the Client ID from step 1.3>
+```
+
+Optional:
+
+```
+# Only if you prefer the confidential-client form; PKCE works without it.
+SPOTIFY_CLIENT_SECRET=<the Client secret>
+# Only if casa is ever served from another address. Must match the dashboard exactly.
+SPOTIFY_REDIRECT_URI=https://home.devswartz.com/api/v1/spotify/callback
+```
+
+Then recreate the container so it reads the new environment:
+
+```
+ssh root@192.168.12.151 'cd /opt/casa && docker compose up -d api'
+```
+
+(The next normal deploy, `bash /opt/casa/scripts/deploy.sh`, does the same.)
+Until `SPOTIFY_CLIENT_ID` is set, Music says "Spotify is not set up on this
+casa yet" and does nothing else.
+
+## 3. Link Spotify to Alexa so the Dots become Connect devices
+
+1. In the **Alexa app**: **More → Settings → Music & Podcasts → Link New
+   Service → Spotify**, and log in with the Spotify account (Devon's).
+2. Optional: **Default Services** → set Spotify as the default for music.
+3. Check: open the Spotify app on a phone → the speaker/devices icon. The Echo
+   Dots should be listed by their Alexa names. If they are there, casa will
+   list them too.
+4. **Vida**: her own Spotify must also be linked to Alexa for the Dots to
+   appear under her Spotify. With an Amazon Household / Alexa voice profile,
+   each adult links their own Spotify in the Alexa app under their own
+   profile. If she does not, casa will show her "Spotify sees no speakers for
+   this account" (her phone and computers still appear when Spotify is open).
+
+## 4. Link each person's Spotify in casa
+
+Each person opens **Media → Music** on their own casa sign-in and taps **Link
+Spotify**. Spotify shows its account chooser (so the right person's account is
+picked even on a shared device), asks for consent, and returns to
+`/api/v1/spotify/callback`, which shows "Spotify linked" and goes back to Music.
+**Unlink** on the Music page forgets that person's tokens on casa (to revoke
+the app on Spotify's side too: spotify.com → Account → Apps → Casa → Remove
+access).
+
+## How it works
+
+- Server: `src/spotify.ts` (client, PKCE, token store, plain reasons) and
+  `src/spotify-routes.ts` (routes). Web: `web/assets/music-view.js`,
+  `web/assets/music.css`. Tests: `test/spotify.test.mjs` (mocked fetch).
+- Every route is behind the `media` surface (the same gate as Movies & TV) and
+  acts as the signed-in casa person with their own Spotify link.
+- **Tokens**: `/opt/casa/data/spotify/tokens.json` on CT117 (`/data/spotify/…`
+  inside the container), mode 0600, keyed by casa person. `data/` is
+  gitignored. Tokens are never sent to the browser, logged or printed. Access
+  tokens are refreshed a minute before they expire (one refresh at a time per
+  person); a refresh Spotify rejects (`invalid_grant`, e.g. access removed)
+  drops the link and Music says "Link Spotify again".
+- **The callback** is the one route with no casa credential: Spotify's
+  redirect carries a `state` that casa minted, single-use and valid for 10
+  minutes, for the signed-in person who pressed Link. `src/server.ts` exempts
+  exactly `GET /api/v1/spotify/callback` from the auth hook.
+- Scopes: `user-read-private` (Premium or not), `user-read-playback-state`,
+  `user-modify-playback-state`, `user-read-currently-playing`,
+  `playlist-read-private`, `playlist-read-collaborative`.
+
+### API (`/api/v1/spotify`)
+
+| Method & path | Does |
+|---|---|
+| `GET /status` | configured, linked, account (name, product, premium), reason, group note, redirect URI |
+| `POST /link` | `{ url }` to send the browser to Spotify |
+| `DELETE /link` | unlink this person |
+| `GET /callback` | Spotify's redirect (HTML page) |
+| `GET /search?q=&type=track,album,artist,playlist` | slimmed results; `reason` when nothing found |
+| `GET /playlists` | this person's playlists |
+| `GET /devices` | Connect devices (Echo Dots), `group_note`, `reason` when none |
+| `PUT /transfer {device_id, play?}` | move playback to that speaker |
+| `PUT /play {device_id?, context_uri?, uris?, offset_uri?}` | play an album/artist/playlist, tracks, or resume |
+| `PUT /pause`, `POST /next`, `POST /previous` `{device_id?}` | controls |
+| `PUT /volume {percent, device_id?}` | 0–100 |
+| `GET /now` | what plays, where, progress; `reason` when nothing |
+
+Errors are `{ error, service: "spotify", reason }` with a plain reason:
+`not_configured` 503, `not_linked` 401, `premium_required` 403,
+`not_allowlisted` 403 (development mode, person not on the user list),
+`no_active_device` 409, `spotify_unreachable` 502, `spotify_error` 502,
+`rate_limited` 429, `token_store_unreadable` 500.
+
+## Not verified yet
+
+Built and tested against a mocked Spotify only. Not yet checked for real:
+
+- that the Echo Dots appear in `/me/player/devices` for Devon's account once
+  Spotify is linked in Alexa, and that a transfer to a Dot starts it (Spotify
+  sometimes lists an idle Echo only after it was used once by voice);
+- that Vida's separately linked Spotify sees the Dots through her Alexa
+  voice profile;
+- that the CasaHub iOS app's web view completes the Spotify sign-in and comes
+  back (it should, as the page navigates within the same origin; if it opens
+  in Safari instead, link from Safari);
+- that nothing in front of home.devswartz.com blocks the callback URL;
+- Spotify's current development-mode rules (user limit, any requirement on
+  the app owner's account) — follow the dashboard if it asks for more.

@@ -126,7 +126,7 @@ test('wiring: casa reaches Movies & TV through the Media tab, gated on the media
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   assert.match(app, /\['media', 'Media', 'headphones'\]/);
   assert.match(app, /k === 'media' && allowed\.has\('media'\)/);
-  assert.match(app, /UNDER_MEDIA = new Set\(\['media', 'books', 'movies'\]\)/);
+  assert.match(app, /UNDER_MEDIA = new Set\(\['media', 'books', 'movies', 'music'\]\)/);
   assert.doesNotMatch(app, /UNDER_MORE = new Set\(\[[^\]]*'movies'/, 'Movies & TV moved from More to Media');
   assert.match(app, /MOVIES\.show\(route\)/);
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');

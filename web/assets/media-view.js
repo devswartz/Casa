@@ -2,8 +2,8 @@
  * Media: the parts Audiobooks and Movies & TV share. Pure (no DOM, no fetch)
  * except wireArt(), so test/media-view.test.mjs can run the rest in Node.
  *
- *   - The Media tab is two sections, Audiobooks (#books…) and Movies & TV
- *     (#movies…). Which one the tab opens is remembered per device; a person
+ *   - The Media tab is three sections, Audiobooks (#books…), Movies & TV
+ *     (#movies…) and Music (#music, Spotify on the Echo Dots: music-view.js). Which one the tab opens is remembered per device; a person
  *     who has never chosen gets Audiobooks (Devon, 2026-12-03: he listens far
  *     more than he watches).
  *   - Every list, grid and card draws its picture through artHtml(): a box of
@@ -11,12 +11,12 @@
  *     placeholder glyph underneath, and a lazy <img> on top that removes
  *     itself if it fails to load, uncovering the placeholder.
  */
-import { esc } from './parts.js?v=111';
-import { svg } from './icons.js?v=111';
+import { esc } from './parts.js?v=112';
+import { svg } from './icons.js?v=112';
 
 /** localStorage key for the section the Media tab opens on. */
 export const SECTION_KEY = 'casa.media.section';
-export const SECTIONS = [['books', 'Audiobooks', 'headphones'], ['movies', 'Movies & TV', 'movie']];
+export const SECTIONS = [['books', 'Audiobooks', 'headphones'], ['movies', 'Movies & TV', 'movie'], ['music', 'Music', 'music_note']];
 
 /** The remembered section, or Audiobooks. Anything unexpected is Audiobooks. */
 export function pickSection(stored) {
@@ -26,7 +26,7 @@ export function pickSection(stored) {
 /** Which Media section a route belongs to, or null if it is not a Media route. */
 export function sectionOf(route) {
   const v = String(route || '').split('/')[0];
-  return v === 'books' || v === 'movies' ? v : null;
+  return v === 'books' || v === 'movies' || v === 'music' ? v : null;
 }
 
 /**

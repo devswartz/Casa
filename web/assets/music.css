@@ -1,0 +1,50 @@
+/* Media -> Music (web/assets/music-view.js): Spotify on the Echo Dots. Phone
+   first, every target at least 44px; the Kitchen's glass-card language. */
+#view-music{
+  --mu-acc:hsl(141 63% 52%);
+  --mu-card:rgba(17,22,31,.74);
+  --mu-fill:rgba(255,255,255,.07);
+  max-width:620px;margin:0 auto;padding-bottom:28px}
+#view-music button{font:inherit;color:var(--ink);cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;border:0;background:none}
+#view-music button:disabled{cursor:default;opacity:.5}
+#view-music :focus-visible{outline:2.5px solid var(--mu-acc);outline-offset:3px}
+#view-music .dhd{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+#view-music h3{margin:18px 2px 8px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2);font-weight:700}
+#view-music h4{margin:12px 2px 6px;font-size:12px;color:var(--ink-2);font-weight:600}
+.mu-card{border-radius:22px;padding:14px;margin-bottom:10px;background:var(--mu-card);
+  backdrop-filter:blur(22px) saturate(1.6);-webkit-backdrop-filter:blur(22px) saturate(1.6);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14),0 12px 30px -18px rgba(0,0,0,.6)}
+.mu-card p{margin:0 0 10px;line-height:1.45}
+.mu-acct{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.mu-acct .mu-note{flex-basis:100%;margin:0}
+#view-music .mu-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:0 16px;border-radius:14px;background:var(--mu-acc);color:#0b1410;font-weight:650}
+#view-music .mu-btn.ghost{background:var(--mu-fill);color:var(--ink)}
+#view-music .mu-refresh{min-width:44px;padding:0}
+.mu-note{margin:0 0 10px;padding:10px 12px;border-radius:var(--r-sm,12px);background:var(--mu-fill);color:var(--ink-2);line-height:1.45;font-size:14px}
+.mu-note.bad{background:rgba(255,110,90,.14);color:#ffc2b8}
+.mu-dim{color:var(--mute);font-size:14px;line-height:1.45;margin:4px 2px}
+.mu-group{font-size:12.5px}
+.mu-art{flex:none;width:52px;height:52px;border-radius:10px;overflow:hidden;background:var(--mu-fill);display:grid;place-items:center;color:var(--mute)}
+.mu-art img{width:100%;height:100%;object-fit:cover;display:block}
+.mu-np{display:flex;gap:12px;align-items:center}
+.mu-np .mu-art{width:72px;height:72px}
+.mu-np div{display:flex;flex-direction:column;min-width:0}
+.mu-np b,.mu-np span,.mu-np em{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mu-np span{color:var(--ink-2);font-size:14px}.mu-np em{font-style:normal;color:var(--mute);font-size:12.5px;margin-top:2px}
+.mu-ctl{display:flex;justify-content:center;gap:18px;margin:12px 0 4px}
+#view-music .mu-ctl button{width:52px;height:52px;border-radius:50%;background:var(--mu-fill);display:grid;place-items:center}
+#view-music .mu-ctl button svg{width:28px;height:28px}
+#view-music .mu-ctl .mu-pp{width:60px;height:60px;background:var(--mu-acc);color:#0b1410}
+.mu-vol{display:flex;align-items:center;gap:10px;margin-top:8px;font-size:14px;color:var(--ink-2)}
+.mu-vol input{flex:1;accent-color:var(--mu-acc);min-height:44px}
+.mu-vol output{width:2.5em;text-align:right}
+.mu-devs,.mu-list{display:flex;flex-direction:column;gap:6px}
+#view-music .mu-dev,#view-music .mu-item{display:flex;align-items:center;gap:12px;min-height:56px;padding:8px 12px;border-radius:16px;background:var(--mu-card);text-align:left;width:100%}
+#view-music .mu-dev.on{box-shadow:inset 0 0 0 2px var(--mu-acc)}
+.mu-dev svg{width:24px;height:24px;flex:none}
+.mu-dev span,.mu-item span{display:flex;flex-direction:column;min-width:0;flex:1}
+.mu-dev em,.mu-item em{font-style:normal;color:var(--mute);font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mu-item b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mu-item>svg{width:22px;height:22px;flex:none;color:var(--mu-acc)}
+.mu-search{display:flex;gap:8px;margin-bottom:6px}
+.mu-search input{flex:1;min-height:44px;border-radius:14px;border:0;padding:0 14px;font:inherit;color:var(--ink);background:var(--mu-card);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}

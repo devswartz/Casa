@@ -52,6 +52,8 @@ import { registerReceiptRoutes, type SureTxn } from './receipts-routes.js';
 import { claudeReceiptLlm } from './receipts-extract.js';
 import { sure } from './upstreams.js';
 import { KitchenCatalog } from './kitchen-catalog.js';
+import { Spotify, TokenStore } from './spotify.js';
+import { registerSpotifyRoutes, SPOTIFY_CALLBACK_PATH } from './spotify-routes.js';
 import { claudeNormalizeLlm, normalizePending } from './kitchen-normalize.js';
 import { AlexaMirror, kitchenMirrorList, readTodo } from './kitchen-alexa.js';
 import { Messages } from './messages.js';
@@ -696,6 +698,8 @@ app.addHook('preHandler', async (req, reply) => {
   if (isBuildEventsPath(req.method, req.url)) return;
   // An agent reads build status with its runner's bearer (checked by the route).
   if (isAgentBuildsRead(req.method, req.url, req.headers.authorization)) return;
+  // Spotify's OAuth redirect (src/spotify-routes.ts): its single-use state names the person. Exact match.
+  if (req.method === 'GET' && req.url.split('?')[0] === SPOTIFY_CALLBACK_PATH) return;
   try {
     req.principal = await principalFor(req);
     /*
@@ -993,6 +997,14 @@ const imSocket = imessageSocket(imessage, (request) => {
   const row = sid ? sessions.get(sid) : null;
   return !!row && imCanView(row.role);
 });
+/* Music: Spotify on the Echo Dots via Spotify Connect (docs/spotify.md). Each
+   person links their own account; behind the same `media` surface as Movies & TV. */
+registerSpotifyRoutes(app, {
+  spotify: new Spotify({ clientId: env.spotifyClientId, clientSecret: env.spotifyClientSecret || undefined, redirectUri: env.spotifyRedirectUri, store: new TokenStore(env.dataDir) }),
+  audit,
+  gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media'),
+});
+
 /* The Kitchen: shared household recipes, shopping list and week plan
    (docs/kitchen.md). The `kitchen` surface when the policy names one, else
    `home` (Devon and Vida). Import reads JSON-LD first, then Claude. */
