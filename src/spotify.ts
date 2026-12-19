@@ -8,8 +8,9 @@
  *
  * The Echo Dots are ordinary Spotify Connect devices once the Spotify account
  * is linked to Alexa: casa lists them with /me/player/devices and moves
- * playback to one with a transfer. Connect plays to ONE device at a time;
- * Alexa multi-room groups are an Alexa feature Connect does not drive.
+ * playback to one with a transfer. Alexa multi-room groups are Connect devices
+ * too (one id per group), so a group plays in sync; src/music-zones.ts joins them
+ * with Home Assistant's rooms, floors and volumes.
  *
  * FAILS VISIBLY: an unreachable Spotify, an unlinked account, no active
  * device, a free (non-Premium) account or an app still in development mode
@@ -37,8 +38,12 @@ export const SCOPES = [
   'playlist-read-private',
   'playlist-read-collaborative',
 ];
-/** Said wherever a device is chosen. Honest about what Connect can and cannot do. */
-export const GROUP_NOTE = 'Spotify Connect plays on one speaker at a time. Alexa speaker groups (several Echo Dots together) are not Connect devices, so casa cannot start them; for that ask Alexa, e.g. "Alexa, play Spotify everywhere".';
+/**
+ * Said wherever a device is chosen. Alexa multi-room groups ARE Connect devices
+ * (checked live 2026-12-19: Upstairs, Downstairs and Cooking are listed, each id the
+ * leader Echo's id with an `_amzn_N` suffix), so a group plays in Alexa's own sync.
+ */
+export const GROUP_NOTE = 'Alexa speaker groups (several Echoes together, made in the Alexa app) are Spotify speakers too: pick one and it plays in sync on all of them. A group seems to show up only while Spotify can reach every speaker in it. Rooms shows each room and group with its own volume.';
 const LINK_TTL_MS = 10 * 60_000;
 const TIMEOUT_MS = 10_000;
 

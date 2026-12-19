@@ -10,7 +10,7 @@ import Fastify from 'fastify';
 import { tmpDir } from './tmp.mjs';
 import { Spotify, TokenStore, SpotifyError, explain, slimItem, GROUP_NOTE, SCOPES, DEFAULT_REDIRECT } from '../dist/spotify.js';
 import { registerSpotifyRoutes, SPOTIFY_CALLBACK_PATH, callbackPage } from '../dist/spotify-routes.js';
-import { accountHtml, devicesHtml, nowHtml, resultsHtml, playlistsHtml, reasonOf, fmtTime } from '../web/assets/music-view.js';
+import { accountHtml, resultsHtml, playlistsHtml, reasonOf, fmtTime } from '../web/assets/music-view.js';
 import { sectionOf, switcherHtml, pickSection } from '../web/assets/media-view.js';
 
 const REDIRECT = 'https://home.devswartz.com/api/v1/spotify/callback';
@@ -202,7 +202,7 @@ test('a client secret, when set, goes as Basic auth on the token call', async ()
 
 /* ---------------------------------------------------------- devices and playback */
 
-test('devices: Echo Dots are listed as Connect speakers, with the one-at-a-time note', async () => {
+test('devices: Echo Dots are listed as Connect speakers, with the group note', async () => {
   const a = await app({ routes: { 'GET /me/player/devices': () => [200, { devices: [ECHO, PHONE] }] } });
   await link(a);
   const r = await a.call('GET', `${SP}/devices`);
@@ -210,7 +210,10 @@ test('devices: Echo Dots are listed as Connect speakers, with the one-at-a-time 
   assert.deepEqual(r.body.devices.map((d) => [d.name, d.type, d.is_active]), [['Kitchen Echo Dot', 'Speaker', false], ["Devon's iPhone", 'Smartphone', true]]);
   assert.equal(r.body.reason, null);
   assert.equal(r.body.group_note, GROUP_NOTE);
-  assert.match(GROUP_NOTE, /one speaker at a time/);
+  // Alexa groups ARE Connect devices (live 2026-12-19); the old note said the opposite.
+  assert.match(GROUP_NOTE, /groups[^.]*are Spotify speakers too/);
+  assert.match(GROUP_NOTE, /in sync/);
+  assert.doesNotMatch(GROUP_NOTE, /one speaker at a time|cannot start/);
   const call = a.fake.calls.find((c) => c.path === '/v1/me/player/devices');
   assert.equal(call.headers.Authorization, 'Bearer AT1');
 });
@@ -502,35 +505,7 @@ test('web: the account card covers not set up, not linked, linked and not Premiu
   assert.match(free, /data-unlink/);
 });
 
-test('web: speakers list or a reason, always the one-at-a-time note; errors show casa\'s reason', () => {
-  const html = devicesHtml({ devices: [{ id: 'echo1', name: 'Kitchen <Dot>', type: 'Speaker', is_active: true, restricted: false }], group_note: GROUP_NOTE });
-  assert.match(html, /data-dev="echo1"/);
-  assert.match(html, /Kitchen &lt;Dot&gt;/);
-  assert.match(html, /one speaker at a time/);
-  const empty = devicesHtml({ devices: [], reason: 'Spotify sees no speakers for this account.', group_note: GROUP_NOTE });
-  assert.match(empty, /role="alert"[^>]*>Spotify sees no speakers/);
-  assert.match(devicesHtml({ error: 'Spotify could not be reached (x).' }), /could not be reached/);
-  assert.match(devicesHtml({ devices: [{ id: 'x', name: 'Locked', type: 'Speaker', restricted: true }] }), /disabled/);
-});
-
-test('web: now playing, controls, volume, and the reasons', () => {
-  const np = nowHtml({ active: true, playing: true, device: { id: 'echo1', name: 'Kitchen Echo Dot', supports_volume: true, volume_percent: 40 }, item: { name: 'Song', subtitle: 'ABBA', duration_ms: 125000 }, progress_ms: 5000 });
-  assert.match(np, /data-cmd="pause"/);
-  assert.match(np, /data-cmd="next"/);
-  assert.match(np, /data-cmd="previous"/);
-  assert.match(np, /data-vol[^>]*|value="40"/);
-  assert.match(np, /Playing on Kitchen Echo Dot · 0:05 \/ 2:05/);
-  assert.match(nowHtml({ active: false, reason: 'Nothing is playing on Spotify right now, on any speaker.' }), /Nothing is playing/);
-  assert.match(nowHtml({ error: 'No Spotify speaker is active.' }), /role="alert"/);
-  // Disallowed actions are disabled; with nothing loaded there is nothing to resume or skip.
-  const dis = nowHtml({ active: true, playing: false, disallows: ['resuming', 'skipping_prev'], device: { id: 'echo1', name: 'Dot', supports_volume: true, volume_percent: 40 }, item: { name: 'Song', subtitle: 'ABBA' }, progress_ms: 0 });
-  assert.match(dis, /data-cmd="play"[^>]*disabled/);
-  assert.match(dis, /data-cmd="previous"[^>]*disabled/);
-  assert.doesNotMatch(dis, /data-cmd="next"[^>]*disabled/);
-  const idle = nowHtml({ active: true, playing: false, disallows: [], device: { id: 'echo1', name: 'Dot', supports_volume: true, volume_percent: 40 }, item: null, reason: 'Nothing is playing on Dot.' });
-  assert.doesNotMatch(idle, /data-cmd=/);
-  assert.match(idle, /data-vol/);
-  assert.match(idle, /Nothing is playing on Dot/);
+test('web: reasons and times', () => {
   assert.equal(fmtTime(61000), '1:01');
   assert.equal(reasonOf({ error: 'no_active_device', reason: 'Pick a speaker first.' }, 409), 'Pick a speaker first.');
   assert.match(reasonOf(null, 404), /not available/);

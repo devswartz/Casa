@@ -26,8 +26,8 @@ export interface SpotifyRouteDeps {
 
 const P = '/api/v1/spotify';
 /** Spotify ids and URIs: base62 ids, `spotify:<kind>:<id>` URIs. Nothing else reaches the upstream. */
-const DEVICE = /^[A-Za-z0-9_-]{1,128}$/;
-const URI = /^spotify:(track|album|artist|playlist|episode|show)(:[A-Za-z0-9]{1,64})$|^spotify:user:[A-Za-z0-9._-]{1,64}:playlist:[A-Za-z0-9]{1,64}$/;
+export const DEVICE = /^[A-Za-z0-9_-]{1,128}$/;
+export const URI = /^spotify:(track|album|artist|playlist|episode|show)(:[A-Za-z0-9]{1,64})$|^spotify:user:[A-Za-z0-9._-]{1,64}:playlist:[A-Za-z0-9]{1,64}$/;
 
 const escHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 /** The page the browser lands on after Spotify: says what happened and goes back to Music. */

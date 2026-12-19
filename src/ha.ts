@@ -366,6 +366,22 @@ export class HaClient {
     return [...this.states.values()];
   }
 
+  /**
+   * One authenticated REST GET (e.g. an integration's diagnostics). Throws when
+   * HA cannot be reached; a non-2xx is returned as is, for the caller to explain.
+   * Fixture mode has no upstream: 404.
+   */
+  async getJson(path: string): Promise<{ status: number; body: unknown }> {
+    if (this.isFixture || this.httpUrl === '') return { status: 404, body: null };
+    const res = await fetch(`${this.httpUrl}${path}`, {
+      headers: { Authorization: `Bearer ${this.token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    let body: unknown = null;
+    try { body = await res.json(); } catch { body = null; }
+    return { status: res.status, body };
+  }
+
   /** Call a service over REST so the HTTP status is a real upstream result. */
   async callService(
     domain: string,

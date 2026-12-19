@@ -6,17 +6,22 @@ Spotify account (Devon and Vida separately); casa never shares one person's
 Spotify with the other.
 
 What it does: link / unlink your Spotify, search (songs, albums, artists,
-playlists), your playlists, the list of speakers Spotify can see (the Echo Dots
-appear here), move playback to a speaker, play / pause / next / previous,
-volume, and what is playing now.
+playlists) and your playlists. WHERE it plays is a room, floor or Alexa group
+(docs/music-rooms.md): the Rooms list on the same page, built from Home
+Assistant. The `/api/v1/spotify` device, transfer and player routes below are
+still there for single-device use.
 
 ## What it cannot do (honestly)
 
-- **One speaker at a time.** Spotify Connect plays on one device. Alexa
-  multi-room groups ("Everywhere", "Downstairs") are an Alexa feature and are
-  not Spotify Connect devices, so casa cannot start a group. For several Dots
-  at once, ask Alexa: "Alexa, play Spotify everywhere". The page says this
-  under the speaker list.
+- **Alexa groups are Spotify Connect devices.** An Alexa multi-room group
+  (Upstairs, Downstairs, Cooking, ...) appears in Spotify's device list like a
+  single Dot (its id is the leader Echo's id with an `_amzn_N` suffix), so
+  casa plays an exact playlist on a group and Alexa keeps the speakers in
+  sync. A group seems to be listed only while Spotify can reach every speaker
+  in it (checked live 2026-12-19: Office Echo Dot, Main floor and Everywhere
+  were missing, exactly the three that contain the Office Dot; probable, not
+  proven). The Music page is now
+  room-, floor- and group-centric: see docs/music-rooms.md.
 - **Premium only for playback.** Spotify allows remote control (transfer, play,
   pause, skip, volume) for Premium accounts only. A free account can still
   link, search and see playlists; casa says "not Premium" instead of failing

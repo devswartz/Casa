@@ -1,20 +1,25 @@
 /*
- * Media -> Music (#music): Spotify on the house's speakers (Echo Dots) through
- * Spotify Connect. Design and setup: docs/spotify.md. Server: src/spotify-routes.ts.
+ * Media -> Music (#music): music by ROOM, FLOOR and GROUP, Sonos-like.
+ * Design: docs/music-rooms.md. Server: src/music-routes.ts (zones, via Home
+ * Assistant's Alexa Devices) and src/spotify-routes.ts (what plays).
  *
- *   #music   now playing + controls, speaker picker, search, your playlists
+ *   #music   the chosen zone (now playing, controls, volume, each member's
+ *            volume), Rooms by floor, Alexa groups, search, your playlists
  *
- * Each person links THEIR OWN Spotify (Devon and Vida separately); nothing is
- * shared. Connect plays on one speaker at a time, and the page says so.
+ * Tap a room or group, then a playlist or song: it plays there, exactly,
+ * through Spotify Connect (a group plays in Alexa's own sync). Each person
+ * links THEIR OWN Spotify (Devon and Vida separately); nothing is shared.
  *
- * FAILS VISIBLY: not set up, not linked, not Premium, Spotify unreachable, no
- * speakers, no active speaker: each shows casa's plain reason where the list
- * or control would be. Nothing is ever an empty list standing in for an error.
+ * FAILS VISIBLY: Home Assistant unreachable, group members unknown, Spotify
+ * not set up / not linked / not Premium / unreachable, a zone Spotify does not
+ * list: each shows casa's plain reason where the list or control would be. A
+ * zone Spotify does not list may "play by search" (HA asks Alexa by name; not
+ * exact), only when ticked, and labelled so.
  *
  * The *Html helpers are pure (no DOM, no fetch) so test/spotify.test.mjs runs them in Node.
  */
-import { esc } from './parts.js?v=114';
-import { svg } from './icons.js?v=114';
+import { esc } from './parts.js?v=115';
+import { svg } from './icons.js?v=115';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 
@@ -48,41 +53,108 @@ export function accountHtml(st) {
     ${st.reason ? note(st.reason) : ''}</div>`;
 }
 
-/** Now playing and the controls. `now` is GET /now, or { error } when it failed. */
-export function nowHtml(now, vol) {
-  if (!now) return `<div class="mu-card mu-now"><p class="mu-dim">Reading what plays…</p></div>`;
-  if (now.error) return `<div class="mu-card mu-now">${note(now.error)}</div>`;
-  const it = now.item;
-  const dev = now.device;
-  // Spotify's actions.disallows: a refused command is shown disabled, not offered and then failed.
-  const no = new Set(Array.isArray(now.disallows) ? now.disallows : []);
-  const off = (k) => (no.has(k) ? ' disabled' : '');
-  // With nothing loaded there is nothing to resume or skip (Spotify answers "Restriction violated"):
-  // start from a playlist or a song instead.
-  const controls = it ? `<div class="mu-ctl">
-      <button type="button" data-cmd="previous" aria-label="Previous"${off('skipping_prev')}>${svg('skip_previous')}</button>
-      <button type="button" class="mu-pp" data-cmd="${now.playing ? 'pause' : 'play'}" aria-label="${now.playing ? 'Pause' : 'Play'}"${off(now.playing ? 'pausing' : 'resuming')}>${svg(now.playing ? 'pause' : 'play_arrow')}</button>
-      <button type="button" data-cmd="next" aria-label="Next"${off('skipping_next')}>${svg('skip_next')}</button></div>` : '';
-  const v = typeof vol === 'number' ? vol : dev?.volume_percent;
-  const volume = dev && dev.supports_volume && typeof v === 'number'
-    ? `<label class="mu-vol"><span>Volume</span><input type="range" min="0" max="100" step="1" value="${Math.round(v)}" data-vol aria-label="Volume"><output>${Math.round(v)}</output></label>`
-    : dev ? `<p class="mu-dim">${esc(dev.name)} does not let Spotify set its volume.</p>` : '';
-  return `<div class="mu-card mu-now">
-    ${it ? `<div class="mu-np">${cover(it.image)}<div><b>${esc(it.name)}</b><span>${esc(it.subtitle || '')}</span>
-      ${dev ? `<em>${now.playing ? 'Playing' : 'Paused'} on ${esc(dev.name)}${it.duration_ms ? ` · ${fmtTime(now.progress_ms)} / ${fmtTime(it.duration_ms)}` : ''}</em>` : ''}</div></div>`
-      : `<p class="mu-dim">${esc(now.reason || 'Nothing is playing.')}</p>`}
-    ${now.active ? controls + volume : ''}</div>`;
+/* ------------------------------------------------------------------ rooms */
+
+const pct = (v) => (typeof v === 'number' ? Math.round(v) : null);
+
+/** What a zone is doing, in a few words. */
+export function zoneLine(z) {
+  if (z.state === 'unavailable') return 'Unavailable in Home Assistant';
+  if (z.title && (z.state === 'playing' || z.state === 'paused')) return `${z.state === 'paused' ? 'Paused · ' : ''}${z.title}${z.artist ? ` · ${z.artist}` : ''}`;
+  return z.state === 'playing' ? 'Playing' : z.state === 'paused' ? 'Paused' : 'Nothing playing';
 }
 
-/** The speaker picker. `d` is GET /devices, or { error }. */
-export function devicesHtml(d) {
-  if (!d) return `<p class="mu-dim">Looking for speakers…</p>`;
-  if (d.error) return note(d.error);
-  const list = d.devices || [];
-  const rows = list.map((x) => `<button type="button" class="mu-dev${x.is_active ? ' on' : ''}" ${x.id && !x.restricted ? `data-dev="${esc(x.id)}"` : 'disabled'} aria-pressed="${x.is_active}">
-      ${svg(x.type === 'Speaker' ? 'speaker' : 'headphones')}<span><b>${esc(x.name)}</b><em>${esc(x.type)}${x.is_active ? ' · playing here' : ''}${x.restricted ? ' · Spotify cannot control this one' : ''}</em></span></button>`).join('');
-  return `${list.length ? `<div class="mu-devs">${rows}</div>` : note(d.reason || 'Spotify sees no speakers.')}
-    <p class="mu-dim mu-group">${esc(d.group_note || 'Spotify Connect plays on one speaker at a time.')}</p>`;
+const slider = (z, attr = 'data-zvol') => (pct(z.volume) === null
+  ? '<span class="mu-dim">no volume</span>'
+  : `<label class="mu-vol mu-zvol"><input type="range" min="0" max="100" step="1" value="${pct(z.volume)}" ${attr}="${esc(z.id)}" aria-label="${esc(z.name)} volume"><output>${pct(z.volume)}</output></label>`);
+
+/** One room or group row: tap to make it where music plays; play/pause and volume right here. */
+export function zoneRow(z, sel, Z) {
+  const on = sel === z.id;
+  const pp = z.state === 'playing' || z.state === 'paused'
+    ? `<button type="button" class="mu-zpp" data-zcmd="${z.state === 'playing' ? 'pause' : 'resume'}" data-z="${esc(z.id)}" aria-label="${z.state === 'playing' ? 'Pause' : 'Play'} ${esc(z.name)}">${svg(z.state === 'playing' ? 'pause' : 'play_arrow')}</button>` : '';
+  const members = z.kind === 'group'
+    ? (z.members ? z.members.map((m) => Z?.byId?.get(m)?.name || m).join(', ') : 'members unknown')
+    : '';
+  return `<div class="mu-zone${on ? ' on' : ''}${z.playing ? ' playing' : ''}">
+    <button type="button" class="mu-zsel" data-zone="${esc(z.id)}" aria-pressed="${on}">
+      ${svg(z.kind === 'group' ? 'group' : 'speaker')}<span><b>${esc(z.name)}</b><em>${esc(zoneLine(z))}</em>${members ? `<em class="mu-mem">${esc(members)}</em>` : ''}${z.spotify_id ? '' : '<em class="mu-nosp">Not on Spotify</em>'}</span></button>
+    ${pp}${slider(z)}</div>`;
+}
+
+/** Index the GET /zones answer: byId over rooms and groups. */
+export function indexZones(Z) {
+  if (!Z || Z.error) return Z;
+  const byId = new Map([...(Z.rooms || []), ...(Z.groups || [])].map((z) => [z.id, z]));
+  return { ...Z, byId };
+}
+
+/**
+ * The Rooms list, grouped by floor, then the Alexa groups. `Z` is GET /zones
+ * (indexed), or { error }. `showHidden` lists hidden zones too.
+ */
+export function zonesHtml(Z, sel, showHidden = false) {
+  if (!Z) return `<p class="mu-dim">Finding the rooms…</p>`;
+  if (Z.error) return note(Z.error);
+  const vis = (z) => showHidden || !z.hidden;
+  const notes = [Z.spotify?.reason ? note(`Spotify: ${Z.spotify.reason}`) : '', Z.members_reason ? note(Z.members_reason) : ''].join('');
+  const placed = new Set();
+  const floors = (Z.floors || []).map((f) => {
+    const rooms = f.rooms.map((id) => Z.byId.get(id)).filter((z) => z && vis(z));
+    rooms.forEach((z) => placed.add(z.id));
+    const g = f.group ? Z.byId.get(f.group) : null;
+    const head = g
+      ? `<button type="button" class="mu-btn ghost mu-floorplay" data-zone="${esc(g.id)}">Whole floor: ${esc(g.name)}</button>`
+      : '';
+    return `<div class="mu-floor"><div class="mu-fhd"><h4>${esc(f.name)}</h4>${head}</div>
+      ${f.reason && !g ? `<p class="mu-dim mu-fwhy">${esc(f.reason)}</p>` : ''}
+      ${rooms.length ? rooms.map((z) => zoneRow(z, sel, Z)).join('') : '<p class="mu-dim">Every room here is hidden.</p>'}</div>`;
+  }).join('');
+  const other = (Z.rooms || []).filter((z) => !placed.has(z.id) && vis(z) && !(Z.floors || []).some((f) => f.rooms.includes(z.id)));
+  const groups = (Z.groups || []).filter(vis);
+  const hidden = [...(Z.rooms || []), ...(Z.groups || [])].filter((z) => z.hidden).length;
+  return `${notes}${floors}
+    ${other.length ? `<div class="mu-floor"><div class="mu-fhd"><h4>${(Z.floors || []).length ? 'Other rooms' : 'Rooms'}</h4></div>${other.map((z) => zoneRow(z, sel, Z)).join('')}</div>` : ''}
+    <div class="mu-floor"><div class="mu-fhd"><h4>Groups</h4></div>
+      ${groups.length ? groups.map((z) => zoneRow(z, sel, Z)).join('') : '<p class="mu-dim">No Alexa speaker groups.</p>'}
+      <p class="mu-dim mu-group">Groups play in sync on every speaker in them. Make a new group in the Alexa app: Devices &gt; + &gt; Combine speakers &gt; Multi-room music. Casa picks it up by itself.</p></div>
+    ${hidden ? `<button type="button" class="mu-btn ghost mu-hidden" data-showhidden>${showHidden ? 'Hide the hidden ones' : `Show ${hidden} hidden`}</button>` : ''}`;
+}
+
+/**
+ * The chosen zone: what plays there, transport, volume, each member's own
+ * volume for a group, and why it cannot take exact Spotify items (with the
+ * optional "play by search" fallback).
+ */
+export function zoneCardHtml(z, Z, bySearch = false) {
+  if (!z) return `<div class="mu-card mu-now"><p class="mu-dim">Tap a room or group to play music there.</p></div>`;
+  const live = z.state === 'playing' || z.state === 'paused';
+  const ctl = live ? `<div class="mu-ctl">
+      <button type="button" data-zcmd="previous" data-z="${esc(z.id)}" aria-label="Previous">${svg('skip_previous')}</button>
+      <button type="button" class="mu-pp" data-zcmd="${z.state === 'playing' ? 'pause' : 'resume'}" data-z="${esc(z.id)}" aria-label="${z.state === 'playing' ? 'Pause' : 'Play'}">${svg(z.state === 'playing' ? 'pause' : 'play_arrow')}</button>
+      <button type="button" data-zcmd="next" data-z="${esc(z.id)}" aria-label="Next">${svg('skip_next')}</button>
+      <button type="button" data-zcmd="stop" data-z="${esc(z.id)}" aria-label="Stop">${svg('stop')}</button></div>` : '';
+  const members = z.kind === 'group' && z.members?.length
+    ? `<div class="mu-members">${z.members.map((m) => Z?.byId?.get(m)).filter(Boolean).map((m) => `<div class="mu-member"><span>${esc(m.name)}</span>${slider(m)}</div>`).join('')}</div>` : '';
+  const why = z.spotify_id ? '' : `${note(z.reason || `${z.name} is not on Spotify's speaker list.`)}
+    ${z.can_search ? `<label class="mu-bysearch"><input type="checkbox" data-bysearch${bySearch ? ' checked' : ''}> Play by search instead <span class="mu-dim">(Alexa finds the name on Spotify; not exact)</span></label>` : ''}`;
+  const dv = z.kind === 'room' ? `<div class="mu-prefs">
+      ${z.default_volume !== null && z.default_volume !== undefined
+        ? `<span class="mu-dim">Starts at ${z.default_volume}%</span><button type="button" class="mu-btn ghost" data-defvol="clear">Clear</button>`
+        : pct(z.volume) !== null ? `<button type="button" class="mu-btn ghost" data-defvol="${pct(z.volume)}">Start at ${pct(z.volume)}% each time</button>` : ''}
+      <button type="button" class="mu-btn ghost" data-hide="${z.hidden ? 'show' : 'hide'}">${z.hidden ? 'Show in list' : 'Hide from list'}</button></div>`
+    : `<div class="mu-prefs"><button type="button" class="mu-btn ghost" data-hide="${z.hidden ? 'show' : 'hide'}">${z.hidden ? 'Show in list' : 'Hide from list'}</button></div>`;
+  return `<div class="mu-card mu-now">
+    <div class="mu-np">${cover(z.art, z.kind === 'group' ? 'group' : 'speaker')}<div><em>Playing in</em><b>${esc(z.name)}</b><span>${esc(zoneLine(z))}</span></div></div>
+    ${ctl}${pct(z.volume) !== null ? `<div class="mu-zmain">${z.kind === 'group' ? '<span class="mu-dim">All</span>' : ''}${slider(z)}</div>` : ''}${members}${why}${dv}</div>`;
+}
+
+/** What Alexa is asked for in "play by search": the item's own words. */
+export function phraseOf(x) {
+  const by = (x.subtitle || '').split(' · ')[0];
+  if (x.kind === 'playlist') return `${x.name} playlist`;
+  if (x.kind === 'artist') return x.name;
+  return by ? `${x.name} by ${by}` : x.name;
 }
 
 /** One row of results or playlists. Tracks play alone; the rest play as a whole. */
@@ -105,10 +177,14 @@ export function playlistsHtml(p) {
   return p.playlists?.length ? `<div class="mu-list">${p.playlists.map(itemRow).join('')}</div>` : note(p.reason || 'No playlists.', false);
 }
 
+const SEL_KEY = 'casa.music.zone';
+
 export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.confirm(m) }) {
-  const S = { on: false, st: null, stErr: null, now: null, devs: null, pls: null, q: '', res: null, busy: false, note: null, vol: null };
+  const store = globalThis.localStorage;
+  const S = { on: false, st: null, stErr: null, Z: null, sel: null, bySearch: false, showHidden: false, pls: null, q: '', res: null, busy: false, note: null, dragging: false };
+  try { S.sel = store?.getItem(SEL_KEY) || null; } catch { /* private mode */ }
   let timer = null;
-  let volTimer = null;
+  const volTimers = new Map();
   const el = () => host();
 
   async function call(path, opts = {}) {
@@ -116,73 +192,98 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     try { r = await api(path, opts); } catch (e) { throw new Error(`Casa can't be reached (${e?.message || e}).`); }
     let data = null;
     try { data = await r.json(); } catch { /* not JSON */ }
-    if (!r.ok) { const err = new Error(reasonOf(data, r.status)); err.status = r.status; err.code = data?.error; throw err; }
+    if (!r.ok) { const err = new Error(reasonOf(data, r.status)); err.status = r.status; err.code = data?.error; err.data = data; throw err; }
     return data;
   }
   const send = (method, path, body) => call(path, { method, body: JSON.stringify(body ?? {}) });
   const fail = (e) => ({ error: e?.message || String(e) });
+  const zone = () => (S.Z?.byId ? S.Z.byId.get(S.sel) : null) || null;
+  const zp = (id, what) => `/api/v1/music/zones/${encodeURIComponent(id)}/${what}`;
+
+  /** The zone to show first: the remembered one, else the one playing, else the first on Spotify. */
+  function pickSel() {
+    if (!S.Z?.byId) return;
+    if (S.sel && S.Z.byId.has(S.sel)) return;
+    const all = [...S.Z.rooms, ...S.Z.groups];
+    S.sel = (all.find((z) => z.playing) || all.find((z) => z.spotify_id && !z.hidden) || all[0] || {}).id || null;
+  }
 
   function paint() {
     const h = el();
     if (!h || !S.on) return;
     const linked = S.st?.configured && S.st?.linked;
     const focus = document.activeElement?.id === 'mu-q';
+    const z = zone();
     h.innerHTML = `<div class="dhd"><h2>Music</h2><button type="button" class="mu-btn ghost mu-refresh" data-refresh aria-label="Refresh">${svg('replay')}</button></div>
       ${S.note ? note(S.note.text, S.note.bad) : ''}
       ${S.stErr ? `<div class="mu-card">${note(S.stErr)}</div>` : accountHtml(S.st)}
-      ${linked ? `${nowHtml(S.now, S.vol)}
-        <h3>Speakers</h3>${devicesHtml(S.devs)}
-        <h3>Search</h3><form class="mu-search" data-search><input id="mu-q" type="search" placeholder="Songs, albums, artists, playlists" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search"><button type="submit" class="mu-btn" aria-label="Search">${svg('search')}</button></form>
+      ${S.Z && !S.Z.error ? zoneCardHtml(z, S.Z, S.bySearch) : ''}
+      <h3>Rooms</h3>${zonesHtml(S.Z, S.sel, S.showHidden)}
+      ${linked ? `<h3>Search${z ? ` <span class="mu-in">plays in ${esc(z.name)}</span>` : ''}</h3><form class="mu-search" data-search><input id="mu-q" type="search" placeholder="Songs, albums, artists, playlists" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search"><button type="submit" class="mu-btn" aria-label="Search">${svg('search')}</button></form>
         ${S.busy ? '<p class="mu-dim">Searching…</p>' : resultsHtml(S.res)}
         <h3>Your playlists</h3>${playlistsHtml(S.pls)}` : ''}`;
     if (focus) { const i = h.querySelector('#mu-q'); i?.focus(); i?.setSelectionRange?.(i.value.length, i.value.length); }
   }
 
-  async function loadNow() {
-    try { S.now = await call('/api/v1/spotify/now'); S.vol = null; } catch (e) { S.now = fail(e); }
+  async function loadZones(fresh = false) {
+    try { S.Z = indexZones(await call(`/api/v1/music/zones${fresh ? '?fresh=1' : ''}`)); pickSel(); } catch (e) { S.Z = fail(e); }
   }
-  async function loadDevices() {
-    try { S.devs = await call('/api/v1/spotify/devices'); } catch (e) { S.devs = fail(e); }
-  }
-  async function load() {
+  async function load(fresh = false) {
     try { S.st = await call('/api/v1/spotify/status'); S.stErr = null; } catch (e) { S.st = null; S.stErr = e.message; }
     paint();
-    if (!S.st?.configured || !S.st?.linked) return;
-    await Promise.all([loadNow(), loadDevices(), (async () => { try { S.pls = await call('/api/v1/spotify/playlists'); } catch (e) { S.pls = fail(e); } })()]);
+    const linked = S.st?.configured && S.st?.linked;
+    await Promise.all([loadZones(fresh), linked ? (async () => { try { S.pls = await call('/api/v1/spotify/playlists'); } catch (e) { S.pls = fail(e); } })() : null]);
     paint();
   }
 
   const say = (text, bad = true) => { S.note = { text, bad }; paint(); };
-  /** The speaker to aim a play at: the active one, else none (Spotify then says "no active device"). */
-  const activeId = () => S.now?.device?.id || S.devs?.devices?.find((d) => d.is_active)?.id || undefined;
-
   async function act(fn) {
     S.note = null;
-    try { await fn(); } catch (e) { say(e.message); }
-    // Spotify takes a moment to reflect a change.
-    setTimeout(async () => { if (!S.on) return; await Promise.all([loadNow(), loadDevices()]); paint(); }, 600);
+    try { const r = await fn(); if (r?.note || r?.volume_note) say([r.note, r.volume_note].filter(Boolean).join(' '), Boolean(r.volume_note)); }
+    catch (e) { say(e.message); }
+    // HA and Spotify take a moment to reflect a change.
+    setTimeout(async () => { if (!S.on) return; await loadZones(); paint(); }, 1500);
+  }
+
+  /** Play an item on the chosen zone: exact through Spotify, or by search when asked to. */
+  function playItem(body, phrase) {
+    const z = zone();
+    if (!z) return say('Tap a room or group first: that is where it plays.');
+    if (!z.spotify_id) {
+      if (S.bySearch && z.can_search) return void act(() => send('PUT', zp(z.id, 'play'), { search: phrase }));
+      return say(`${z.reason || `${z.name} is not on Spotify's speaker list.`}${z.can_search ? ' Tick "Play by search instead" to let Alexa find it by name.' : ''}`);
+    }
+    return void act(() => send('PUT', zp(z.id, 'play'), body));
+  }
+
+  function itemByUri(uri) {
+    const lists = [S.res?.tracks, S.res?.albums, S.res?.artists, S.res?.playlists, S.pls?.playlists];
+    for (const l of lists) { const x = (l || []).find((i) => i.uri === uri); if (x) return x; }
+    return null;
   }
 
   function onClick(ev) {
     const t = ev.target.closest('button');
     if (!t || !el()?.contains(t)) return;
-    if (t.hasAttribute('data-refresh')) return void load();
+    if (t.hasAttribute('data-refresh')) return void load(true);
     if (t.hasAttribute('data-link')) {
       return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message));
     }
     if (t.hasAttribute('data-unlink')) {
       if (!ask('Unlink your Spotify from Casa? You can link it again any time.')) return;
-      return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.now = S.devs = S.pls = S.res = null; load(); }, (e) => say(e.message));
+      return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.pls = S.res = null; load(true); }, (e) => say(e.message));
     }
-    if (t.dataset.dev) return void act(() => send('PUT', '/api/v1/spotify/transfer', { device_id: t.dataset.dev, play: true }));
-    if (t.dataset.cmd) {
-      const c = t.dataset.cmd;
-      const device_id = activeId();
-      if (c === 'play') return void act(() => send('PUT', '/api/v1/spotify/play', { device_id }));
-      return void act(() => send(c === 'pause' ? 'PUT' : 'POST', `/api/v1/spotify/${c}`, { device_id }));
+    if (t.hasAttribute('data-showhidden')) { S.showHidden = !S.showHidden; return void paint(); }
+    if (t.dataset.zone) {
+      S.sel = t.dataset.zone; S.bySearch = false; S.note = null;
+      try { store?.setItem(SEL_KEY, S.sel); } catch { /* private mode */ }
+      return void paint();
     }
-    if (t.dataset.track) return void act(() => send('PUT', '/api/v1/spotify/play', { device_id: activeId(), uris: [t.dataset.track] }));
-    if (t.dataset.ctx) return void act(() => send('PUT', '/api/v1/spotify/play', { device_id: activeId(), context_uri: t.dataset.ctx }));
+    if (t.dataset.zcmd && t.dataset.z) return void act(() => send('PUT', zp(t.dataset.z, t.dataset.zcmd), {}));
+    if (t.dataset.hide && zone()) return void act(() => send('PUT', zp(zone().id, 'prefs'), { hidden: t.dataset.hide === 'hide' }));
+    if (t.dataset.defvol && zone()) return void act(() => send('PUT', zp(zone().id, 'prefs'), { default_volume: t.dataset.defvol === 'clear' ? null : Number(t.dataset.defvol) }));
+    if (t.dataset.track) { const x = itemByUri(t.dataset.track); return void playItem({ uris: [t.dataset.track] }, x ? phraseOf(x) : ''); }
+    if (t.dataset.ctx) { const x = itemByUri(t.dataset.ctx); return void playItem({ context_uri: t.dataset.ctx }, x ? phraseOf(x) : ''); }
   }
 
   async function onSubmit(ev) {
@@ -196,15 +297,19 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
   }
 
   function onInput(ev) {
-    if (!ev.target.matches?.('[data-vol]')) return;
+    if (ev.target.matches?.('[data-bysearch]')) { S.bySearch = ev.target.checked; return; }
+    const id = ev.target.getAttribute?.('data-zvol');
+    if (!id) return;
     const v = Number(ev.target.value);
-    S.vol = v;
     const out = ev.target.parentElement?.querySelector('output');
     if (out) out.textContent = String(v);
-    clearTimeout(volTimer);
-    volTimer = setTimeout(() => {
-      send('PUT', '/api/v1/spotify/volume', { percent: v, device_id: activeId() }).catch((e) => say(e.message));
-    }, 250);
+    S.dragging = true;
+    clearTimeout(volTimers.get(id));
+    volTimers.set(id, setTimeout(() => {
+      volTimers.delete(id);
+      S.dragging = volTimers.size > 0;
+      send('PUT', zp(id, 'volume'), { percent: v }).then(() => setTimeout(async () => { if (!S.on || S.dragging) return; await loadZones(); paint(); }, 1500), (e) => say(e.message));
+    }, 300));
   }
 
   let wired = null;
@@ -215,6 +320,7 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     h.addEventListener('click', onClick);
     h.addEventListener('submit', onSubmit);
     h.addEventListener('input', onInput);
+    h.addEventListener('change', onInput);
   }
 
   return {
@@ -223,12 +329,13 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       wire();
       load();
       clearInterval(timer);
-      // Now playing moves on its own; poll gently while the page is open.
+      // Rooms change on their own (Alexa, other people): poll gently while the page is open.
       timer = setInterval(async () => {
-        if (!S.on || document.hidden || !S.st?.linked || document.activeElement?.matches?.('[data-vol]')) return;
-        await loadNow(); paint();
-      }, 10_000);
+        if (!S.on || document.hidden || S.dragging || document.activeElement?.matches?.('[data-zvol],#mu-q')) return;
+        await loadZones(); paint();
+      }, 5000);
     },
     hide() { S.on = false; clearInterval(timer); timer = null; },
   };
 }
+

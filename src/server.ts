@@ -54,6 +54,8 @@ import { sure } from './upstreams.js';
 import { KitchenCatalog } from './kitchen-catalog.js';
 import { Spotify, TokenStore } from './spotify.js';
 import { registerSpotifyRoutes, SPOTIFY_CALLBACK_PATH } from './spotify-routes.js';
+import { MusicPrefs, MusicZones } from './music-zones.js';
+import { registerMusicRoutes } from './music-routes.js';
 import { claudeNormalizeLlm, normalizePending } from './kitchen-normalize.js';
 import { AlexaMirror, kitchenMirrorList, readTodo } from './kitchen-alexa.js';
 import { Messages } from './messages.js';
@@ -999,8 +1001,16 @@ const imSocket = imessageSocket(imessage, (request) => {
 });
 /* Music: Spotify on the Echo Dots via Spotify Connect (docs/spotify.md). Each
    person links their own account; behind the same `media` surface as Movies & TV. */
+const spotify = new Spotify({ clientId: env.spotifyClientId, clientSecret: env.spotifyClientSecret || undefined, redirectUri: env.spotifyRedirectUri, store: new TokenStore(env.dataDir) });
 registerSpotifyRoutes(app, {
-  spotify: new Spotify({ clientId: env.spotifyClientId, clientSecret: env.spotifyClientSecret || undefined, redirectUri: env.spotifyRedirectUri, store: new TokenStore(env.dataDir) }),
+  spotify,
+  audit,
+  gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media'),
+});
+/* Music by room, floor and group (docs/music-rooms.md): where and how loud from
+   HA's Alexa Devices integration, what plays from the person's Spotify. */
+registerMusicRoutes(app, {
+  zones: new MusicZones({ ha, spotify, prefs: new MusicPrefs(env.dataDir) }),
   audit,
   gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media'),
 });
