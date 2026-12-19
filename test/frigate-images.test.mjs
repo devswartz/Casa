@@ -59,25 +59,50 @@ test('a thumbnail is two orders of magnitude smaller than the frame it came from
     // (2026-12-19: a USB re-enumeration left CT106's /media/frigate on a dead
     // mount, every stored snapshot answered 404 "Live frame not available"
     // in 54 B, and the old message blamed the control).
-    const bytes = async (url) => {
+    const fetchFrame = async (url) => {
       const r = await fetch(url);
       const body = Buffer.from(await r.arrayBuffer());
       const type = r.headers.get('content-type') ?? '';
-      assert.ok(r.ok && type.startsWith('image/'),
-        `Frigate did not serve a frame for ${url}: ${r.status} ${type} ${body.subarray(0, 200).toString()}` +
-        ' (a Frigate/storage fault, not a resize regression: check /media/frigate on CT106)');
-      return body.byteLength;
+      return { ok: r.ok && type.startsWith('image/'), size: body.byteLength,
+               said: `${r.status} ${type} ${body.subarray(0, 200).toString()}` };
     };
     // One event per camera: the two cameras differ by 2x in frame size, and
     // the front door is the one that produced the 1.9 MB frames.
+    //
+    // The newest event Frigate can actually SERVE, not merely the newest: an
+    // event in progress when Frigate (or its disk) stops is closed on restart
+    // with has_snapshot still true and no file behind it, and answers 404
+    // forever (2026-12-19, front_door 1797696920.481801-z1j4n9). One such
+    // orphan is not a resize regression and must not block every deploy; a
+    // camera with NO servable event among its own 10 newest still fails, so a storage
+    // fault stays loud. Skipped events are printed, not hidden.
     const perCamera = new Map();
-    for (const e of events) if (!perCamera.has(e.camera)) perCamera.set(e.camera, e.id);
+    const unservable = new Map();
+    const cameras = [...new Set(events.map((e) => e.camera))];
+    const recent = async (camera) => (await (await fetch(
+      `${process.env.CASA_FRIGATE_URL}/api/events?camera=${encodeURIComponent(camera)}&limit=10`)).json());
+    for (const camera of cameras) for (const e of await recent(camera)) {
+      if (perCamera.has(e.camera)) continue;
+      const full = await fetchFrame(`${process.env.CASA_FRIGATE_URL}/api/events/${e.id}/snapshot.jpg`);
+      if (full.ok) perCamera.set(e.camera, { id: e.id, full: full.size });
+      else {
+        console.log(`      ${e.camera}: skipped event ${e.id}, Frigate answered ${full.said}`);
+        unservable.set(e.camera, `${e.id}: ${full.said}`);
+      }
+    }
+    for (const [camera, last] of unservable) {
+      assert.ok(perCamera.has(camera),
+        `${camera}: Frigate served no event snapshot at all (last: ${last})` +
+        ' (a Frigate/storage fault, not a resize regression: check /media/frigate on CT106)');
+    }
 
-    for (const [camera, id] of perCamera) {
-      const thumb = await bytes(frigate.eventSnapshotUrl(id, 240));
+    for (const [camera, { id, full }] of perCamera) {
+      const t = await fetchFrame(frigate.eventSnapshotUrl(id, 240));
+      assert.ok(t.ok, `${camera}: Frigate served the full frame of ${id} but not its thumbnail: ${t.said}`);
+      const thumb = t.size;
       // The positive control: the same frame, unresized. If `height` ever
-      // stops working again, this is the number the thumbnail becomes.
-      const full = await bytes(`${process.env.CASA_FRIGATE_URL}/api/events/${id}/snapshot.jpg`);
+      // stops working again, this is the number the thumbnail becomes
+      // (`full`, fetched above while choosing the event).
 
       assert.ok(full > 300_000, `${camera}: the unresized frame is only ${full} B — control is not a control`);
       assert.ok(thumb < 60_000, `${camera}: thumbnail is ${thumb} B, so the resize is being ignored again`);
