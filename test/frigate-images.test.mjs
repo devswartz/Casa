@@ -54,7 +54,20 @@ test('a thumbnail is two orders of magnitude smaller than the frame it came from
     const events = await (await fetch(`${process.env.CASA_FRIGATE_URL}/api/events?limit=20`)).json();
     assert.ok(events.length, 'no events to measure: cannot tell a small thumbnail from an empty one');
 
-    const bytes = async (url) => (await (await fetch(url)).arrayBuffer()).byteLength;
+    // A non-image answer is Frigate failing to serve the frame, not a size to
+    // compare: say what it answered, so the failure names the real fault
+    // (2026-12-19: a USB re-enumeration left CT106's /media/frigate on a dead
+    // mount, every stored snapshot answered 404 "Live frame not available"
+    // in 54 B, and the old message blamed the control).
+    const bytes = async (url) => {
+      const r = await fetch(url);
+      const body = Buffer.from(await r.arrayBuffer());
+      const type = r.headers.get('content-type') ?? '';
+      assert.ok(r.ok && type.startsWith('image/'),
+        `Frigate did not serve a frame for ${url}: ${r.status} ${type} ${body.subarray(0, 200).toString()}` +
+        ' (a Frigate/storage fault, not a resize regression: check /media/frigate on CT106)');
+      return body.byteLength;
+    };
     // One event per camera: the two cameras differ by 2x in frame size, and
     // the front door is the one that produced the 1.9 MB frames.
     const perCamera = new Map();
