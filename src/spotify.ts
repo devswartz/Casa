@@ -170,6 +170,9 @@ export function explain(status: number, body: any, retryAfter: string | null): S
   if (reason === 'NO_ACTIVE_DEVICE' || /no active device/i.test(msg)) {
     return new SpotifyError(409, 'no_active_device', 'No Spotify speaker is active. Pick a speaker first.');
   }
+  if (reason === 'RESTRICTION_VIOLATED' || /restriction violated/i.test(msg)) {
+    return new SpotifyError(403, 'restricted', 'Spotify won\'t allow that right now (nothing playing on the speaker?). Pick a playlist or a song to start.');
+  }
   if (status === 403 && /not registered|developer dashboard|user may not be registered/i.test(msg)) {
     return new SpotifyError(403, 'not_allowlisted', 'The casa Spotify app is in development mode and this Spotify account is not on its user list. Add it under User Management in the Spotify developer dashboard (docs/spotify.md).');
   }
@@ -178,6 +181,12 @@ export function explain(status: number, body: any, retryAfter: string | null): S
   if (status === 404) return new SpotifyError(404, 'spotify_not_found', msg ? `Spotify: ${msg}` : 'Spotify could not find that (the speaker may have gone to sleep).');
   if (status >= 500) return new SpotifyError(502, 'spotify_error', `Spotify had a problem (HTTP ${status}${msg ? `: ${msg}` : ''}). Try again.`);
   return new SpotifyError(status >= 400 && status < 500 ? status : 502, 'spotify_refused', `Spotify refused (HTTP ${status}${msg ? `: ${msg}` : ''}).`);
+}
+
+/** The player actions Spotify says it will refuse right now, e.g. ['pausing', 'skipping_prev']. */
+export function disallowsOf(d: any): string[] {
+  const x = d?.actions?.disallows;
+  return x && typeof x === 'object' ? Object.keys(x).filter((k) => x[k] === true).sort() : [];
 }
 
 /**
@@ -428,6 +437,7 @@ export class Spotify {
       progress_ms: typeof d.progress_ms === 'number' ? d.progress_ms : null,
       shuffle: d.shuffle_state === true,
       repeat: String(d.repeat_state ?? 'off'),
+      disallows: disallowsOf(d),
       reason: item ? null : noItemReason(d, device, playing),
     };
   }

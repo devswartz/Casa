@@ -13,8 +13,8 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so test/spotify.test.mjs runs them in Node.
  */
-import { esc } from './parts.js?v=113';
-import { svg } from './icons.js?v=113';
+import { esc } from './parts.js?v=114';
+import { svg } from './icons.js?v=114';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 
@@ -54,10 +54,15 @@ export function nowHtml(now, vol) {
   if (now.error) return `<div class="mu-card mu-now">${note(now.error)}</div>`;
   const it = now.item;
   const dev = now.device;
-  const controls = `<div class="mu-ctl">
-      <button type="button" data-cmd="previous" aria-label="Previous">${svg('skip_previous')}</button>
-      <button type="button" class="mu-pp" data-cmd="${now.playing ? 'pause' : 'play'}" aria-label="${now.playing ? 'Pause' : 'Play'}">${svg(now.playing ? 'pause' : 'play_arrow')}</button>
-      <button type="button" data-cmd="next" aria-label="Next">${svg('skip_next')}</button></div>`;
+  // Spotify's actions.disallows: a refused command is shown disabled, not offered and then failed.
+  const no = new Set(Array.isArray(now.disallows) ? now.disallows : []);
+  const off = (k) => (no.has(k) ? ' disabled' : '');
+  // With nothing loaded there is nothing to resume or skip (Spotify answers "Restriction violated"):
+  // start from a playlist or a song instead.
+  const controls = it ? `<div class="mu-ctl">
+      <button type="button" data-cmd="previous" aria-label="Previous"${off('skipping_prev')}>${svg('skip_previous')}</button>
+      <button type="button" class="mu-pp" data-cmd="${now.playing ? 'pause' : 'play'}" aria-label="${now.playing ? 'Pause' : 'Play'}"${off(now.playing ? 'pausing' : 'resuming')}>${svg(now.playing ? 'pause' : 'play_arrow')}</button>
+      <button type="button" data-cmd="next" aria-label="Next"${off('skipping_next')}>${svg('skip_next')}</button></div>` : '';
   const v = typeof vol === 'number' ? vol : dev?.volume_percent;
   const volume = dev && dev.supports_volume && typeof v === 'number'
     ? `<label class="mu-vol"><span>Volume</span><input type="range" min="0" max="100" step="1" value="${Math.round(v)}" data-vol aria-label="Volume"><output>${Math.round(v)}</output></label>`

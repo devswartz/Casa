@@ -456,6 +456,35 @@ test('now playing: a speaker selected but idle (as live from the Echo Dots) says
   assert.match((await a.call('GET', `${SP}/now`)).body.reason, /Something is playing on Kitchen Echo Dot, but Spotify does not say what/);
 });
 
+test('Restriction violated (resume/skip with nothing loaded) is a plain reason; /now carries Spotify\'s disallows', async () => {
+  const e = explain(403, { error: { status: 403, message: 'Player command failed: Restriction violated', reason: 'RESTRICTION_VIOLATED' } }, null);
+  assert.equal(e.code, 'restricted');
+  assert.equal(e.status, 403);
+  assert.match(e.message, /won't allow that right now \(nothing playing on the speaker\?\)/);
+  assert.equal(explain(403, { error: { status: 403, message: 'Player command failed: Restriction violated' } }, null).code, 'restricted');
+  const a = await app({ routes: {
+    'PUT /me/player/play': () => [403, { error: { status: 403, message: 'Player command failed: Restriction violated', reason: 'RESTRICTION_VIOLATED' } }],
+    // Live shape 2026-12-19, a playlist playing on Bedroom Dot.
+    'GET /me/player': () => [200, { is_playing: true, currently_playing_type: 'track', device: { ...ECHO, is_active: true }, context: { uri: 'spotify:playlist:p1' }, actions: { disallows: { resuming: true, skipping_prev: true, pausing: false } },
+      item: { type: 'track', uri: 'spotify:track:t1', name: 'S', duration_ms: 1, artists: [], album: { images: [] } } }],
+  } });
+  await link(a);
+  const r = await a.call('PUT', `${SP}/play`, { device_id: 'echo1' });
+  assert.equal(r.status, 403);
+  assert.equal(r.body.error, 'restricted');
+  assert.deepEqual((await a.call('GET', `${SP}/now`)).body.disallows, ['resuming', 'skipping_prev']);
+});
+
+test('a playlist tap plays its context on the chosen speaker', async () => {
+  const a = await app({ routes: { 'PUT /me/player/play': () => [204, null] } });
+  await link(a);
+  const r = await a.call('PUT', `${SP}/play`, { device_id: 'echo1', context_uri: 'spotify:playlist:p9' });
+  assert.equal(r.status, 200);
+  const c = a.fake.calls.at(-1);
+  assert.equal(c.query.device_id, 'echo1');
+  assert.deepEqual(JSON.parse(c.body), { context_uri: 'spotify:playlist:p9' });
+});
+
 /* ---------------------------------------------------------- the web view (pure) */
 
 test('web: Music is the third Media section', () => {
@@ -493,6 +522,15 @@ test('web: now playing, controls, volume, and the reasons', () => {
   assert.match(np, /Playing on Kitchen Echo Dot · 0:05 \/ 2:05/);
   assert.match(nowHtml({ active: false, reason: 'Nothing is playing on Spotify right now, on any speaker.' }), /Nothing is playing/);
   assert.match(nowHtml({ error: 'No Spotify speaker is active.' }), /role="alert"/);
+  // Disallowed actions are disabled; with nothing loaded there is nothing to resume or skip.
+  const dis = nowHtml({ active: true, playing: false, disallows: ['resuming', 'skipping_prev'], device: { id: 'echo1', name: 'Dot', supports_volume: true, volume_percent: 40 }, item: { name: 'Song', subtitle: 'ABBA' }, progress_ms: 0 });
+  assert.match(dis, /data-cmd="play"[^>]*disabled/);
+  assert.match(dis, /data-cmd="previous"[^>]*disabled/);
+  assert.doesNotMatch(dis, /data-cmd="next"[^>]*disabled/);
+  const idle = nowHtml({ active: true, playing: false, disallows: [], device: { id: 'echo1', name: 'Dot', supports_volume: true, volume_percent: 40 }, item: null, reason: 'Nothing is playing on Dot.' });
+  assert.doesNotMatch(idle, /data-cmd=/);
+  assert.match(idle, /data-vol/);
+  assert.match(idle, /Nothing is playing on Dot/);
   assert.equal(fmtTime(61000), '1:01');
   assert.equal(reasonOf({ error: 'no_active_device', reason: 'Pick a speaker first.' }, 409), 'Pick a speaker first.');
   assert.match(reasonOf(null, 404), /not available/);

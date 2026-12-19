@@ -34,6 +34,15 @@ volume, and what is playing now.
   case for an Echo Dot after a transfer) is "Nothing is playing on <speaker>";
   an ad, a private session (`device.is_private_session`) or a playing-but-unnamed
   item are each named only when Spotify reports them.
+- **Controls follow Spotify's `actions.disallows`.** `/now` returns them as
+  `disallows` (e.g. `["resuming","skipping_prev"]`) and the page disables those
+  buttons. With no item loaded (an idle speaker reports `disallows: {}` yet
+  refuses resume/skip) the transport buttons are hidden and only volume shows:
+  start from a playlist or song. Spotify's 403 `RESTRICTION_VIOLATED` maps to
+  `restricted`: "Spotify won't allow that right now (nothing playing on the
+  speaker?)". A playlist tap is `PUT /me/player/play?device_id=<speaker>` with
+  `context_uri`; checked live 2026-12-19 on an idle Echo Dot (at volume 0): it
+  starts without a transfer first.
 - A Dot shows up only while Spotify can reach it, and only for a Spotify account
   that is linked in the Alexa app (below).
 
