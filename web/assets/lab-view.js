@@ -4,8 +4,8 @@
  * file, so the design loop looks at the real markup instead of a copy of it
  * that drifts.
  */
-import { svg } from './icons.js?v=112';
-import { barsHtml, chartBox, detailHead, dotsHtml, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=112';
+import { svg } from './icons.js?v=113';
+import { barsHtml, chartBox, detailHead, dotsHtml, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=113';
 
 export function labCard(p) {
   const spark = sparkline(p.spark, p.state);

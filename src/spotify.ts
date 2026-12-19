@@ -47,6 +47,14 @@ export class SpotifyError extends Error {
   toJSON() { return { error: this.code, service: 'spotify', reason: this.message }; }
 }
 
+const PRODUCT_RETRY_MS = 3600_000;
+
+/** true = Premium, false = Spotify says free/open, null = Spotify did not say (do not claim either). */
+export function premiumOf(product: string | undefined | null): boolean | null {
+  if (!product || product === 'unknown') return null;
+  return product === 'premium';
+}
+
 export interface Link {
   access_token: string;
   refresh_token: string;
@@ -58,6 +66,8 @@ export interface Link {
   /** 'premium' | 'free' | 'open' | … as Spotify reports it. */
   product: string;
   linked_at: number;
+  /** Epoch ms of the last try to learn an 'unknown' product again (at most hourly). */
+  product_checked_at?: number;
 }
 
 /** casa person → their Spotify link. One JSON file, 0600, under data/. */
@@ -247,6 +257,20 @@ export class Spotify {
     return { user: p.user, display_name: link.display_name, product: link.product };
   }
 
+  /** Spotify gave no product at link time: ask /me again, at most once an hour, and keep the answer. Never throws. */
+  async refreshProduct(user: string): Promise<void> {
+    if (!this.configured) return;
+    const l = this.cfg.store.get(user);
+    if (!l || premiumOf(l.product) !== null) return;
+    if (l.product_checked_at && this.now() - l.product_checked_at < PRODUCT_RETRY_MS) return;
+    l.product_checked_at = this.now();
+    try {
+      const me = await this.call(user, 'GET', '/me');
+      if (me?.product) l.product = String(me.product);
+    } catch { /* stays unknown; player commands are still attempted */ }
+    this.cfg.store.set(user, l);
+  }
+
   unlink(user: string): boolean { return this.cfg.store.delete(user); }
 
   status(user: string) {
@@ -254,10 +278,10 @@ export class Spotify {
     return {
       configured: this.configured,
       linked: Boolean(l),
-      account: l ? { display_name: l.display_name, product: l.product, premium: l.product === 'premium', linked_at: l.linked_at } : null,
+      account: l ? { display_name: l.display_name, product: l.product, premium: premiumOf(l.product), linked_at: l.linked_at } : null,
       reason: !this.configured ? 'Spotify is not set up on this casa yet (SPOTIFY_CLIENT_ID is missing; docs/spotify.md).'
         : !l ? 'Your Spotify is not linked yet.'
-        : l.product !== 'premium' ? `This Spotify account is ${l.product === 'unknown' ? 'of an unknown kind' : `"${l.product}"`}, not Premium: Spotify only allows Premium accounts to be played from casa. Search and playlists still work.`
+        : premiumOf(l.product) === false ? `This Spotify account is "${l.product}", not Premium: Spotify only allows Premium accounts to be played from casa. Search and playlists still work.`
         : null,
       group_note: GROUP_NOTE,
     };
@@ -320,7 +344,7 @@ export class Spotify {
   /** Player commands need Premium: say so before Spotify does. */
   private premium(user: string): void {
     const l = this.cfg.store.get(user);
-    if (l && l.product !== 'premium' && l.product !== 'unknown') throw explain(403, { error: { reason: 'PREMIUM_REQUIRED' } }, null);
+    if (l && premiumOf(l.product) === false) throw explain(403, { error: { reason: 'PREMIUM_REQUIRED' } }, null);
   }
 
   async search(user: string, q: string, types: string[]): Promise<Record<'tracks' | 'albums' | 'artists' | 'playlists', Item[]>> {

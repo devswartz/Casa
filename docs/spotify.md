@@ -20,7 +20,11 @@ volume, and what is playing now.
 - **Premium only for playback.** Spotify allows remote control (transfer, play,
   pause, skip, volume) for Premium accounts only. A free account can still
   link, search and see playlists; casa says "not Premium" instead of failing
-  silently.
+  silently. That is said only when Spotify reports product `free`/`open`. If
+  `/me` gave no product ("unknown"), casa claims nothing (`premium: null`, no
+  warning), re-asks `/me` on status at most once an hour, and still attempts
+  player commands, so Spotify's own PREMIUM_REQUIRED (mapped to
+  `premium_required`) speaks if the account really is free.
 - A Dot shows up only while Spotify can reach it, and only for a Spotify account
   that is linked in the Alexa app (below).
 

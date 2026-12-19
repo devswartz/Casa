@@ -491,3 +491,33 @@ test('wiring: the app loads Music, index has its panel and stylesheet, the serve
   const gi = readFileSync(new URL('../.gitignore', import.meta.url), 'utf8');
   assert.match(gi, /^data\/$/m, 'tokens live under the gitignored data dir');
 });
+
+test('unknown product: no non-Premium claim, commands are attempted, /me re-asked at most hourly', async () => {
+  let me = 0, product;
+  const a = await app({ routes: {
+    'GET /me': () => { me++; return [200, { id: 'devon_sp', display_name: 'Devon', ...(product ? { product } : {}) }]; },
+    'GET /me/player/devices': () => [200, { devices: [ECHO] }],
+    'PUT /me/player': () => [204, null],
+  } });
+  const { cb } = await link(a);
+  assert.doesNotMatch(cb.body, /not Premium/);
+  assert.equal(me, 1);
+  let st = await a.call('GET', `${SP}/status`);   // retries /me once (still no product)
+  assert.equal(me, 2);
+  assert.equal(st.body.account.premium, null);
+  assert.equal(st.body.reason, null);
+  await a.call('GET', `${SP}/status`);
+  assert.equal(me, 2, 'not again within the hour');
+  const n = a.fake.calls.length;
+  const r = await a.call('PUT', `${SP}/transfer`, { device_id: 'echo1' });
+  assert.notEqual(r.body?.error, 'premium_required');
+  assert.ok(a.fake.calls.length > n, 'the command went to Spotify');
+  // An hour later Spotify answers: stored.
+  a.clock.t += 3600_001; product = 'premium';
+  st = await a.call('GET', `${SP}/status`);
+  assert.equal(me, 3);
+  assert.equal(st.body.account.premium, true);
+  assert.equal(a.store.get('devon').product, 'premium');
+  // The card shows nothing alarming for unknown.
+  assert.doesNotMatch(accountHtml({ configured: true, linked: true, account: { display_name: 'Devon', premium: null }, reason: null }), /not Premium/);
+});

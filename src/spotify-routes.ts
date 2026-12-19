@@ -58,7 +58,7 @@ export function registerSpotifyRoutes(app: FastifyInstance, deps: SpotifyRouteDe
   };
   const deviceOf = (v: unknown): string | undefined | false => (v === undefined || v === null || v === '' ? undefined : typeof v === 'string' && DEVICE.test(v) ? v : false);
 
-  app.get(`${P}/status`, route(async (_req, _reply, p) => ({ ...spotify.status(p.user), redirect_uri: spotify.redirectUri })));
+  app.get(`${P}/status`, route(async (_req, _reply, p) => { await spotify.refreshProduct(p.user); return { ...spotify.status(p.user), redirect_uri: spotify.redirectUri }; }));
 
   app.post(`${P}/link`, route(async (_req, _reply, p) => {
     const url = spotify.beginLink(p.user);
@@ -86,7 +86,7 @@ export function registerSpotifyRoutes(app: FastifyInstance, deps: SpotifyRouteDe
     try {
       const r = await spotify.finishLink(q.state, q.code);
       audit.log({ user: r.user, role: 'unknown', device: null, source: 'ui', method: `GET ${CALLBACK_PATH}`, decision: 'allow', reason: 'spotify linked', params: { product: r.product } });
-      const prem = r.product === 'premium' ? '' : ` Note: this account is "${r.product}", not Premium, so Spotify will not let casa play or control music on it.`;
+      const prem = r.product === 'premium' || r.product === 'unknown' ? '' : ` Note: this account is "${r.product}", not Premium, so Spotify will not let casa play or control music on it.`;
       return reply.send(callbackPage(true, `Linked ${r.display_name}'s Spotify to Casa.${prem}`));
     } catch (e) {
       if (e instanceof SpotifyError) return reply.code(e.status >= 500 ? 502 : 400).send(callbackPage(false, e.message));

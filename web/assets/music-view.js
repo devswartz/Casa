@@ -13,8 +13,8 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so test/spotify.test.mjs runs them in Node.
  */
-import { esc } from './parts.js?v=112';
-import { svg } from './icons.js?v=112';
+import { esc } from './parts.js?v=113';
+import { svg } from './icons.js?v=113';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 
@@ -43,7 +43,7 @@ export function accountHtml(st) {
       <button type="button" class="mu-btn" data-link>${svg('music_note')}<span>Link Spotify</span></button></div>`;
   }
   const a = st.account || {};
-  return `<div class="mu-card mu-acct"><span>Spotify: <b>${esc(a.display_name || 'linked')}</b>${a.premium ? '' : ' (not Premium)'}</span>
+  return `<div class="mu-card mu-acct"><span>Spotify: <b>${esc(a.display_name || 'linked')}</b>${a.premium === false ? ' (not Premium)' : ''}</span>
     <button type="button" class="mu-btn ghost" data-unlink>Unlink</button>
     ${st.reason ? note(st.reason) : ''}</div>`;
 }
