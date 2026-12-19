@@ -24,7 +24,16 @@ volume, and what is playing now.
   `/me` gave no product ("unknown"), casa claims nothing (`premium: null`, no
   warning), re-asks `/me` on status at most once an hour, and still attempts
   player commands, so Spotify's own PREMIUM_REQUIRED (mapped to
-  `premium_required`) speaks if the account really is free.
+  `premium_required`) speaks if the account really is free. Observed
+  2026-12-19: `/me` for this app returns no `product` (nor `country`/`email`)
+  at all, even with `user-read-private` granted, so "unknown" is the normal
+  state here, not a fault (Spotify trimmed `/me` for development-mode apps).
+- **Now playing** asks `/me/player?additional_types=track,episode` (without it
+  a podcast comes back as `item: null`). With no item, the reason follows what
+  Spotify said: a selected but idle speaker (`is_playing: false`, the usual
+  case for an Echo Dot after a transfer) is "Nothing is playing on <speaker>";
+  an ad, a private session (`device.is_private_session`) or a playing-but-unnamed
+  item are each named only when Spotify reports them.
 - A Dot shows up only while Spotify can reach it, and only for a Spotify account
   that is linked in the Alexa app (below).
 

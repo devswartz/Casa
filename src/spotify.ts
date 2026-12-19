@@ -180,6 +180,21 @@ export function explain(status: number, body: any, retryAfter: string | null): S
   return new SpotifyError(status >= 400 && status < 500 ? status : 502, 'spotify_refused', `Spotify refused (HTTP ${status}${msg ? `: ${msg}` : ''}).`);
 }
 
+/**
+ * Why /me/player has no item, from what Spotify actually said. The usual case is a speaker
+ * that is selected but idle (is_playing false, item null, type "unknown", timestamp 0):
+ * that is "nothing playing", not an ad or a private session.
+ */
+export function noItemReason(d: any, device: Device | null, playing: boolean): string {
+  const on = device ? ` on ${device.name}` : '';
+  const type = String(d?.currently_playing_type ?? 'unknown');
+  if (d?.device?.is_private_session === true) return `Spotify is in a private session${on}, so it does not say what plays.`;
+  if (type === 'ad') return `An ad is playing${on}.`;
+  if (!playing) return `Nothing is playing${on}. Pick a playlist or a song to start.`;
+  if (type === 'episode') return `A podcast is playing${on}, but Spotify does not say which.`;
+  return `Something is playing${on}, but Spotify does not say what.`;
+}
+
 export class Spotify {
   private fetch: FetchLike;
   private now: () => number;
@@ -396,21 +411,24 @@ export class Spotify {
   }
 
   async nowPlaying(user: string) {
-    const d = await this.call(user, 'GET', '/me/player');
+    // Without additional_types Spotify hides a podcast episode (item null, type "episode").
+    const d = await this.call(user, 'GET', '/me/player?additional_types=track,episode');
     if (!d) return { active: false, playing: false, device: null, item: null, progress_ms: null, reason: 'Nothing is playing on Spotify right now, on any speaker.' };
     const it = d.item;
     const item = !it ? null : it.type === 'episode'
       ? { uri: it.uri, name: it.name, subtitle: it.show?.name ?? 'Podcast', image: img(it.images ?? it.show?.images), duration_ms: it.duration_ms }
       : { uri: it.uri, name: it.name, subtitle: [names(it.artists), it.album?.name].filter(Boolean).join(' · '), image: img(it.album?.images), duration_ms: it.duration_ms };
+    const device = d.device ? slimDevice(d.device) : null;
+    const playing = d.is_playing === true;
     return {
       active: true,
-      playing: d.is_playing === true,
-      device: d.device ? slimDevice(d.device) : null,
+      playing,
+      device,
       item,
       progress_ms: typeof d.progress_ms === 'number' ? d.progress_ms : null,
       shuffle: d.shuffle_state === true,
       repeat: String(d.repeat_state ?? 'off'),
-      reason: item ? null : 'Spotify is on a speaker but is not reporting what plays (an ad, or a private session).',
+      reason: item ? null : noItemReason(d, device, playing),
     };
   }
 }

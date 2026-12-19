@@ -427,6 +427,35 @@ test('now playing: what plays and where; nothing playing (204) says so', async (
   assert.match(n.body.reason, /Nothing is playing/);
 });
 
+test('now playing asks for episodes too, so a podcast is not hidden', async () => {
+  const a = await app({ routes: { 'GET /me/player': () => [200, { is_playing: true, currently_playing_type: 'episode', device: { ...ECHO, is_active: true }, item: { type: 'episode', uri: 'spotify:episode:e1', name: 'Ep 1', duration_ms: 1000, show: { name: 'A Show', images: [] } } }] } });
+  await link(a);
+  const r = await a.call('GET', `${SP}/now`);
+  assert.equal(a.fake.calls.at(-1).query.additional_types, 'track,episode');
+  assert.equal(r.body.item.subtitle, 'A Show');
+  assert.equal(r.body.reason, null);
+});
+
+test('now playing: a speaker selected but idle (as live from the Echo Dots) says nothing is playing, not ad/private', async () => {
+  // The exact shape Spotify returned on 2026-12-19 for Devon's idle "Downstairs" Echo group.
+  const idle = { device: { ...ECHO, is_active: true, is_private_session: false }, shuffle_state: false, smart_shuffle: false, repeat_state: 'off', is_playing: false, timestamp: 0, context: null, progress_ms: 0, item: null, currently_playing_type: 'unknown', actions: { disallows: {} } };
+  let body = idle;
+  const a = await app({ routes: { 'GET /me/player': () => [200, body] } });
+  await link(a);
+  const r = await a.call('GET', `${SP}/now`);
+  assert.equal(r.body.active, true);
+  assert.equal(r.body.playing, false);
+  assert.equal(r.body.item, null);
+  assert.match(r.body.reason, /^Nothing is playing on Kitchen Echo Dot\./);
+  assert.doesNotMatch(r.body.reason, /ad|private/i);
+  body = { ...idle, is_playing: true, currently_playing_type: 'ad' };
+  assert.match((await a.call('GET', `${SP}/now`)).body.reason, /An ad is playing/);
+  body = { ...idle, is_playing: true, device: { ...idle.device, is_private_session: true } };
+  assert.match((await a.call('GET', `${SP}/now`)).body.reason, /private session/);
+  body = { ...idle, is_playing: true };
+  assert.match((await a.call('GET', `${SP}/now`)).body.reason, /Something is playing on Kitchen Echo Dot, but Spotify does not say what/);
+});
+
 /* ---------------------------------------------------------- the web view (pure) */
 
 test('web: Music is the third Media section', () => {
