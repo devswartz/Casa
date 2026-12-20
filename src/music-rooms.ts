@@ -196,7 +196,7 @@ const VOLUME_TRIES = 3;
 const VOLUME_EPISODE_MS = 30_000;
 /** How long a room says its volume did not change. */
 const VOLUME_FAIL_MS = 30_000;
-export const VOLUME_NOT_TAKEN = "The volume didn't change: Alexa is refusing changes this fast. Try again in a moment.";
+export const VOLUME_NOT_TAKEN = "The volume didn't change here: too many changes too quickly. Try again in a moment.";
 const norm = (s: string) => s.toLowerCase().replace(/[’']/g, '').replace(/\s+/g, ' ').trim();
 const clamp = (n: number) => Math.round(Math.min(100, Math.max(0, n)));
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);

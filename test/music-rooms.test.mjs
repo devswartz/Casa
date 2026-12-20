@@ -728,6 +728,7 @@ test('end to end against an Amazon that takes nothing: a few tries, then the rea
   for (let i = 0; i < 15; i++) { await m.timers.advance(3_000); r = room(await m.rooms.state('devon'), 'kitchen'); seen.push([r.volume, !!r.volume_note]); }
   assert.equal(r.volume, 60, `the real level once casa gives up (${JSON.stringify(seen)})`);
   assert.match(r.volume_note, /didn't change/, 'the fault is visible on the room');
+  assert.doesNotMatch(JSON.stringify(room((await m.rooms.state('devon')), 'kitchen')), DEVICE_WORDS, 'the note is in room words');
   assert.ok(seen.findIndex(([v]) => v === 60) === seen.findIndex(([, n]) => n), 'the level goes back only together with the note, never silently');
   assert.equal(vols(m.ha).filter(([e]) => e === 'kitchen_alexa').length, 3, 'three sends in all, no endless resending');
 });

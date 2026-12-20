@@ -20,9 +20,9 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so tests run them in Node.
  */
-import { esc } from './parts.js?v=119';
-import { svg } from './icons.js?v=119';
-import { createBrowse } from './music-browse.js?v=119';
+import { esc } from './parts.js?v=120';
+import { svg } from './icons.js?v=120';
+import { createBrowse } from './music-browse.js?v=120';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
@@ -181,6 +181,9 @@ export function nowHtml(st, pick = [], progress = null) {
 
 const STATUS_LINE = { playing: 'Playing', paused: 'Paused', off: 'Off', unavailable: 'Offline' };
 
+/** A volume slider; --p paints the filled part of the track (kept current while it moves). */
+const rangeHtml = (v, attrs) => `<input type="range" min="0" max="100" step="1" value="${v}" style="--p:${v}%" ${attrs}>`;
+
 /** One room: a big toggle, what it is doing, its own volume. */
 export function tileHtml(r, ctx) {
   const { live, pick, busy, edit } = ctx;
@@ -198,12 +201,14 @@ export function tileHtml(r, ctx) {
     return `<div class="${cls}"><div class="mu-rtop"><span class="mu-rname"><b>${esc(r.name)}</b><em>${r.hidden ? 'Hidden' : 'Shown'}</em></span></div>
       <button type="button" class="mu-btn ghost mu-hide" data-hide="${esc(r.id)}" data-to="${r.hidden ? 'show' : 'hide'}">${r.hidden ? 'Show' : 'Hide'}</button></div>`;
   }
+  // Three separate targets: the room on/off (name row), Only/Move beside it, and a full-width slider row of its own.
   return `<div class="${cls}">
-    <button type="button" class="mu-rtop" data-room="${esc(r.id)}" aria-pressed="${on}"${dead ? ' disabled' : ''}>
+    <div class="mu-rhead"><button type="button" class="mu-rtop" data-room="${esc(r.id)}" aria-pressed="${on}"${dead ? ' disabled' : ''}>
       <span class="mu-dot" aria-hidden="true">${svg(r.status === 'other' ? 'music_note' : 'speaker')}</span>
       <span class="mu-rname"><b>${esc(r.name)}</b><em>${esc(line)}</em></span></button>
-    <div class="mu-rbot">${vol === null ? '<span class="mu-dim">No volume</span>' : `<input type="range" min="0" max="100" step="1" value="${vol}" data-rvol="${esc(r.id)}" aria-label="${esc(r.name)} volume"${dead ? ' disabled' : ''}><output>${vol}</output>`}
-    ${only ? `<button type="button" class="mu-only" data-only="${esc(r.id)}" aria-label="Play only in ${esc(r.name)}">${r.on ? 'Only' : 'Move'}</button>` : ''}</div></div>`;
+    ${only ? `<button type="button" class="mu-only" data-only="${esc(r.id)}" aria-label="Play only in ${esc(r.name)}">${r.on ? 'Only here' : 'Move here'}</button>` : ''}</div>
+    <div class="mu-rbot">${vol === null ? '<span class="mu-dim">No volume</span>' : `${rangeHtml(vol, `data-rvol="${esc(r.id)}" aria-label="${esc(r.name)} volume"${dead ? ' disabled' : ''}`)}<output>${vol}</output>`}</div>
+    ${r.volume_note ? `<p class="mu-vnote" role="alert">${esc(r.volume_note)}</p>` : ''}</div>`;
 }
 
 /**
@@ -224,7 +229,7 @@ export function whereHtml(st, { pick = new Set(), busy = new Set(), edit = false
   const onVols = (st.rooms || []).filter((r) => r.on && typeof r.volume === 'number');
   const mval = typeof mv === 'number' ? Math.round(mv) : masterOf(st);
   const master = live && onVols.length > 1
-    ? `<label class="mu-master">${GLYPH.volume}<span>All rooms</span><input type="range" min="0" max="100" step="1" value="${mval}" data-master aria-label="Volume in every room playing"><output>${mval}</output></label>` : '';
+    ? `<label class="mu-master">${GLYPH.volume}<span>All rooms</span>${rangeHtml(mval, 'data-master aria-label="Volume in every room playing"')}<output>${mval}</output></label>` : '';
   const ctx = { live, pick, busy, edit, onCount: on.size };
   const byId = new Map(st.rooms.map((r) => [r.id, r]));
   const shown = new Set();
@@ -301,7 +306,7 @@ export function sheetHtml(st, sh) {
 export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.confirm(m), timing = {} }) {
   const S = { on: false, st: null, err: null, note: null, pick: new Set(), busy: new Set(), edit: false, sheet: null, at: 0, drag: 0, lists: {}, dirty: false };
   /** Volume sends while sliding (ms apart), how long a let-go value outranks the speaker, a lost release. */
-  const T = { throttle: 200, pending: 6000, stuck: 5000, poll: POLL_MS, again: AGAIN_MS, ...timing };
+  const T = { throttle: 500, pending: 6000, stuck: 5000, poll: POLL_MS, again: AGAIN_MS, ...timing };
   let timer = null, ticker = null;
   /**
    * One per volume slider ('*' = All rooms): { drag, value, sent, seq, last, timer, input }.
@@ -519,6 +524,7 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     if (key === null) return;
     const v = Number(t.value);
     if (out) out.textContent = String(v);
+    t.style?.setProperty?.('--p', `${v}%`);
     const c = ctlOf(key);
     c.value = v; c.input = Date.now();
     const p = pend.get(key);
@@ -538,6 +544,7 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       const i = el()?.querySelector(`[data-rvol="${globalThis.CSS?.escape ? CSS.escape(r.id) : r.id}"]`);
       if (!i) continue;
       i.value = String(r.volume);
+      i.style?.setProperty?.('--p', `${r.volume}%`);
       const o = i.parentElement?.querySelector('output');
       if (o) o.textContent = String(r.volume);
     }

@@ -43,7 +43,7 @@ test('idle: says nothing plays and offers to pick music; tapping rooms picks whe
   assert.doesNotMatch(now, /data-player/);
   assert.match(nowHtml(st, new Set(['office'])), /Pick music for Office/);
   const w = whereHtml(st, { pick: new Set(['office']) });
-  assert.match(w, /<div class="mu-room on[^"]*">\s*<button type="button" class="mu-rtop" data-room="office" aria-pressed="true"/);
+  assert.match(w, /<div class="mu-room on[^"]*">\s*<div class="mu-rhead"><button type="button" class="mu-rtop" data-room="office" aria-pressed="true"/);
   assert.match(w, /Will play here/);
   assert.match(w, /data-alloff>Clear</);
   assert.doesNotMatch(w, /data-only/, 'no Only/Move while nothing plays');
@@ -67,7 +67,7 @@ test('playing in one room: transport, seek, where label; that room on with its v
   assert.match(w, /data-room="office" aria-pressed="true"/);
   assert.match(w, /data-rvol="office"/);
   assert.doesNotMatch(w, /data-only="office"/, 'the only room playing has no Only');
-  assert.match(w, /data-only="kitchen"[^>]*>Move</);
+  assert.match(w, /data-only="kitchen"[^>]*>Move here</);
   assert.match(w, /data-alloff>All off</);
   assert.doesNotMatch(w, /data-master/, 'one room: its own slider is enough');
 });
@@ -79,7 +79,7 @@ test('a floor: its chip is on, master volume shown, each room offers Only', () =
   assert.match(w, /data-chip="up" aria-pressed="true"/);
   assert.match(w, /data-chip="everywhere" aria-pressed="false"/);
   assert.match(w, /data-master/);
-  assert.match(w, /data-only="kitchen"[^>]*>Only</);
+  assert.match(w, /data-only="kitchen"[^>]*>Only here</);
   assert.match(w, /<h4>Upstairs<\/h4>.*<h4>Basement<\/h4>/s);
 });
 
@@ -217,4 +217,16 @@ test('volume: All rooms shows the loudest room; while dragged the rooms preview 
   const done = new Map([['*', { value: 20, until: 5000, live: false, base: { kitchen: 1, office: 0.5 } }]]);
   st.rooms.find((r) => r.id === 'kitchen').volume = 20;
   assert.deepEqual(volumeView(st, done, 100).settled, ['*'], 'the loudest room agrees: settled');
+});
+
+test('a room whose volume change was never taken says so under its slider; three separate targets per room', () => {
+  const st = playing(['office', 'kitchen']);
+  st.rooms.find((r) => r.id === 'kitchen').volume_note = "The volume didn't change here: too many changes too quickly. Try again in a moment.";
+  const w = whereHtml(st);
+  assert.match(w, /data-rvol="kitchen"[^>]*>[\s\S]*?<p class="mu-vnote" role="alert">The volume didn't change here/);
+  assert.equal((w.match(/mu-vnote/g) || []).length, 1, 'only on the room it is about');
+  // On/off and Only/Move in the head row, the slider in a row of its own (full card width on a phone).
+  assert.match(w, /<div class="mu-rhead"><button type="button" class="mu-rtop" data-room="kitchen"[\s\S]*?<button type="button" class="mu-only" data-only="kitchen"[^>]*>Only here<\/button><\/div>\s*<div class="mu-rbot"><input type="range"[^>]*style="--p:20%"/);
+  assert.match(w, /<label class="mu-master">[\s\S]*?<input type="range"[^>]*style="--p:20%"[^>]*data-master/);
+  assert.doesNotMatch(w.replace(/<[^>]*>/g, ' '), DEVICE_WORDS, 'no device names in what the page says');
 });

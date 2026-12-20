@@ -13,7 +13,7 @@
  *     checked against the page surface); every other bar is one hue, and
  *     identity is always also a label.
  */
-import { esc } from './parts.js?v=119';
+import { esc } from './parts.js?v=120';
 
 export const pct = (x, d = 0) => (x == null || !Number.isFinite(x) ? '—' : `${(100 * x).toFixed(d)}%`);
 export const ktok = (n) => (n == null ? '—' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(Math.round(n)));
@@ -480,7 +480,7 @@ export function accountUsageCardsHtml(ov, now = Date.now()) {
  * clickable block opens Usage. '' when Claude is not available here at all; a
  * visible "Usage unavailable" when it is but there is nothing to show.
  */
-import { paceChipHtml } from './pace-view.js?v=119';
+import { paceChipHtml } from './pace-view.js?v=120';
 export function sideUsageHtml(ov, now = Date.now(), available = true) {
   if (!available) return '';
   const accts = ov?.accounts || [];

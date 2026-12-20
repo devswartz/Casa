@@ -19,7 +19,7 @@ errors don't either. It has two parts:
   - One **All rooms** volume when more than one room plays.
   - Then each floor's rooms as big toggles. Tapping a room adds it to the
     music or takes it out.
-  - Each room has its own volume, and **Only** (or **Move**) sends the music
+  - Each room has its own volume, and **Only here** (or **Move here**) sends the music
     to that room alone in one tap.
   - A room playing something else (a timer, the radio by voice) says
     "Also playing: …".
@@ -45,8 +45,9 @@ polls are stale).
 **The sliders (page).** While a finger (or mouse) is down on a volume slider:
 - no poll or answer repaints the page; a repaint that comes due waits until
   the finger lifts, so the dragged slider is never replaced;
-- the value is sent at most every 200 ms, with a trailing send, and the final
-  value is always sent on release;
+- the value is sent at most every 500 ms, with a trailing send, and the final
+  value is always sent on release (the server paces what reaches Alexa anyway,
+  see below);
 - every send is numbered; an answer to an older send never overwrites a newer
   one.
 
@@ -56,12 +57,43 @@ first. A refused change shows the reason and the slider goes back to what the
 speaker has. A drag the browser never ends (a lost pointerup) is let go after
 5 s without movement.
 
-**The server hold.** For 5 s after casa sets a speaker's volume, `/state`
-answers with the level casa set, not HA's reading (HA and the Echo lag). After
-that, an HA reading within 10 of it is taken as the speaker agreeing (the Echo
-rounds to 10 %), and casa keeps answering with its own level until the reading
-changes; then HA wins (someone used the speaker or Alexa). A refused set
-drops the hold.
+**Why the slider used to jump back (found live 2026-12-20).** Amazon
+rate-limits Alexa volume commands per account: a few in a burst, then
+`429 Too Many Requests`. HA's `alexa_devices` answers `volume_set` at once and
+sends the command 0.3 s later; a 429 is only *logged* ("Failed to send batch
+of N operations", HA `system_log`), and the library retries it after 2 s and
+5 s, so an older level can land late. casa used to forward every slider step
+(about 5 a second): HA said 200 to all of them while Amazon dropped most, the
+speaker never changed, and when casa's hold ran out the old reading won. On
+the live system: 83 volume PUTs in a few minutes, every one 200; Kitchen and
+Living Room never changed; 46 "Too Many Requests" in HA's log; a probe at one
+set a second lost 11 of 20 and ended at the wrong level.
+
+**The server sends paced, and checks.**
+- One queue for the whole account: only the newest level per speaker is kept,
+  and every speaker waiting goes in one send (All rooms is one batch). A send
+  goes at once if the last one was at least 2 s ago (`VOLUME_GAP_MS`), else
+  when the gap has passed. A slider drag therefore costs a few commands, and
+  the let-go value is always the last one sent.
+- For 8 s after a send (`VOLUME_HOLD_MS`) `/state` answers with casa's level,
+  not HA's reading (HA and the Echo lag). After that, a reading within 10 of
+  it is the speaker agreeing (the Echo rounds); casa keeps answering its own
+  level while that holds.
+- A reading still at the old level, or at one of casa's own earlier levels,
+  means the send was lost or an older one landed late: casa sends its level
+  again, up to three sends in all. Then it gives up: `/state` shows the real
+  level and that room's `volume_note` says the change was not taken (for 30 s).
+  It never goes back silently.
+- Any other reading is a person (voice, the Echo's buttons): HA wins.
+- A refused set (HA itself answers an error) drops the hold and is an error.
+- Quiet holds (group playback) set volumes at once, not paced: order matters
+  there.
+
+**On a phone** every room is a full-width card: the room's on/off and
+**Only here**/**Move here** are separate 48 px targets in the top row, and the
+slider has a row of its own across the card (52 px touch height, 34 px thumb).
+Sliders use `touch-action: pan-y`, so a vertical swipe that starts on one still
+scrolls the page and a sideways drag moves it. All rooms is the same.
 
 **All rooms is proportional.** Each speaker has a **base** level and each
 person a **gain**, both in `casa.db` (`music_volume_base`,
@@ -160,7 +192,7 @@ words.
 
 | Route | Does |
 |---|---|
-| `GET /state[?fresh=1]` | The fields, in order:<br>• `spotify:{configured,linked,reason,account,missing_scopes}`<br>• `now`: `null`, or `{playing,title,artist,album,art,uri,duration_ms,progress_ms,shuffle,repeat,disallows,rooms[],label,elsewhere}`<br>• `idle_reason`<br>• `rooms[]`: `{id,name,floor,status: playing\|paused\|off\|other\|unavailable,on,other,volume,balance,can_play,note,hidden}`<br>• `floors[]`, `chips[]`<br>• `rooms_reason`, `via`, `updated_at`<br>`fresh=1` asks Spotify now and re-reads HA's registries. |
+| `GET /state[?fresh=1]` | The fields, in order:<br>• `spotify:{configured,linked,reason,account,missing_scopes}`<br>• `now`: `null`, or `{playing,title,artist,album,art,uri,duration_ms,progress_ms,shuffle,repeat,disallows,rooms[],label,elsewhere}`<br>• `idle_reason`<br>• `rooms[]`: `{id,name,floor,status: playing\|paused\|off\|other\|unavailable,on,other,volume,volume_note,balance,can_play,note,hidden}` (`volume_note`: the room's last volume change was never taken, else null)<br>• `floors[]`, `chips[]`<br>• `rooms_reason`, `via`, `updated_at`<br>`fresh=1` asks Spotify now and re-reads HA's registries. |
 | `PUT /rooms` | `{rooms:[ids]}`: the music plays in exactly these rooms. `[]` is All off. |
 | `PUT /rooms/:id/on`, `/off`, `/only` | Adds the room, takes it out, or sends the music to it alone. |
 | `PUT /rooms/:id/volume` | `{percent}`. Sets that room's base (see Volume). A held room only updates the volume it gets back. |
