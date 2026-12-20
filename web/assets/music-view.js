@@ -13,13 +13,14 @@
  * FAILS VISIBLY: Home Assistant unreachable, group members unknown, Spotify
  * not set up / not linked / not Premium / unreachable, a zone Spotify does not
  * list: each shows casa's plain reason where the list or control would be. A
- * zone Spotify does not list may "play by search" (HA asks Alexa by name; not
+ * zone Spotify does not list is woken through Alexa first when it can be
+ * (server side, up to ~15 s), else may "play by search" (HA asks Alexa by name; not
  * exact), only when ticked, and labelled so.
  *
  * The *Html helpers are pure (no DOM, no fetch) so test/spotify.test.mjs runs them in Node.
  */
-import { esc } from './parts.js?v=115';
-import { svg } from './icons.js?v=115';
+import { esc } from './parts.js?v=116';
+import { svg } from './icons.js?v=116';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 
@@ -78,7 +79,7 @@ export function zoneRow(z, sel, Z) {
     : '';
   return `<div class="mu-zone${on ? ' on' : ''}${z.playing ? ' playing' : ''}">
     <button type="button" class="mu-zsel" data-zone="${esc(z.id)}" aria-pressed="${on}">
-      ${svg(z.kind === 'group' ? 'group' : 'speaker')}<span><b>${esc(z.name)}</b><em>${esc(zoneLine(z))}</em>${members ? `<em class="mu-mem">${esc(members)}</em>` : ''}${z.spotify_id ? '' : '<em class="mu-nosp">Not on Spotify</em>'}</span></button>
+      ${svg(z.kind === 'group' ? 'group' : 'speaker')}<span><b>${esc(z.name)}</b><em>${esc(zoneLine(z))}</em>${members ? `<em class="mu-mem">${esc(members)}</em>` : ''}${z.spotify_id ? '' : z.can_wake ? '<em class="mu-nosp">Wakes when played</em>' : '<em class="mu-nosp">Not on Spotify</em>'}</span></button>
     ${pp}${slider(z)}</div>`;
 }
 
@@ -136,7 +137,7 @@ export function zoneCardHtml(z, Z, bySearch = false) {
       <button type="button" data-zcmd="stop" data-z="${esc(z.id)}" aria-label="Stop">${svg('stop')}</button></div>` : '';
   const members = z.kind === 'group' && z.members?.length
     ? `<div class="mu-members">${z.members.map((m) => Z?.byId?.get(m)).filter(Boolean).map((m) => `<div class="mu-member"><span>${esc(m.name)}</span>${slider(m)}</div>`).join('')}</div>` : '';
-  const why = z.spotify_id ? '' : `${note(z.reason || `${z.name} is not on Spotify's speaker list.`)}
+  const why = z.spotify_id ? '' : `${note(z.reason || `${z.name} is not on Spotify's speaker list.`, !z.can_wake)}
     ${z.can_search ? `<label class="mu-bysearch"><input type="checkbox" data-bysearch${bySearch ? ' checked' : ''}> Play by search instead <span class="mu-dim">(Alexa finds the name on Spotify; not exact)</span></label>` : ''}`;
   const dv = z.kind === 'room' ? `<div class="mu-prefs">
       ${z.default_volume !== null && z.default_volume !== undefined
@@ -239,7 +240,11 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
   const say = (text, bad = true) => { S.note = { text, bad }; paint(); };
   async function act(fn) {
     S.note = null;
-    try { const r = await fn(); if (r?.note || r?.volume_note) say([r.note, r.volume_note].filter(Boolean).join(' '), Boolean(r.volume_note)); }
+    try {
+      const r = await fn();
+      if (r?.note || r?.volume_note) say([r.note, r.volume_note].filter(Boolean).join(' '), Boolean(r.volume_note));
+      else if (S.note) { S.note = null; paint(); } // a "Waking…" note set while it ran
+    }
     catch (e) { say(e.message); }
     // HA and Spotify take a moment to reflect a change.
     setTimeout(async () => { if (!S.on) return; await loadZones(); paint(); }, 1500);
@@ -251,7 +256,10 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     if (!z) return say('Tap a room or group first: that is where it plays.');
     if (!z.spotify_id) {
       if (S.bySearch && z.can_search) return void act(() => send('PUT', zp(z.id, 'play'), { search: phrase }));
-      return say(`${z.reason || `${z.name} is not on Spotify's speaker list.`}${z.can_search ? ' Tick "Play by search instead" to let Alexa find it by name.' : ''}`);
+      if (!z.can_wake) return say(`${z.reason || `${z.name} is not on Spotify's speaker list.`}${z.can_search ? ' Tick "Play by search instead" to let Alexa find it by name.' : ''}`);
+      // casa wakes it through Alexa first (up to ~15 s), then plays exactly; a failure comes back with its reason.
+      act(() => send('PUT', zp(z.id, 'play'), body));
+      return say(`Waking ${z.name} through Alexa, then playing…`, false);
     }
     return void act(() => send('PUT', zp(z.id, 'play'), body));
   }

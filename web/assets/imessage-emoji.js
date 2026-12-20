@@ -5,7 +5,7 @@
  * can run them; the picker itself is in imessage-view.js. The data is built in
  * (imessage-emoji-data.js): no network, no CDN.
  */
-import { EMOJI_CATS, EMOJI_DATA } from './imessage-emoji-data.js?v=115';
+import { EMOJI_CATS, EMOJI_DATA } from './imessage-emoji-data.js?v=116';
 
 export { EMOJI_CATS };
 export const RECENT_KEY = 'casa.imessage.emoji.recent';

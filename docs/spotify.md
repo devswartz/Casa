@@ -20,7 +20,9 @@ still there for single-device use.
   sync. A group seems to be listed only while Spotify can reach every speaker
   in it (checked live 2026-12-19: Office Echo Dot, Main floor and Everywhere
   were missing, exactly the three that contain the Office Dot; probable, not
-  proven). The Music page is now
+  proven). An idle Echo drops off the list; casa wakes it through Alexa
+  (HA play_media "Spotify") before an exact play and waits up to 15 s for it
+  (docs/music-rooms.md "Waking a speaker Spotify dropped"). The Music page is now
   room-, floor- and group-centric: see docs/music-rooms.md.
 - **Premium only for playback.** Spotify allows remote control (transfer, play,
   pause, skip, volume) for Premium accounts only. A free account can still

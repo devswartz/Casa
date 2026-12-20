@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import Fastify from 'fastify';
 import { tmpDir } from './tmp.mjs';
-import { MusicZones, MusicPrefs, parseDiagnostics, SEARCH_NOTE } from '../dist/music-zones.js';
+import { MusicZones, MusicPrefs, parseDiagnostics, SEARCH_NOTE, WAKE_PHRASE } from '../dist/music-zones.js';
 import { registerMusicRoutes } from '../dist/music-routes.js';
 import { SpotifyError } from '../dist/spotify.js';
 import { zonesHtml, zoneCardHtml, zoneRow, zoneLine, indexZones, phraseOf } from '../web/assets/music-view.js';
@@ -87,9 +87,9 @@ const SP_DEVICES = [
 function fakeSpotify({ linked = true, devices = SP_DEVICES, fail = null } = {}) {
   const plays = [];
   return {
-    plays, asked: 0,
+    plays, asked: 0, list: devices, fail,
     status: (user) => ({ configured: true, linked: linked && user !== 'vida', reason: linked && user !== 'vida' ? null : 'Your Spotify is not linked yet.' }),
-    async devices(user) { this.asked++; if (fail) throw fail; return devices; },
+    async devices(user) { this.asked++; if (this.fail) throw this.fail; return this.list; },
     async nowPlaying() { return { active: true, playing: true, device: { id: 'bed' }, item: { name: 'What A God - Live', image: 'https://i.scdn.co/image/abc' } }; },
     async play(user, o) { plays.push({ user, ...o }); },
   };
@@ -100,8 +100,9 @@ function make(o = {}) {
   const spotify = fakeSpotify(o.spotify);
   const prefs = new MusicPrefs(tmpDir('casa-music-'));
   const clock = { t: 1_800_000_000_000 };
-  const zones = new MusicZones({ ha, spotify, prefs, now: () => clock.t });
-  return { ha, spotify, prefs, zones, clock };
+  const slept = [];
+  const zones = new MusicZones({ ha, spotify, prefs, now: () => clock.t, sleep: async (ms) => { slept.push(ms); clock.t += ms; await new Promise((r) => setImmediate(r)); }, ...(o.zones ?? {}) });
+  return { ha, spotify, prefs, zones, clock, slept };
 }
 
 async function app(o = {}) {
@@ -154,12 +155,17 @@ test('zones Spotify does not list say why; a group names the member that is not 
   const off = zone(r, 'office_echo_dot');
   assert.equal(off.spotify_id, null);
   assert.match(off.reason, /Office Echo Dot is not on Spotify's speaker list/);
-  assert.match(off.reason, /Alexa, play Spotify/);
+  assert.match(off.reason, /casa wakes it through Alexa when you play/);
   assert.equal(off.can_search, true);
+  assert.equal(off.can_wake, true);
+  assert.deepEqual(off.wake, ['office_echo_dot']);
   for (const g of ['main_floor', 'everywhere']) {
     assert.equal(zone(r, g).spotify_id, null);
     assert.match(zone(r, g).reason, /probably because Office Echo Dot is not reachable through Spotify/);
+    assert.equal(zone(r, g).can_wake, true);
+    assert.deepEqual(zone(r, g).wake, ['office_echo_dot'], 'a group wakes only the member Spotify does not list');
   }
+  assert.equal(zone(r, 'upstairs').can_wake, false, 'a listed zone needs no wake');
 });
 
 test('floors: HA floors top level first, each matched to the Alexa group with exactly its speakers', async () => {
@@ -282,13 +288,18 @@ test('play: exact items through Spotify Connect on the group\'s own device id', 
   assert.equal(a.spotify.plays[1].device_id, 'liv');
 });
 
-test('play: a zone Spotify does not list is a 409 with its reason; search plays it through HA, labelled not exact', async () => {
-  const a = await app();
+test('play: a zone Spotify does not list and casa cannot wake is a 409 with its reason; search plays it through HA, labelled not exact', async () => {
+  const a = await app({ ha: { states: { office_echo_dot: { state: 'unavailable' } } } });
   const r = await a.call('PUT', `${MZ}/everywhere/play`, { context_uri: 'spotify:playlist:abc' });
   assert.equal(r.status, 409);
   assert.equal(r.body.error, 'not_on_spotify');
-  assert.match(r.body.reason, /Office Echo Dot/);
+  assert.match(r.body.reason, /casa cannot wake Office Echo Dot \(Office Echo Dot: Home Assistant reports it unavailable\)/);
   assert.equal(r.body.can_search, true);
+  assert.equal(a.ha.calls.length, 0, 'nothing woken, nothing played');
+  const o = await a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(o.status, 409);
+  assert.match(o.body.reason, /Home Assistant reports it unavailable, so casa cannot wake it/);
+  assert.equal(o.body.can_search, false);
   const s = await a.call('PUT', `${MZ}/everywhere/play`, { search: 'Jesus jam playlist' });
   assert.equal(s.status, 200);
   assert.equal(s.body.by, 'search');
@@ -424,7 +435,7 @@ test('web: Rooms by floor with the whole-floor group, then groups with members; 
   assert.match(html, /Combine speakers/);
   assert.match(html, /class="mu-zone on[^"]*"[^]*?data-zone="living_room_dot"/);
   assert.match(html, /data-zvol="living_room_dot"/);
-  assert.match(html, /Not on Spotify/);
+  assert.match(html, /Wakes when played/);
   assert.match(zonesHtml({ error: 'casa is not connected to Home Assistant.' }), /role="alert"[^>]*>casa is not connected/);
   assert.match(zonesHtml(null), /Finding the rooms/);
   const nonAdmin = indexZones(await make({ ha: { admin: false } }).zones.zones('devon'));
@@ -450,7 +461,7 @@ test('web: the chosen zone card: what plays, transport, the group\'s members eac
   for (const m of ['bedroom_dot', 'kitchen_alexa', 'living_room_dot']) assert.match(up, new RegExp(`data-zvol="${m}"`));
   assert.doesNotMatch(up, /data-bysearch/);
   const ev = zoneCardHtml(Z.byId.get('everywhere'), Z);
-  assert.match(ev, /role="alert"[^>]*>Everywhere is not on Spotify/);
+  assert.match(ev, /role="status"[^>]*>Everywhere is not on Spotify/);
   assert.match(ev, /data-bysearch/);
   assert.match(ev, /not exact/);
   const room = zoneCardHtml(Z.byId.get('office_echo_dot'), Z);
@@ -478,4 +489,136 @@ test('wiring: the server mounts /api/v1/music behind media; the page asks /zones
   assert.doesNotMatch(view, /\/api\/v1\/spotify\/transfer|data-dev=/, 'the single-speaker picker is gone');
   const ha = readFileSync(new URL('../src/ha.ts', import.meta.url), 'utf8');
   assert.match(ha, /async getJson\(path: string\)/);
+});
+
+/* ------------------------------------------------------------------ wake */
+
+const OFFICE = { id: 'off', name: 'Office Echo Dot', type: 'Speaker', is_active: false, restricted: false };
+const MAIN = { id: 'kit_amzn_4', name: 'Main floor', type: 'Speaker', is_active: false, restricted: false };
+const wakeCall = (id) => ({ domain: 'media_player', service: 'play_media', data: { entity_id: `media_player.${id}`, media_content_id: WAKE_PHRASE, media_content_type: 'SPOTIFY' } });
+/** After `afterPolls` device reads following the wake, Spotify lists `add`. */
+function appearsAfter(a, add, afterPolls = 2) {
+  const orig = a.ha.callService;
+  let woke = false;
+  a.ha.callService = async (d, svc, data) => { if (svc === 'play_media' && data.media_content_id === WAKE_PHRASE) woke = true; return orig(d, svc, data); };
+  let polls = 0;
+  Object.defineProperty(a.spotify, 'list', { get: () => (woke && ++polls >= afterPolls ? [...SP_DEVICES, ...add] : SP_DEVICES) });
+}
+
+test('wake: a room Spotify dropped is woken through HA, Spotify is asked until it is listed, then the exact item plays there', async () => {
+  const a = await app();
+  appearsAfter(a, [OFFICE], 3);
+  const r = await a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.by, 'spotify');
+  assert.equal(r.body.woke, true);
+  assert.match(r.body.note, /Office Echo Dot had dropped off Spotify's speaker list; casa woke Office Echo Dot through Alexa first/);
+  assert.deepEqual(a.ha.calls, [wakeCall('office_echo_dot')], 'woken with "Spotify", nothing paused');
+  assert.equal(WAKE_PHRASE, 'Spotify');
+  assert.deepEqual(a.spotify.plays, [{ user: 'devon', device_id: 'off', context_uri: 'spotify:playlist:abc', uris: undefined, offset_uri: undefined }]);
+  assert.deepEqual(a.slept, [1500, 1500, 1500], 'asked every 1.5 s until listed');
+});
+
+test('wake: a group wakes only its missing member, waits for the GROUP to be listed, and plays on the group in sync', async () => {
+  const a = await app();
+  appearsAfter(a, [OFFICE, MAIN], 2);
+  const r = await a.call('PUT', `${MZ}/main_floor/play`, { uris: ['spotify:track:abc'] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(a.ha.calls, [wakeCall('office_echo_dot')]);
+  assert.equal(a.spotify.plays[0].device_id, 'kit_amzn_4', 'the group\'s own Connect id, not a member');
+  assert.match(r.body.note, /Main floor had dropped off .* casa woke Office Echo Dot/);
+});
+
+test('wake: not listed within 15 s is a 409 wake_failed with the reason; the wake is paused again and nothing else plays', async () => {
+  const a = await app();
+  const r = await a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.error, 'wake_failed');
+  assert.match(r.body.reason, /casa asked Alexa to wake Office Echo Dot \(play "Spotify"\), but Office Echo Dot did not appear on Spotify's speaker list within 15 seconds, so nothing was played/);
+  assert.match(r.body.reason, /casa paused the wake again/);
+  assert.equal(r.body.can_search, true);
+  assert.deepEqual(a.ha.calls, [wakeCall('office_echo_dot'), { domain: 'media_player', service: 'media_pause', data: { entity_id: 'media_player.office_echo_dot' } }]);
+  assert.equal(a.spotify.plays.length, 0, 'never a different speaker, never a guess');
+  assert.equal(a.slept.reduce((x, y) => x + y, 0), 15_000);
+});
+
+test('wake: a group whose member came back but the group did not says exactly that', async () => {
+  const a = await app();
+  appearsAfter(a, [OFFICE], 1);
+  const r = await a.call('PUT', `${MZ}/everywhere/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.error, 'wake_failed');
+  assert.match(r.body.reason, /Office Echo Dot is on the list now, but the group is not yet/);
+  assert.equal(a.spotify.plays.length, 0);
+});
+
+test('wake: a member still missing is named; a pause HA refuses is said, not hidden', async () => {
+  const a = await app();
+  a.ha.failOn = (d) => d.entity_id === 'media_player.office_echo_dot' && !('media_content_id' in d);
+  const r = await a.call('PUT', `${MZ}/main_floor/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(r.status, 409);
+  assert.match(r.body.reason, /Office Echo Dot is still not on it/);
+  assert.match(r.body.reason, /could not pause Office Echo Dot again, so the wake may still be playing there/);
+});
+
+test('wake: Spotify failing while casa waits is the reason; HA refusing the wake is a 502 naming the wake', async () => {
+  const a = await app();
+  appearsAfter(a, [], 1);
+  const err = new SpotifyError(502, 'spotify_unreachable', 'Spotify did not answer.');
+  const orig = a.spotify.devices.bind(a.spotify);
+  let n = 0;
+  a.spotify.devices = async (u) => (++n > 1 ? Promise.reject(err) : orig(u));
+  const r = await a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(r.status, 409);
+  assert.match(r.body.reason, /Spotify could not be asked: Spotify did not answer\./);
+
+  const b = await app();
+  b.ha.failOn = () => true;
+  const w = await b.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(w.status, 502);
+  assert.match(w.body.reason, /Home Assistant refused to wake Office Echo Dot \(play "Spotify" through Alexa\) before playing on Office Echo Dot \(HTTP 500: Amazon said no\)/);
+  assert.equal(b.spotify.plays.length, 0);
+});
+
+test('wake: two plays at once share one wake', async () => {
+  const a = await app();
+  appearsAfter(a, [OFFICE], 2);
+  const [r1, r2] = await Promise.all([
+    a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' }),
+    a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:def' }),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(a.ha.calls.filter((c) => c.service === 'play_media').length, 1);
+  assert.deepEqual(a.spotify.plays.map((p) => p.device_id), ['off', 'off']);
+});
+
+test('wake: default volumes are set before the wake, so the wake is not loud', async () => {
+  const a = await app();
+  appearsAfter(a, [OFFICE], 1);
+  a.prefs.set('office_echo_dot', { default_volume: 20 });
+  const r = await a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' });
+  assert.equal(r.status, 200);
+  assert.deepEqual(a.ha.calls.map((c) => c.service), ['volume_set', 'play_media']);
+});
+
+test('web: a zone casa can wake says so calmly and plays exactly; one it cannot stays an alert', async () => {
+  const Z = indexZones(await make().zones.zones('devon'));
+  const off = Z.byId.get('office_echo_dot');
+  assert.match(zoneRow(off, null, Z), /Wakes when played/);
+  assert.match(zoneCardHtml(off, Z), /role="status"[^>]*>Office Echo Dot is not on Spotify.*casa wakes it through Alexa/);
+  const Z2 = indexZones(await make({ ha: { states: { office_echo_dot: { state: 'unavailable' } } } }).zones.zones('devon'));
+  assert.match(zoneRow(Z2.byId.get('office_echo_dot'), null, Z2), /Not on Spotify/);
+  assert.match(zoneCardHtml(Z2.byId.get('everywhere'), Z2), /role="alert"/);
+  const view = readFileSync(new URL('../web/assets/music-view.js', import.meta.url), 'utf8');
+  assert.match(view, /if \(!z\.can_wake\) return say\(/);
+  assert.match(view, /Waking \$\{z\.name\} through Alexa/);
+});
+
+test('wake: a member Spotify lists as restricted is not woken; the group says why', async () => {
+  const { zones } = make({ spotify: { devices: [...SP_DEVICES, { ...OFFICE, restricted: true }] } });
+  const r = await zones.zones('devon');
+  assert.equal(zone(r, 'office_echo_dot').can_wake, false);
+  assert.equal(zone(r, 'main_floor').can_wake, false);
+  assert.match(zone(r, 'main_floor').reason, /casa cannot wake Office Echo Dot \(Office Echo Dot: Spotify says it cannot be controlled from another app\)/);
 });

@@ -16,6 +16,14 @@
  * playlist in Alexa's own sync. A zone Spotify does not list says why, and the
  * page may fall back to HA's search-phrase play ("play by search", not exact).
  *
+ * WAKE: an idle Echo drops off Spotify's Connect list (and with it every Alexa
+ * group holding it). Playing exact items on such a zone first wakes the
+ * missing speakers through HA (play_media "Spotify", provider SPOTIFY: what
+ * "Alexa, play Spotify" does), waits up to 15 s for the zone to appear on
+ * Spotify's list, then plays the exact items there. If it does not appear,
+ * the play is a 409 `wake_failed` with the reason, the wake is paused again,
+ * and nothing else is tried in its place.
+ *
  * Transport (pause, resume, next, previous, stop) and volume go through HA, per
  * zone. A group's volume keeps the balance: each member moves by the same step.
  *
@@ -80,6 +88,10 @@ export interface Zone {
   reason: string | null;
   /** HA's search-phrase play works here (the "play by search" fallback). */
   can_search: boolean;
+  /** Not on Spotify's list, but casa can wake it through Alexa when exact items are played here. */
+  can_wake: boolean;
+  /** Room ids (or this zone's own id) casa wakes before an exact play: the ones Spotify does not list. */
+  wake: string[];
   hidden: boolean;
   order: number | null;
   default_volume: number | null;
@@ -112,6 +124,11 @@ const SPOTIFY_TTL_MS = 10_000;
 const GROUP_MODEL = 'Speaker Group';
 export const ALEXA_GROUP_STEP = 'Make one in the Alexa app: Devices > + > Combine speakers > Multi-room music.';
 export const SEARCH_NOTE = 'Plays by search, not exact: Alexa looks up the name on Spotify and plays its best match.';
+/** What Alexa is asked to play to wake a speaker's Spotify session ("Alexa, play Spotify"). */
+export const WAKE_PHRASE = 'Spotify';
+const WAKE_WAIT_MS = 15_000;
+const WAKE_POLL_MS = 1_500;
+const WAKE_SENTENCE = 'casa wakes it through Alexa when you play something here (a few seconds).';
 
 const norm = (s: string) => s.toLowerCase().replace(/[’']/g, '').replace(/\s+/g, ' ').trim();
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
@@ -169,6 +186,10 @@ export interface MusicZonesDeps {
   spotify: ZoneSpotify;
   prefs: MusicPrefs;
   now?: () => number;
+  /** How long a wake waits for Spotify to list the zone, and how often it asks (tests shorten these). */
+  wakeWaitMs?: number;
+  wakePollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export type Transport = 'pause' | 'resume' | 'next' | 'previous' | 'stop';
@@ -179,6 +200,8 @@ export class MusicZones {
   private topoJob: Promise<Topo> | null = null;
   private spot = new Map<string, { at: number; devices: Awaited<ReturnType<ZoneSpotify['devices']>> | null; now: any; reason: string | null }>();
   private now: () => number;
+  /** One wake at a time per person and zone: a second play waits for the first wake. */
+  private waking = new Map<string, Promise<{ id: string; woke: string[] }>>();
   constructor(private deps: MusicZonesDeps) { this.now = deps.now ?? Date.now; }
 
   /** One HA websocket request; null (no answer, or an error reply) is a visible fault. */
@@ -316,6 +339,7 @@ export class MusicZones {
         spotify_id,
         reason: null,
         can_search: state !== 'unavailable' && (typeof a.supported_features !== 'number' || (a.supported_features & 512) !== 0),
+        can_wake: false, wake: [],
         hidden: p.hidden, order: p.order, default_volume: p.default_volume,
       };
     });
@@ -329,11 +353,22 @@ export class MusicZones {
       const dev = spByName.get(norm(z.name));
       if (dev?.restricted) { z.reason = `Spotify lists ${z.name} but says it cannot be controlled from another app.`; continue; }
       if (z.online === false) { z.reason = `Alexa reports ${z.name} offline.`; continue; }
-      if (z.kind === 'room') { z.reason = `${z.name} is not on Spotify's speaker list for your account, so it cannot be reached through Spotify right now. Saying "Alexa, play Spotify" on it once usually brings it back.`; continue; }
+      if (z.kind === 'room') {
+        z.wake = [z.id];
+        z.can_wake = z.can_search;
+        z.reason = `${z.name} is not on Spotify's speaker list for your account right now (an idle Echo drops off it). ${z.can_wake ? WAKE_SENTENCE : `Home Assistant reports it ${z.state}, so casa cannot wake it.`}`;
+        continue;
+      }
       const missing = (z.members ?? []).map((m) => byId.get(m)!).filter((m) => m && !m.spotify_id);
+      const blocked = missing.filter((m) => m.online === false || !m.can_search || spByName.get(norm(m.name))?.restricted);
+      z.wake = missing.length ? missing.map((m) => m.id) : [z.id];
+      z.can_wake = !blocked.length && (missing.length ? true : z.can_search);
       z.reason = missing.length
         ? `${z.name} is not on Spotify's speaker list, probably because ${missing.map((m) => m.name).join(' and ')} ${missing.length === 1 ? 'is' : 'are'} not reachable through Spotify (Alexa lists a group to Spotify only when all its speakers are).`
         : `${z.name} is not on Spotify's speaker list for your account right now.`;
+      z.reason += z.can_wake
+        ? ` ${WAKE_SENTENCE}`
+        : ` casa cannot wake ${blocked.length ? blocked.map((m) => m.name).join(' and ') : 'it'} (${blocked.length ? blocked.map((m) => m.online === false ? `${m.name}: Alexa reports it offline` : !m.can_search ? `${m.name}: Home Assistant reports it ${m.state}` : `${m.name}: Spotify says it cannot be controlled from another app`).join('; ') : `Home Assistant reports it ${z.state}`}).`;
     }
 
     const sortZ = (a: Zone, b: Zone) => (a.order ?? 1e9) - (b.order ?? 1e9) || a.name.localeCompare(b.name);
@@ -386,11 +421,76 @@ export class MusicZones {
       await this.service('play_media', { entity_id: z.entity_id, media_content_id: o.search, media_content_type: 'SPOTIFY' }, `ask Alexa to play "${o.search}" on ${z.name}`);
       return { ok: true, by: 'search', note: SEARCH_NOTE, volume_note };
     }
-    if (!z.spotify_id) throw new MusicError(409, 'not_on_spotify', z.reason ?? `${z.name} is not on Spotify's speaker list.`, { can_search: z.can_search });
+    if (!z.spotify_id && !z.can_wake) throw new MusicError(409, 'not_on_spotify', z.reason ?? `${z.name} is not on Spotify's speaker list.`, { can_search: z.can_search });
     const volume_note = await this.defaults(z, all);
-    await this.deps.spotify.play(user, { device_id: z.spotify_id, context_uri: o.context_uri, uris: o.uris, offset_uri: o.offset_uri });
+    let device = z.spotify_id;
+    let note: string | null = null;
+    if (!device) {
+      const w = await this.wakeOnce(user, z, all);
+      device = w.id;
+      note = `${z.name} had dropped off Spotify's speaker list; casa woke ${w.woke.join(' and ')} through Alexa first.`;
+    }
+    await this.deps.spotify.play(user, { device_id: device, context_uri: o.context_uri, uris: o.uris, offset_uri: o.offset_uri });
     this.touch(user);
-    return { ok: true, by: 'spotify', note: null, volume_note };
+    return { ok: true, by: 'spotify', note, volume_note, ...(note ? { woke: true } : {}) };
+  }
+
+  private wakeOnce(user: string, z: Zone, all: ZonesResult): Promise<{ id: string; woke: string[] }> {
+    const key = `${user}|${z.id}`;
+    let job = this.waking.get(key);
+    if (!job) {
+      job = this.wake(user, z, all).finally(() => this.waking.delete(key));
+      this.waking.set(key, job);
+    }
+    return job;
+  }
+
+  /**
+   * Wake the speakers of a zone Spotify does not list: HA play_media "Spotify"
+   * on each, then ask Spotify for its devices until the zone itself is listed.
+   * Returns its Connect id. Not listed in time: the wake is paused again and
+   * the play fails with the reason (never a different speaker, never a guess).
+   */
+  private async wake(user: string, z: Zone, all: ZonesResult): Promise<{ id: string; woke: string[] }> {
+    const byId = new Map([...all.rooms, ...all.groups].map((x) => [x.id, x]));
+    const targets = z.wake.map((id) => byId.get(id)).filter((x): x is Zone => !!x);
+    if (!targets.length) throw new MusicError(409, 'not_on_spotify', z.reason ?? `${z.name} is not on Spotify's speaker list.`, { can_search: z.can_search });
+    const names = targets.map((t) => t.name);
+    for (const t of targets) {
+      await this.service('play_media', { entity_id: t.entity_id, media_content_id: WAKE_PHRASE, media_content_type: 'SPOTIFY' }, `wake ${t.name} (play "${WAKE_PHRASE}" through Alexa) before playing on ${z.name}`);
+    }
+    const wait = this.deps.wakeWaitMs ?? WAKE_WAIT_MS;
+    const every = this.deps.wakePollMs ?? WAKE_POLL_MS;
+    const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const want = norm(z.name);
+    let spent = 0;
+    let lastErr: string | null = null;
+    let listed = new Set<string>();
+    while (spent < wait) {
+      await sleep(every);
+      spent += every;
+      try {
+        const devs = await this.deps.spotify.devices(user);
+        lastErr = null;
+        listed = new Set(devs.filter((d) => d.id && !d.restricted).map((d) => norm(d.name)));
+        const hit = devs.find((d) => d.id && !d.restricted && norm(d.name) === want);
+        if (hit) { this.touch(user); return { id: hit.id as string, woke: names }; }
+      } catch (e) {
+        lastErr = e instanceof SpotifyError ? e.message : String((e as Error)?.message ?? e);
+      }
+    }
+    this.touch(user);
+    // Stop what the wake started: nobody asked for it, and nothing exact replaces it.
+    const unpaused: string[] = [];
+    await Promise.all(targets.map((t) => this.service('media_pause', { entity_id: t.entity_id }, `pause ${t.name}`).catch(() => unpaused.push(t.name))));
+    const secs = Math.round(wait / 1000);
+    const still = targets.filter((t) => t.id !== z.id && !listed.has(norm(t.name))).map((t) => t.name);
+    const why = lastErr ? ` Spotify could not be asked: ${lastErr}`
+      : z.kind === 'group' && targets.some((t) => t.id !== z.id) && !still.length ? ` ${names.join(' and ')} ${names.length === 1 ? 'is' : 'are'} on the list now, but the group is not yet.`
+      : still.length ? ` ${still.join(' and ')} ${still.length === 1 ? 'is' : 'are'} still not on it.` : '';
+    throw new MusicError(409, 'wake_failed',
+      `casa asked Alexa to wake ${names.join(' and ')} (play "${WAKE_PHRASE}"), but ${z.name} did not appear on Spotify's speaker list within ${secs} seconds, so nothing was played.${why} ${unpaused.length ? `casa could not pause ${unpaused.join(', ')} again, so the wake may still be playing there.` : 'casa paused the wake again.'} Try again, or say "Alexa, play Spotify" on ${names.length === 1 ? 'it' : 'them'}.`,
+      { can_search: z.can_search });
   }
 
   /** Default volumes for the rooms a starting zone covers. Best effort, but a failure is reported. */

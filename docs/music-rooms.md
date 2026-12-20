@@ -37,8 +37,8 @@ not already playing starts). Household-wide, not per person.
 
 | Route | Does |
 |---|---|
-| `GET /zones[?fresh=1]` | `{rooms[], groups[], floors[], spotify:{linked,reason}, members_reason, updated_at}`. Each zone: `id` (entity object id), `kind`, `name`, `area`, `floor`, `online`, `state`, `title`, `artist`, `album`, `art`, `volume` 0–100, `members`, `groups`, `spotify_id` or `reason`, `can_search`, `hidden`, `order`, `default_volume`. Each floor: `rooms`, `group` or `reason`. |
-| `PUT /zones/:id/play` | `{context_uri}` or `{uris[, offset_uri]}`: Spotify Connect play on the zone's id (exact). No id: **409** `not_on_spotify` with the zone's reason. `{search}`: HA `media_player.play_media` (provider `SPOTIFY`): Alexa searches by name; answers `note` "Plays by search, not exact". |
+| `GET /zones[?fresh=1]` | `{rooms[], groups[], floors[], spotify:{linked,reason}, members_reason, updated_at}`. Each zone: `id` (entity object id), `kind`, `name`, `area`, `floor`, `online`, `state`, `title`, `artist`, `album`, `art`, `volume` 0–100, `members`, `groups`, `spotify_id` or `reason`, `can_search`, `can_wake`, `wake` (the zone ids casa would wake), `hidden`, `order`, `default_volume`. Each floor: `rooms`, `group` or `reason`. |
+| `PUT /zones/:id/play` | `{context_uri}` or `{uris[, offset_uri]}`: Spotify Connect play on the zone's id (exact). No id but `can_wake`: casa **wakes** it first (below), then plays exactly; the answer has `woke: true` and a `note` saying what was woken. Not listed after the wake: **409** `wake_failed` with the reason. No id and cannot be woken: **409** `not_on_spotify` with the zone's reason. `{search}`: HA `media_player.play_media` (provider `SPOTIFY`): Alexa searches by name; answers `note` "Plays by search, not exact". |
 | `PUT /zones/:id/{pause,resume,next,previous,stop}` | the HA media_player service on that zone |
 | `PUT /zones/:id/volume` | `{percent, mode}`. Room: `volume_set`. Group, `mode:"balance"` (default): every member moves by the same step, keeping their mix; `mode:"same"` (or members unknown): `volume_set` on the group, which sets every member to the same level. |
 | `PUT /zones/:id/prefs` | `{hidden?, order?, default_volume? (null clears)}` |
@@ -49,10 +49,46 @@ carries its plain `reason` (offline, a member not reachable through Spotify,
 or simply not listed); Spotify unlinked/unreachable puts `spotify.reason` on
 the answer and on every zone.
 
+## Waking a speaker Spotify dropped
+
+An idle Echo drops off Spotify's Connect list, and with it every Alexa group
+holding it (on 2026-12-19: the Office Dot, so Office, Main floor and
+Everywhere). Polling `/me/player/devices` does not bring it back; speaking to
+it does. So when exact items are played on such a zone, casa:
+
+1. sets the rooms' default volumes (if any), so the wake is not loud;
+2. **wakes** the speakers Spotify does not list through HA: a room wakes
+   itself; a group wakes only its members Spotify does not list (or the group
+   entity, when every member is listed but the group is not). The wake is
+   `media_player.play_media` with search phrase `Spotify`, provider `SPOTIFY`
+   (`WAKE_PHRASE`), which is what "Alexa, play Spotify" does: it starts
+   Spotify on that Echo, briefly audible;
+3. asks Spotify for the person's devices every 1.5 s, up to **15 s**, until the
+   **zone itself** (the room, or the group) is listed;
+4. plays the exact items on it through Connect, as normal. The answer's
+   `note` says what was woken.
+
+If the zone is not listed in time, nothing else is tried: the play is a
+**409 `wake_failed`** whose reason says what was woken, what is still missing
+(a member still not listed, or "is on the list now, but the group is not
+yet"), or why Spotify could not be asked; casa pauses what the wake started
+(and says so if HA refuses). HA refusing the wake itself is a 502 naming it.
+Two plays at once on the same zone share one wake.
+
+A zone casa cannot wake (`can_wake: false`) keeps the plain 409
+`not_on_spotify`: HA reports the speaker (or a member) unavailable, Alexa
+reports it offline, Spotify lists it as restricted, or Spotify is not linked.
+The page shows a wakeable zone as "Wakes when played" (a calm note, not an
+alert) and says "Waking … through Alexa, then playing…" while it waits.
+
+**No keepalive.** The only known way to keep an Echo on Spotify's list is to
+play Spotify on it, which is audible; nothing casa can do silently (reading
+the device list, HA state) keeps it there. So casa wakes on demand instead of
+on a timer.
+
 ## Play by search (fallback)
 
-A zone Spotify does not list (the Office Dot, Main floor and Everywhere on
-2026-12-19) can still play by **search**: tick "Play by search instead" on
+A zone Spotify does not list and casa cannot wake can still play by **search**: tick "Play by search instead" on
 that zone, then tap an item. casa sends Alexa the item's words ("Jesus jam
 playlist", "Song by Artist") through HA; Alexa plays its best match on
 Spotify. It is labelled as not exact every time, and it never happens unless
@@ -60,9 +96,9 @@ ticked.
 
 ## What Devon can do
 
-- Office Echo Dot: say "Alexa, play Spotify" on it once (or check its music
-  service in the Alexa app); then Office, Main floor and Everywhere should
-  play exactly.
+- Office Echo Dot: casa now wakes it by itself when Office, Main floor or
+  Everywhere is played. If a wake keeps failing, check its music service in
+  the Alexa app.
 - More groups: make them in the Alexa app (Devices > + > Combine speakers >
   Multi-room music); casa picks them up within 10 minutes (or on refresh).
 - Optional: move the Basement bedroom Dot to HA area `basement_bedroom` (it is
