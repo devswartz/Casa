@@ -69,6 +69,8 @@ export interface RoomView {
   /** Can take music now (or after a wake). False: `note` says why. */
   can_play: boolean;
   note: string | null;
+  /** Set for a while after a volume change the speaker never took (the slider shows the real level again). */
+  volume_note: string | null;
   hidden: boolean;
 }
 
@@ -158,6 +160,10 @@ export interface MusicRoomsDeps {
   /** A carrier Spotify lists but cannot reach: tries after the wake, this far apart. */
   rewakeTries?: number;
   rewakeEveryMs?: number;
+  /** Volume writes to Alexa: at least this far apart, household-wide (VOLUME_GAP_MS). Tests use 0 or their own clock. */
+  volumeGapMs?: number;
+  /** Runs `fn` after `ms` (tests drive it with their own clock). */
+  later?: (fn: () => void, ms: number) => void;
 }
 
 const NOW_TTL_MS = 2_500;
@@ -173,8 +179,24 @@ const HOLD_SETTLE_MS = 15_000;
  * own steps of 10 %), and casa keeps answering with the set level until the
  * reading changes again (voice, the Alexa app, another person).
  */
-const VOLUME_HOLD_MS = 5_000;
+const VOLUME_HOLD_MS = 8_000;
 const VOLUME_STEP = 10;
+/**
+ * Amazon limits how fast an account may change Alexa volumes (live, 2026-12-20:
+ * HA's alexa_devices answers volume_set at once and only LOGS Amazon's "429 Too
+ * Many Requests" later, so a refused change looks like success; a slider sending
+ * 5 levels a second lost almost every one, and the slider then jumped back).
+ * So casa sends a speaker only its newest level, and all speakers' levels
+ * together, at most once per VOLUME_GAP_MS (HA batches them into one request).
+ */
+const VOLUME_GAP_MS = 2_000;
+/** A level the speaker has not taken when the hold ends is sent again, up to this many sends in all. */
+const VOLUME_TRIES = 3;
+/** How long after casa's last send a reading that is one of casa's own earlier levels is a lost or late send, not a person. */
+const VOLUME_EPISODE_MS = 30_000;
+/** How long a room says its volume did not change. */
+const VOLUME_FAIL_MS = 30_000;
+export const VOLUME_NOT_TAKEN = "The volume didn't change: Alexa is refusing changes this fast. Try again in a moment.";
 const norm = (s: string) => s.toLowerCase().replace(/[’']/g, '').replace(/\s+/g, ' ').trim();
 const clamp = (n: number) => Math.round(Math.min(100, Math.max(0, n)));
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
@@ -196,10 +218,29 @@ export class MusicRooms {
   /** Turned off while paused: the rooms it was in, so play resumes there (holds and all). */
   private parked = new Map<string, { device: string | null; rooms: string[] }>();
   private locks = new Map<string, Promise<unknown>>();
-  /** Per speaker: the level casa last set, until HA agrees (VOLUME_HOLD_MS). Household-wide, like the speakers. */
-  private volSet = new Map<string, { volume: number; until: number; seen?: number }>();
+  /**
+   * Per speaker: the level casa wants it at, from the first change until HA
+   * agrees or casa gives up. Household-wide, like the speakers.
+   * `until`: casa's level is the answer until then (Infinity while the send waits
+   * its turn); `from`: HA's reading before; `ours`: every level casa sent since
+   * (a reading equal to one is a lost or late send, never a person); `tries`:
+   * sends of `volume` so far; `wrote`: the last send.
+   */
+  private volSet = new Map<string, { volume: number; until: number; from: number | null; ours: Set<number>; tries: number; wrote: number }>();
+  /** Levels waiting for the next send (newest per speaker), and when the last send went. */
+  private volQueue = new Map<string, { entity: string; level: number; what: string }>();
+  private volLast = -Infinity;
+  private volTimer = false;
+  /** Rooms whose new volume was never taken, per speaker: shown as the room's volume_note for VOLUME_FAIL_MS. */
+  private volFail = new Map<string, number>();
   private clock: () => number;
-  constructor(private deps: MusicRoomsDeps) { this.clock = deps.now ?? Date.now; }
+  private gap: number;
+  private later: (fn: () => void, ms: number) => void;
+  constructor(private deps: MusicRoomsDeps) {
+    this.clock = deps.now ?? Date.now;
+    this.gap = deps.volumeGapMs ?? VOLUME_GAP_MS;
+    this.later = deps.later ?? ((fn, ms) => { setTimeout(fn, ms).unref?.(); });
+  }
 
   /** One change at a time per person: two taps in a row must not interleave holds and transfers. */
   private serial<T>(user: string, fn: () => Promise<T>): Promise<T> {
@@ -264,26 +305,114 @@ export class MusicRooms {
     return { Z, zoneErr: zr.err, rooms, speakerRoom, zones, now, nowErr: np.err, carrier, carrierSpeakers, holds: this.deps.holds.of(user) };
   }
 
-  /** A speaker's volume: what casa just set (while HA catches up, or once it agrees), else HA's reading. */
+  /**
+   * A speaker's volume: casa's level while it is being sent and for
+   * VOLUME_HOLD_MS after (HA and the Echo lag), and while HA's reading agrees
+   * with it (within VOLUME_STEP: the Echo rounds). A reading that is still the
+   * old level, or one of casa's own earlier levels, means the send was lost
+   * (Amazon refusing it) or an older one landed late: casa sends its level
+   * again, up to VOLUME_TRIES in all, then gives up, says so on the room
+   * (volume_note) and shows the real level. Any other reading is a person
+   * (voice, the Alexa app): HA wins.
+   */
   private speakerVolume(c: Ctx, id: string): number | null {
     const ha = c.zones.get(id)?.volume ?? null;
     const x = this.volSet.get(id);
     if (!x) return ha;
-    if (this.clock() < x.until) return x.volume;
+    const now = this.clock();
+    if (now < x.until) return x.volume;
     if (ha === null) { this.volSet.delete(id); return null; }
-    if (x.seen === undefined && Math.abs(ha - x.volume) < VOLUME_STEP) x.seen = ha;
-    if (x.seen === ha) return x.volume;
-    this.volSet.delete(id); // something else changed it, or it never took: HA's reading is the truth
+    if (Math.abs(ha - x.volume) < VOLUME_STEP) { this.volFail.delete(id); return x.volume; }
+    const lost = (ha === x.from || x.ours.has(ha)) && now - x.wrote < VOLUME_EPISODE_MS;
+    if (lost && x.tries < VOLUME_TRIES) {
+      this.queueVolume(c, id, x.volume, c.speakerRoom.get(id)?.name ?? 'a room', false);
+      void this.kickVolumes()?.catch(() => undefined);
+      return x.volume;
+    }
+    this.volSet.delete(id);
+    if (lost) this.volFail.set(id, now);
     return ha;
   }
 
-  private async setSpeakerVolume(c: Ctx, id: string, v: number, what: string): Promise<void> {
+  /**
+   * Queue a speaker's new level (only the newest per speaker is sent). `fresh`:
+   * a person's change, which gets its own VOLUME_TRIES; false for casa's resend.
+   */
+  private queueVolume(c: Ctx, id: string, v: number, what: string, fresh = true): void {
     const z = c.zones.get(id);
     if (!z) throw new MusicError(409, 'no_such_room', `casa no longer sees a speaker in ${what}. Refresh.`);
+    const level = clamp(v);
+    const x = this.volSet.get(id);
+    // Still within an earlier change (sending, or waiting for HA): keep its old reading and casa's levels.
+    const cont = x && (x.until === Infinity || this.clock() - x.wrote < VOLUME_EPISODE_MS);
+    this.volSet.set(id, {
+      volume: level, until: Infinity,
+      from: cont ? x!.from : z.volume, ours: cont ? x!.ours : new Set(),
+      tries: fresh || !x ? 0 : x.tries, wrote: cont ? x!.wrote : this.clock(),
+    });
+    if (fresh) this.volFail.delete(id);
+    this.volQueue.set(id, { entity: z.entity_id, level, what });
+  }
+
+  /**
+   * Send what is queued, all together, if the last send was at least the gap
+   * ago; else once the gap has passed. Answers each failed speaker's error when
+   * it sent now, or null when the send waits its turn (its failure then shows
+   * on the room instead).
+   */
+  private kickVolumes(): Promise<Map<string, unknown>> | null {
+    if (!this.volQueue.size || this.volTimer) return null;
+    const wait = this.volLast + this.gap - this.clock();
+    if (wait > 0) {
+      this.volTimer = true;
+      this.later(() => { this.volTimer = false; void this.flushVolumes(true).catch(() => undefined); }, wait);
+      return null;
+    }
+    return this.flushVolumes(false);
+  }
+
+  private async flushVolumes(deferred: boolean): Promise<Map<string, unknown>> {
+    const batch = [...this.volQueue];
+    this.volQueue.clear();
+    const sent = this.volLast = this.clock();
+    const failed = new Map<string, unknown>();
+    await Promise.all(batch.map(async ([id, q]) => {
+      try {
+        await this.deps.zones.service('volume_set', { entity_id: q.entity, volume_level: q.level / 100 }, `set the volume in ${q.what}`);
+        const x = this.volSet.get(id);
+        if (!x) return;
+        // Timed from the send, not from HA's answer: the hold is how long the Echo may lag the send.
+        x.ours.add(q.level); x.wrote = sent;
+        if (x.volume === q.level) { x.tries += 1; if (!this.volQueue.has(id)) x.until = sent + VOLUME_HOLD_MS; }
+      } catch (e) {
+        failed.set(id, e);
+        if (this.volSet.get(id)?.volume === q.level && !this.volQueue.has(id)) this.volSet.delete(id); // refused: the page goes back to what the speaker really says
+        if (deferred) this.volFail.set(id, this.clock());
+      }
+    }));
+    // Whatever came in while this was sending waits for the next turn.
+    if (this.volQueue.size) void this.kickVolumes()?.catch(() => undefined);
+    return failed;
+  }
+
+  /** A room's volume_note: its speakers' last change was never taken (recently). */
+  private volumeNote(speakers: string[]): string | null {
+    const now = this.clock();
+    return speakers.some((s) => { const t = this.volFail.get(s); return t !== undefined && now - t < VOLUME_FAIL_MS; }) ? VOLUME_NOT_TAKEN : null;
+  }
+
+  /** Set a speaker's volume now (quiet holds and their release: order matters there), then hold it like any other. */
+  private async setSpeakerVolume(c: Ctx, id: string, v: number, what: string): Promise<void> {
+    this.queueVolume(c, id, v, what);
+    const x = this.volSet.get(id)!;
+    const q = this.volQueue.get(id)!;
+    this.volQueue.delete(id);
+    const prev = this.volLast;
+    this.volLast = this.clock();
     try {
-      await this.deps.zones.service('volume_set', { entity_id: z.entity_id, volume_level: clamp(v) / 100 }, `set the volume in ${what}`);
-    } catch (e) { this.volSet.delete(id); throw e; } // refused: the page goes back to what the speaker really says
-    this.volSet.set(id, { volume: clamp(v), until: this.clock() + VOLUME_HOLD_MS });
+      await this.deps.zones.service('volume_set', { entity_id: q.entity, volume_level: q.level / 100 }, `set the volume in ${what}`);
+    } catch (e) { this.volSet.delete(id); this.volLast = prev; throw e; } // refused: the page goes back to what the speaker really says
+    x.ours.add(q.level); x.tries += 1; x.wrote = this.clock(); x.until = this.clock() + VOLUME_HOLD_MS;
   }
 
   /** Put a held speaker back to its own volume and forget the hold. */
@@ -378,6 +507,7 @@ export class MusicRooms {
         balance: bal.has(r.id) ? Math.round(bal.get(r.id)! * 1000) / 1000 : null,
         can_play,
         note: unavailable ? 'Offline' : can_play ? null : `${r.name} can't play Spotify right now.`,
+        volume_note: this.volumeNote(r.speakers),
         hidden: r.hidden,
       };
     });
@@ -641,8 +771,12 @@ export class MusicRooms {
           const h = c.holds.get(s);
           this.rebase(user, s, percent);
           if (h) { h.volume = clamp(percent); this.deps.holds.set(h); }
-          else await this.setSpeakerVolume(c, s, percent, r.name);
+          else this.queueVolume(c, s, percent, r.name);
         }
+        // Sent now, or with the next turn (VOLUME_GAP_MS): a slider's levels coalesce to the newest.
+        const failed = await this.kickVolumes();
+        const err = failed && r.speakers.map((s) => failed.get(s)).find((e) => e !== undefined);
+        if (err !== undefined && err !== null) throw err;
       } catch (e) { this.roomly(c, e); }
       this.deps.zones.touch(user);
       return this.state(user);
@@ -699,10 +833,11 @@ export class MusicRooms {
           this.deps.holds.setBase(s, levels[i]![j]!.base);
           const lvl = levels[i]![j]!.level;
           if (clamp(lvl) === this.speakerVolume(c, s)) continue;
-          const room = c.speakerRoom.get(s)!.name;
-          try { await this.setSpeakerVolume(c, s, lvl, room); } catch { failed.push(room); }
+          this.queueVolume(c, s, lvl, c.speakerRoom.get(s)!.name);
         }
       }
+      // Every room in one send (HA makes it one request to Amazon), now or with the next turn.
+      for (const s of (await this.kickVolumes())?.keys() ?? []) failed.push(c.speakerRoom.get(s)?.name ?? 'a room');
       this.deps.holds.setGain(user, gain);
       if (failed.length) throw new MusicError(502, 'ha_refused', `Home Assistant did not change the volume in ${joinNames([...new Set(failed)])}.`);
       this.deps.zones.touch(user);

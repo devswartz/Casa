@@ -64,7 +64,7 @@ function make(o = {}) {
   const clock = { t: 1_800_000_000_000 };
   const sleep = async (ms) => { clock.t += ms; await new Promise((r) => setImmediate(r)); };
   const zones = new MusicZones({ ha, spotify, prefs, now: () => clock.t, sleep, wakeWaitMs: 4000, wakePollMs: 1000 });
-  const rooms = new MusicRooms({ zones, spotify, holds, prefs, now: () => clock.t, sleep, rewakeTries: 2, rewakeEveryMs: 1000 });
+  const rooms = new MusicRooms({ zones, spotify, holds, prefs, now: () => clock.t, sleep, rewakeTries: 2, rewakeEveryMs: 1000, volumeGapMs: 0, ...(o.rooms ?? {}) });
   return { ha, spotify, prefs, holds, zones, rooms, clock, dir };
 }
 const vols = (ha) => ha.calls.filter((c) => c.service === 'volume_set').map((c) => [c.data.entity_id.replace('media_player.', ''), Math.round(c.data.volume_level * 100)]);
@@ -380,17 +380,34 @@ test('All rooms: a room joining takes its own level as its place in the mix; the
 test('a volume casa just set is the answer while the Echo catches up; a refused set is not', async () => {
   const m = make({ ha: { live: false } }); // HA keeps reporting the old level, as an Echo does for a while
   Object.assign(m.spotify.player('devon'), { device: 'kit', playing: true, item: ITEM });
+  const sends = () => vols(m.ha).filter(([e]) => e === 'kitchen_alexa').length;
   let s = await m.rooms.roomVolume('devon', 'kitchen', 35);
   assert.equal(room(s, 'kitchen').volume, 35, 'answered with the new level, not the stale 60');
+  assert.equal(room(s, 'kitchen').volume_note, null);
   m.clock.t += 3_000;
   assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 35, 'still, while HA lags');
-  m.clock.t += 3_000; // past the window, and HA never took it: HA is the truth
-  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 60);
+  // Past the window and HA still says the old level: the send was lost (Amazon refusing it,
+  // while HA answered "done"). casa sends it again, and keeps answering 35 meanwhile.
+  m.clock.t += 6_000;
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 35, 'resent, not snapped back');
+  assert.equal(sends(), 2);
+  m.clock.t += 9_000;
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 35);
+  assert.equal(sends(), 3);
+  // Three sends and the speaker never took it: the real level, and the room says why. No endless resending.
+  m.clock.t += 9_000;
+  s = await m.rooms.state('devon');
+  assert.equal(room(s, 'kitchen').volume, 60);
+  assert.match(room(s, 'kitchen').volume_note, /didn't change/);
+  assert.equal(sends(), 3);
+  m.clock.t += 31_000;
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume_note, null, 'the note goes after a while');
   // The Echo takes it in its own step: 35 → 40. casa keeps answering 35 until the reading changes.
   s = await m.rooms.roomVolume('devon', 'kitchen', 35);
   m.ha.states.kitchen_alexa = { attributes: { volume_level: 0.4 } };
   m.clock.t += 10_000;
   assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 35);
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume_note, null);
   m.ha.states.kitchen_alexa = { attributes: { volume_level: 0.7 } }; // by voice
   assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 70);
   // Refused: the error, and the answer afterwards is the real level.
@@ -584,4 +601,133 @@ test('player: pause and play answer with what was asked even while Spotify still
   m.spotify.command = command;
   s = await m.rooms.player('devon', 'pause');
   assert.equal(s.now.playing, false);
+});
+
+/* ---------------------------------------------- volume against a real-world Amazon */
+
+/**
+ * Timers on the fake clock: `later` records, `advance` moves time in small steps and runs what is due.
+ */
+function fakeTimers(clock) {
+  const due = [];
+  return {
+    later: (fn, ms) => { due.push({ at: clock.t + ms, fn }); },
+    async advance(ms, step = 100) {
+      const end = clock.t + ms;
+      while (clock.t < end) {
+        clock.t = Math.min(end, clock.t + step);
+        for (const d of due.filter((x) => x.at <= clock.t)) { due.splice(due.indexOf(d), 1); d.fn(); }
+        for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      }
+    },
+  };
+}
+
+/**
+ * What the live system did (2026-12-20): HA's volume_set answers 200 at once, while Amazon allows
+ * only a few volume commands in a burst (then 429, which HA only logs). A taken change lands on the
+ * speaker after a lag, rounded by the Echo; a refused one is sometimes retried by the library and lands
+ * seconds later, out of order: an older level overwriting a newer one.
+ */
+function amazon(m, { burst = 2, refillMs = 4_000, lagMs = 1_200, lateMs = 5_000, takeNothing = false } = {}) {
+  const ha = m.ha;
+  let tokens = burst, at = m.clock.t, dropped = 0;
+  const landing = [];
+  const land = () => {
+    for (const l of landing.filter((x) => x.at <= m.clock.t).sort((a, b) => a.at - b.at)) {
+      landing.splice(landing.indexOf(l), 1);
+      ha.states[l.id] = { attributes: { volume_level: Math.round(l.level * 20) / 20 } }; // the Echo rounds to 5 %
+    }
+  };
+  const take = () => {
+    tokens = Math.min(burst, tokens + (m.clock.t - at) / refillMs); at = m.clock.t;
+    if (takeNothing || tokens < 1) return false;
+    tokens -= 1; return true;
+  };
+  const snapshot = ha.snapshot;
+  ha.snapshot = () => { land(); return snapshot(); };
+  ha.callService = async (domain, service, data) => {
+    ha.calls.push({ domain, service, data });
+    if (service !== 'volume_set') return { status: 200, body: [] };
+    const id = String(data.entity_id).replace('media_player.', '');
+    if (take()) landing.push({ id, level: data.volume_level, at: m.clock.t + lagMs });
+    else if (++dropped % 2 === 0 && !takeNothing) landing.push({ id, level: data.volume_level, at: m.clock.t + lateMs }); // the library's late retry
+    return { status: 200, body: [] }; // HA says "done" either way
+  };
+  return { reading: (id) => { land(); return Math.round((ha.states[id]?.attributes?.volume_level ?? NaN) * 100); } };
+}
+
+function makePaced() {
+  let timers;
+  const m = make({ ha: { live: false }, rooms: { volumeGapMs: 2_000, later: (fn, ms) => timers.later(fn, ms) } });
+  m.timers = timers = fakeTimers(m.clock);
+  Object.assign(m.spotify.player('devon'), { device: 'kit', playing: true, item: ITEM });
+  return m;
+}
+
+test('a slider drag reaches HA paced and coalesced: few writes, the last one is always the let-go value', async () => {
+  const m = makePaced();
+  const kitchen = () => vols(m.ha).filter(([e]) => e === 'kitchen_alexa').map(([, v]) => v);
+  // 21 steps, one every 200 ms (the page's old throttle), 20 → 60.
+  for (let v = 20; v <= 60; v += 2) {
+    const s = await m.rooms.roomVolume('devon', 'kitchen', v);
+    assert.equal(room(s, 'kitchen').volume, v, 'every answer is the level asked for, never an older one');
+    await m.timers.advance(200);
+  }
+  await m.timers.advance(3_000);
+  const sent = kitchen();
+  assert.ok(sent.length <= 4, `paced to one write per 2 s, not one per step (sent ${sent})`);
+  assert.equal(sent[0], 20, 'the first step goes at once');
+  assert.equal(sent.at(-1), 60, 'the let-go value is always sent');
+});
+
+test('All rooms: one paced write for every speaker together, not one request per room', async () => {
+  const m = makePaced();
+  await m.rooms.setRooms('devon', ['kitchen', 'living_room']).catch(() => {});
+  const before = vols(m.ha).length;
+  await m.rooms.masterVolume('devon', 30);
+  await m.rooms.masterVolume('devon', 40); // within the gap: waits, coalesced
+  await m.rooms.masterVolume('devon', 50);
+  const atOnce = vols(m.ha).length - before;
+  await m.timers.advance(2_500);
+  const all = vols(m.ha).slice(before);
+  const speakers = new Set(all.map(([e]) => e));
+  assert.equal(all.length, atOnce + speakers.size, 'the waiting levels went as one batch, one write per speaker');
+});
+
+test('end to end against an Amazon that rate-limits, lags, rounds and lands old values late: the slider never snaps back', async () => {
+  const m = makePaced();
+  const az = amazon(m);
+  // A quick drag 41 → 75 and let go, the way Devon did it.
+  for (let v = 41; v <= 75; v += 5) {
+    const s = await m.rooms.roomVolume('devon', 'kitchen', v);
+    assert.equal(room(s, 'kitchen').volume, v);
+    await m.timers.advance(250);
+  }
+  // The page polls every 3 s for a minute: the room must keep saying 75 (or the speaker's rounding of it).
+  const seen = [];
+  for (let i = 0; i < 20; i++) {
+    await m.timers.advance(3_000);
+    const r = room(await m.rooms.state('devon'), 'kitchen');
+    seen.push(r.volume);
+    assert.ok(Math.abs(r.volume - 75) < 10, `poll ${i}: ${r.volume} — snapped back (seen ${seen})`);
+    assert.equal(r.volume_note ?? null, null);
+  }
+  assert.ok(Math.abs(az.reading('kitchen_alexa') - 75) < 10, `the speaker really ended at the let-go level, not ${az.reading('kitchen_alexa')}`);
+  const n = vols(m.ha).filter(([e]) => e === 'kitchen_alexa').length;
+  await m.timers.advance(60_000); await m.rooms.state('devon');
+  assert.equal(vols(m.ha).filter(([e]) => e === 'kitchen_alexa').length, n, 'once it agrees, nothing more is sent');
+});
+
+test('end to end against an Amazon that takes nothing: a few tries, then the real level and a note saying why', async () => {
+  const m = makePaced();
+  amazon(m, { takeNothing: true });
+  await m.rooms.roomVolume('devon', 'kitchen', 25);
+  const seen = [];
+  let r;
+  for (let i = 0; i < 15; i++) { await m.timers.advance(3_000); r = room(await m.rooms.state('devon'), 'kitchen'); seen.push([r.volume, !!r.volume_note]); }
+  assert.equal(r.volume, 60, `the real level once casa gives up (${JSON.stringify(seen)})`);
+  assert.match(r.volume_note, /didn't change/, 'the fault is visible on the room');
+  assert.ok(seen.findIndex(([v]) => v === 60) === seen.findIndex(([, n]) => n), 'the level goes back only together with the note, never silently');
+  assert.equal(vols(m.ha).filter(([e]) => e === 'kitchen_alexa').length, 3, 'three sends in all, no endless resending');
 });
