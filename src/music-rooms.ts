@@ -47,7 +47,18 @@ export interface RoomsSpotify {
   repeat(user: string, mode: 'off' | 'context' | 'track'): Promise<void>;
   /** Spotify's speaker list, to pick up a carrier's new id after a wake. */
   devices?(user: string): Promise<Array<{ id: string | null; name: string; restricted?: boolean }>>;
+  /** The casa people with a Spotify link (the household). Without it, each person plays on their own account. */
+  linkedUsers?(): string[];
 }
+
+/** New music for the speakers. `note`: said on the answer (e.g. only the first songs of a long playlist). */
+export interface PlayMusic { context_uri?: string; uris?: string[]; offset_uri?: string }
+/**
+ * Turns what `viewer` picked into something the PIPE account can play (their
+ * private playlists become a list of songs read with the viewer's own token).
+ * src/music-browse.ts forPipe().
+ */
+export type PipeResolver = (viewer: string, pipe: string, m: PlayMusic) => Promise<{ music: PlayMusic; note: string | null }>;
 
 export type RoomStatus = 'playing' | 'paused' | 'off' | 'other' | 'unavailable';
 
@@ -92,7 +103,14 @@ export interface MusicState {
   /** How the current rooms are achieved (room words only): one room, a group, or a group with rooms held quiet. */
   via: null | { kind: 'room' | 'group' | 'group_quiet'; quiet: string[] };
   updated_at: string;
+  /** Who started what plays now through casa ("you", "Vida"); null when unknown. */
+  started_by: string | null;
+  /** A note on the last change (e.g. only the first 100 songs of a long playlist play). */
+  note?: string | null;
 }
+
+/** "vida" -> "Vida". casa user ids are lowercase words. */
+export const personName = (user: string) => user.charAt(0).toUpperCase() + user.slice(1);
 
 interface RoomDef { id: string; name: string; floor: { id: string; name: string } | null; speakers: string[]; hidden: boolean }
 interface Ctx {
@@ -125,6 +143,7 @@ export class MusicHolds {
       speaker TEXT PRIMARY KEY,
       base    REAL NOT NULL
     )`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS music_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS music_volume_gain (
       user    TEXT PRIMARY KEY,
       gain    REAL NOT NULL,
@@ -147,6 +166,12 @@ export class MusicHolds {
   }
   drop(speaker: string): void { this.db.prepare('DELETE FROM music_room_holds WHERE speaker = ?').run(speaker); }
   users(): string[] { return [...new Set(this.all().map((h) => h.user))]; }
+  /** Small facts that outlive a restart: the speaker pipe account, who started the music. */
+  meta(key: string): string | null { return (this.db.prepare('SELECT value FROM music_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null; }
+  setMeta(key: string, value: string | null): void {
+    if (value === null) this.db.prepare('DELETE FROM music_meta WHERE key = ?').run(key);
+    else this.db.prepare('INSERT INTO music_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
 }
 
 export interface MusicRoomsDeps {
@@ -164,9 +189,13 @@ export interface MusicRoomsDeps {
   volumeGapMs?: number;
   /** Runs `fn` after `ms` (tests drive it with their own clock). */
   later?: (fn: () => void, ms: number) => void;
+  /** Another person's pick made playable by the pipe account (src/music-browse.ts). */
+  resolve?: PipeResolver;
 }
 
 const NOW_TTL_MS = 2_500;
+/** How long the speaker pipe account is trusted before casa asks Spotify again. */
+const PIPE_TTL_MS = 30_000;
 /** How long a pause or play casa just made wins over Spotify's lagging answer. */
 const EXPECT_MS = 4_000;
 /** A held speaker reporting a volume within this long after casa set it to 0 is HA catching up, not a person. */
@@ -250,6 +279,54 @@ export class MusicRooms {
     this.locks.set(user, tail);
     void tail.then(() => { if (this.locks.get(user) === tail) this.locks.delete(user); });
     return job;
+  }
+
+  private pipeCache: { at: number; user: string | null; reason: string | null } | null = null;
+
+  /**
+   * The SPEAKER PIPE (docs/music-rooms.md "One speaker pipe"): an Echo can be
+   * linked to only one Alexa account, so only one Spotify account can play on
+   * the speakers: the linked account whose Spotify Connect list shows them.
+   * Every room play, control, queue and wake goes through it, whoever asks;
+   * nobody else's account ever commands a speaker. Found from the lists (never
+   * a name in code) and remembered, since an idle Echo drops off the list.
+   */
+  async pipe(fresh = false): Promise<{ user: string | null; reason: string | null }> {
+    const c = this.pipeCache;
+    if (c && !fresh && this.clock() - c.at < PIPE_TTL_MS) return c;
+    const linked = (this.deps.spotify.linkedUsers?.() ?? []).filter((u) => this.deps.spotify.status(u).linked).sort();
+    const kept = this.deps.holds.meta('pipe');
+    let user: string | null = null;
+    let reason: string | null = null;
+    if (linked.length === 1) user = linked[0]!;
+    else if (linked.length > 1) {
+      const seen = await Promise.all(linked.map(async (u) => {
+        try { const Z = await this.deps.zones.zones(u); return [...Z.rooms, ...Z.groups].filter((z) => z.spotify_id).length; } catch { return 0; }
+      }));
+      const best = Math.max(...seen);
+      const top = linked.filter((_, i) => seen[i] === best);
+      if (best > 0) user = top.length === 1 ? top[0]! : top.includes(kept ?? '') ? kept! : top[0]!;
+      else if (kept && linked.includes(kept)) user = kept;
+      else reason = 'casa can\'t tell which Spotify plays on the speakers: none of the linked accounts lists them right now. Say "Alexa, play Spotify" in any room once, then try again.';
+    } else reason = 'Nobody has linked Spotify yet, so casa cannot play on the speakers. Link Spotify in Music.';
+    if (user && user !== kept) this.deps.holds.setMeta('pipe', user);
+    const out = { at: this.clock(), user, reason };
+    this.pipeCache = out;
+    return out;
+  }
+
+  /** The account that plays for `viewer`: the pipe (or, without a household list, the viewer's own). */
+  async pipeFor(viewer: string): Promise<string> {
+    if (!this.deps.spotify.linkedUsers) return viewer;
+    const p = await this.pipe();
+    if (p.user) return p.user;
+    throw new MusicError(409, 'no_pipe', p.reason ?? 'casa cannot play on the speakers right now.');
+  }
+
+  /** For reading: the pipe, else the viewer (the page still shows the rooms). */
+  private async who(viewer: string): Promise<string> {
+    if (!this.deps.spotify.linkedUsers) return viewer;
+    return (await this.pipe()).user ?? viewer;
   }
 
   private async nowOf(user: string, fresh = false): Promise<{ now: any; err: string | null }> {
@@ -480,11 +557,14 @@ export class MusicRooms {
   }
 
   /** `fresh`: ask Spotify now; `topo`: also re-read HA's rooms and groups (the page's Refresh). */
-  async state(user: string, opts: { fresh?: boolean; topo?: boolean } = {}): Promise<MusicState> {
+  async state(viewer: string, opts: { fresh?: boolean; topo?: boolean } = {}): Promise<MusicState> {
+    // Everyone sees the same thing: what the speaker pipe plays (docs/music-rooms.md "One speaker pipe").
+    const user = await this.who(viewer);
     const c = await this.ctx(user, opts.fresh, opts.topo);
     const failed = await this.settle(user, c);
     if (c.now?.playing && this.parked.has(user)) this.parked.delete(user);
-    const st = this.deps.spotify.status(user);
+    // The viewer's own link: it decides Change music (browse) and Link Spotify, not what they can control.
+    const st = this.deps.spotify.status(viewer);
     const on = new Set(this.onRooms(c, user));
     const n = c.now;
     const elsewhere = n?.active && n.item && !c.carrier ? (n.device?.type === 'Smartphone' ? 'on a phone' : n.device?.type === 'Computer' ? 'on a computer' : n.device?.type === 'Tablet' ? 'on a tablet' : c.zoneErr ? 'somewhere casa can\'t see right now' : 'outside the rooms casa knows') : null;
@@ -536,7 +616,16 @@ export class MusicRooms {
       rooms_reason: c.zoneErr ?? (failed.length ? `casa could not put ${joinNames(failed)} back to its own volume; it will try again.` : null),
       via,
       updated_at: new Date(this.clock()).toISOString(),
+      started_by: n?.active && item && c.carrier ? this.startedBy(viewer) : null,
     };
+  }
+
+  /** Who started the music through casa, in the viewer's words ("you", "Vida"). */
+  private startedBy(viewer: string): string | null {
+    try {
+      const s = JSON.parse(this.deps.holds.meta('started') ?? 'null') as { user?: string } | null;
+      return typeof s?.user === 'string' && s.user ? (s.user === viewer ? 'you' : personName(s.user)) : null;
+    } catch { return null; }
   }
 
   /** Is there any Connect device (now, or after a wake) whose speakers include all of these? */
@@ -598,7 +687,8 @@ export class MusicRooms {
   }
 
   /** Make the music play in exactly these rooms (empty: off). With `music`, start that; else keep what plays. */
-  async setRooms(user: string, roomIds: string[], o: { music?: { context_uri?: string; uris?: string[]; offset_uri?: string } } = {}): Promise<MusicState> {
+  async setRooms(viewer: string, roomIds: string[], o: { music?: PlayMusic } = {}): Promise<MusicState> {
+    const user = await this.pipeFor(viewer);
     return this.serial(user, async () => {
       const c = await this.ctx(user, true);
       if (!c.Z) throw new MusicError(502, 'rooms_unavailable', c.zoneErr ?? 'casa could not read the rooms.');
@@ -609,7 +699,8 @@ export class MusicRooms {
         else await this.apply(user, c, want, o.music);
       } catch (e) { this.touch(user); this.roomly(c, e, want.length ? this.label(c, want) : undefined); }
       this.touch(user);
-      return this.state(user, { fresh: true });
+      if (o.music) this.deps.holds.setMeta('started', JSON.stringify({ user: viewer, at: this.clock() }));
+      return this.state(viewer, { fresh: true });
     });
   }
 
@@ -697,15 +788,17 @@ export class MusicRooms {
     throw new MusicError(409, 'wake_failed', `casa woke ${label} through Alexa, but Spotify still could not reach it after ${Math.round((tries * every) / 1000)} seconds, so nothing was played there. Try again, or say "Alexa, play Spotify" in ${label}.`);
   }
 
-  async roomOn(user: string, id: string): Promise<MusicState> {
+  async roomOn(viewer: string, id: string): Promise<MusicState> {
+    const user = await this.pipeFor(viewer);
     const c = await this.ctx(user);
     const cur = this.onRooms(c, user);
     const pk = this.parked.get(user);
-    return this.setRooms(user, [...new Set([...(cur.length ? cur : pk && !c.now?.playing ? pk.rooms : []), id])]);
+    return this.setRooms(viewer, [...new Set([...(cur.length ? cur : pk && !c.now?.playing ? pk.rooms : []), id])]);
   }
 
-  async roomOff(user: string, id: string): Promise<MusicState> {
-    const s0 = await this.state(user, { fresh: true });
+  async roomOff(viewer: string, id: string): Promise<MusicState> {
+    const user = await this.pipeFor(viewer);
+    const s0 = await this.state(viewer, { fresh: true });
     const r = s0.rooms.find((x) => x.id === id);
     if (!r) throw new MusicError(404, 'no_such_room', `casa does not know a room "${id}". Refresh.`);
     if (r.status === 'other') {
@@ -717,14 +810,18 @@ export class MusicRooms {
           for (const s of def.speakers) if (c.zones.get(s)?.state === 'playing') await this.deps.zones.service('media_pause', { entity_id: c.zones.get(s)!.entity_id }, `stop the music in ${def.name}`);
         } catch (e) { this.roomly(c, e); }
         this.touch(user);
-        return this.state(user, { fresh: true });
+        return this.state(viewer, { fresh: true });
       });
     }
-    return this.setRooms(user, s0.rooms.filter((x) => x.on && x.id !== id).map((x) => x.id));
+    return this.setRooms(viewer, s0.rooms.filter((x) => x.on && x.id !== id).map((x) => x.id));
   }
 
   /** Start new music in these rooms (default: where it plays now, else where it was turned off). */
-  async play(user: string, music: { context_uri?: string; uris?: string[]; offset_uri?: string }, rooms?: string[]): Promise<MusicState> {
+  async play(viewer: string, music: PlayMusic, rooms?: string[]): Promise<MusicState> {
+    const user = await this.pipeFor(viewer);
+    // Someone else's pick: make it playable by the pipe account (their private playlists become songs).
+    let note: string | null = null;
+    if (user !== viewer && this.deps.resolve) ({ music, note } = await this.deps.resolve(viewer, user, music));
     let target = rooms;
     if (!target?.length) {
       const c = await this.ctx(user);
@@ -732,14 +829,16 @@ export class MusicRooms {
       if (!target.length) target = this.parked.get(user)?.rooms ?? [];
     }
     if (!target.length) throw new MusicError(409, 'pick_rooms', 'Pick one or more rooms first.');
-    return this.setRooms(user, target, { music });
+    const st = await this.setRooms(viewer, target, { music });
+    return note ? { ...st, note } : st;
   }
 
-  async player(user: string, what: 'pause' | 'resume' | 'next' | 'previous'): Promise<MusicState> {
+  async player(viewer: string, what: 'pause' | 'resume' | 'next' | 'previous'): Promise<MusicState> {
+    const user = await this.pipeFor(viewer);
     const c = await this.ctx(user, true);
     if (what === 'resume') {
       const pk = this.parked.get(user);
-      if (pk && !c.now?.playing) return this.setRooms(user, pk.rooms);
+      if (pk && !c.now?.playing) return this.setRooms(viewer, pk.rooms);
       if (!c.now?.active || !c.now.item) throw new MusicError(409, 'nothing_playing', 'Nothing to resume. Pick music and rooms.');
     }
     try {
@@ -748,20 +847,22 @@ export class MusicRooms {
     } catch (e) { this.touch(user); this.roomly(c, e); }
     if (what === 'pause' || what === 'resume') this.expecting(user, what === 'resume');
     this.touch(user);
-    return this.state(user, { fresh: true });
+    return this.state(viewer, { fresh: true });
   }
 
-  async seek(user: string, ms: number): Promise<MusicState> { return this.simple(user, () => this.deps.spotify.seek(user, ms)); }
-  async shuffle(user: string, on: boolean): Promise<MusicState> { return this.simple(user, () => this.deps.spotify.shuffle(user, on)); }
-  async repeat(user: string, mode: 'off' | 'context' | 'track'): Promise<MusicState> { return this.simple(user, () => this.deps.spotify.repeat(user, mode)); }
-  private async simple(user: string, fn: () => Promise<void>): Promise<MusicState> {
-    try { await fn(); } catch (e) { this.touch(user); this.roomly(await this.ctx(user), e); }
+  async seek(viewer: string, ms: number): Promise<MusicState> { return this.simple(viewer, (u) => this.deps.spotify.seek(u, ms)); }
+  async shuffle(viewer: string, on: boolean): Promise<MusicState> { return this.simple(viewer, (u) => this.deps.spotify.shuffle(u, on)); }
+  async repeat(viewer: string, mode: 'off' | 'context' | 'track'): Promise<MusicState> { return this.simple(viewer, (u) => this.deps.spotify.repeat(u, mode)); }
+  private async simple(viewer: string, fn: (user: string) => Promise<void>): Promise<MusicState> {
+    const user = await this.pipeFor(viewer);
+    try { await fn(user); } catch (e) { this.touch(user); this.roomly(await this.ctx(user), e); }
     this.touch(user);
-    return this.state(user, { fresh: true });
+    return this.state(viewer, { fresh: true });
   }
 
   /** One room's own volume. A room held quiet keeps the new level for when it is turned on. */
-  async roomVolume(user: string, id: string, percent: number): Promise<MusicState> {
+  async roomVolume(viewer: string, id: string, percent: number): Promise<MusicState> {
+    const user = await this.who(viewer);
     return this.serial(user, async () => {
       const c = await this.ctx(user);
       const r = c.rooms.find((x) => x.id === id);
@@ -779,7 +880,7 @@ export class MusicRooms {
         if (err !== undefined && err !== null) throw err;
       } catch (e) { this.roomly(c, e); }
       this.deps.zones.touch(user);
-      return this.state(user);
+      return this.state(viewer);
     });
   }
 
@@ -820,7 +921,8 @@ export class MusicRooms {
    * At 0 every room is silent and the bases stay, so coming back up restores
    * the balance exactly; nothing is lost to rounding or an Echo's 10 % steps.
    */
-  async masterVolume(user: string, percent: number): Promise<MusicState> {
+  async masterVolume(viewer: string, percent: number): Promise<MusicState> {
+    const user = await this.pipeFor(viewer);
     return this.serial(user, async () => {
       const c = await this.ctx(user);
       const rooms = this.mixRooms(c, this.onRooms(c, user)).filter((r) => r.length);
@@ -841,15 +943,15 @@ export class MusicRooms {
       this.deps.holds.setGain(user, gain);
       if (failed.length) throw new MusicError(502, 'ha_refused', `Home Assistant did not change the volume in ${joinNames([...new Set(failed)])}.`);
       this.deps.zones.touch(user);
-      return this.state(user);
+      return this.state(viewer);
     });
   }
 
-  async setHidden(user: string, id: string, hidden: boolean): Promise<MusicState> {
-    const c = await this.ctx(user);
+  async setHidden(viewer: string, id: string, hidden: boolean): Promise<MusicState> {
+    const c = await this.ctx(await this.who(viewer));
     if (!c.rooms.some((r) => r.id === id)) throw new MusicError(404, 'no_such_room', `casa does not know a room "${id}". Refresh.`);
     this.deps.prefs.set(`room:${id}`, { hidden });
-    return this.state(user);
+    return this.state(viewer);
   }
 }
 

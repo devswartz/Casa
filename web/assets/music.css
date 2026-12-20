@@ -41,6 +41,8 @@
 .mu-where{display:inline-flex;align-items:center;gap:5px;font-style:normal;color:var(--mute);font-size:13px;margin-top:4px}
 .mu-where.on{color:var(--mu-acc);font-weight:600}
 .mu-where svg{width:15px;height:15px;flex:none}
+.mu-by{display:block;color:var(--mute);font-size:12px;margin-top:3px}
+.mu-linkline{margin:10px 0 0;font-size:13px}
 .mu-seek{margin-top:10px}
 .mu-seek input{width:100%;accent-color:var(--mu-acc);margin:0;min-height:28px}
 .mu-times{display:flex;justify-content:space-between;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}

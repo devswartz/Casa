@@ -69,8 +69,8 @@ token ever reaches the browser.
 | `GET /album/:id` | album with tracks |
 | `GET /playlist/:id` | playlist with tracks, or `tracks_error: not_shared` (see below) |
 | `GET /artist/:id` | artist, Popular songs, albums |
-| `GET /queue` | now playing and up next |
-| `POST /queue {uri}` | add a song to the queue (audited); 409 `nothing_playing` when nothing plays |
+| `GET /queue` | now playing and up next on the rooms (the speaker pipe's stream, `docs/music-rooms.md` "One speaker pipe") |
+| `POST /queue {uri}` | add a song to the rooms' queue, on the pipe's account (audited with who added it and, when it is not theirs, `account`); 409 `nothing_playing` when nothing plays |
 
 Playing goes through the existing `PUT /api/v1/music/play` with `rooms`, so
 the room rules (quiet holds, waking a stale room) apply unchanged.
@@ -101,6 +101,15 @@ Followed artists need `user-follow-read`, added 2026-12-20 alongside
 lack it; status lists it in `missing_scopes`, and the affected parts show the
 re-link prompt while everything else works. **Re-linking is Devon's (or
 Vida's) step**: Unlink, then Link Spotify on the Music page.
+
+## Playing what you browse on the rooms
+
+Browsing uses your own Spotify; the rooms play on the household's one speaker
+pipe (`docs/music-rooms.md` "One speaker pipe"). A tap on your own private
+playlist, when you are not the pipe, is read with your token and played as
+its songs from the tapped one (at most 100; the toast says so when cut).
+Podcasts cannot be played on the rooms and the toast says that plainly.
+Whatever you play counts in the pipe account's Spotify history.
 
 ## Code and tests
 

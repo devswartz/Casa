@@ -355,7 +355,8 @@ test('a closed surface is a 404 like every other casa refusal', async () => {
 
 test('wiring: the server mounts /api/v1/music (rooms + zones) behind media; the page asks /state and plays through /play; no speaker picker left', () => {
   const server = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
-  assert.match(server, /new MusicRooms\(\{ zones: musicZones, spotify, holds: new MusicHolds\(env\.dataDir\), prefs: musicPrefs \}\)/);
+  assert.match(server, /new MusicRooms\(\{ zones: musicZones, spotify, holds: new MusicHolds\(env\.dataDir\), prefs: musicPrefs, resolve: \(viewer, pipe, m\) => forPipe\(spotify, viewer, pipe, m\) \}\)/);
+  assert.match(server, /pipe: \(u\) => musicRooms\.pipeFor\(u\)/, 'browse queue goes to the speaker pipe');
   assert.match(server, /setInterval\(\(\) => \{ void musicRooms\.reconcile\(\); \}, 60_000\)\.unref\(\)/);
   assert.match(server, /registerMusicRoutes\(app, \{\s*zones: musicZones,\s*rooms: musicRooms,\s*audit,\s*gate: \(req, reply\) => surfaceGate\(policy, audit, req, reply, 'media'\)/);
   const view = readFileSync(new URL('../web/assets/music-view.js', import.meta.url), 'utf8');

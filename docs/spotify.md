@@ -112,11 +112,12 @@ casa yet" and does nothing else.
 3. Check: open the Spotify app on a phone → the speaker/devices icon. The Echo
    Dots should be listed by their Alexa names. If they are there, casa will
    list them too.
-4. **Vida**: her own Spotify must also be linked to Alexa for the Dots to
-   appear under her Spotify. With an Amazon Household / Alexa voice profile,
-   each adult links their own Spotify in the Alexa app under their own
-   profile. If she does not, casa will show her "Spotify sees no speakers for
-   this account" (her phone and computers still appear when Spotify is open).
+4. **Only one account.** An Echo is linked to one Alexa account and so to one
+   Spotify account; that account is casa's **speaker pipe** and nobody else's
+   Spotify needs (or can get) the speakers. Vida links her Spotify in casa
+   only: she browses her own music and plays it on the rooms through the pipe
+   (`docs/music-rooms.md` "One speaker pipe"). Her plays count in the pipe
+   account's listening history.
 
 ## 4. Link each person's Spotify in casa
 
@@ -134,7 +135,9 @@ access).
   `src/spotify-routes.ts` (routes). Web: `web/assets/music-view.js`,
   `web/assets/music.css`. Tests: `test/spotify.test.mjs` (mocked fetch).
 - Every route is behind the `media` surface (the same gate as Movies & TV) and
-  acts as the signed-in casa person with their own Spotify link.
+  acts as the signed-in casa person with their own Spotify link. Playing on
+  the rooms, controls and the queue act on the speaker pipe's account
+  instead (`docs/music-rooms.md` "One speaker pipe").
 - **Tokens**: `/opt/casa/data/spotify/tokens.json` on CT117 (`/data/spotify/…`
   inside the container), mode 0600, keyed by casa person. `data/` is
   gitignored. Tokens are never sent to the browser, logged or printed. Access

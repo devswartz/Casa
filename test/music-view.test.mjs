@@ -230,3 +230,20 @@ test('a room whose volume change was never taken says so under its slider; three
   assert.match(w, /<label class="mu-master">[\s\S]*?<input type="range"[^>]*style="--p:20%"[^>]*data-master/);
   assert.doesNotMatch(w.replace(/<[^>]*>/g, ' '), DEVICE_WORDS, 'no device names in what the page says');
 });
+
+test('one speaker pipe: anyone sees and controls what plays, "Started by" says who; no link only hides picking music', () => {
+  const st = playing(['kitchen']);
+  st.started_by = 'Vida';
+  assert.match(nowHtml(st), /class="mu-by">Started by Vida</);
+  assert.doesNotMatch(nowHtml(playing(['kitchen'])), /Started by/);
+  const guest = playing(['kitchen']);
+  guest.spotify = { configured: true, linked: false, reason: 'Your Spotify is not linked yet.' };
+  const g = nowHtml(guest);
+  assert.match(g, /Dancing Queen/);
+  assert.match(g, /data-player="pause"/);
+  assert.match(g, /data-repeat=/);
+  assert.match(g, /data-link/);
+  assert.doesNotMatch(g, /data-change/, 'picking music needs your own Spotify');
+  assert.match(g, /You can still control what plays/);
+  assert.match(nowHtml(base({ spotify: { configured: false, reason: 'Spotify is not set up on this casa yet.' } })), /not set up/);
+});

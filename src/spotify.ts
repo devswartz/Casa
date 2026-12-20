@@ -110,6 +110,8 @@ export class TokenStore {
     this.cache = all;
   }
   get(user: string): Link | null { return this.load()[user] ?? null; }
+  /** Every casa person with a link (the household's Spotify accounts). */
+  users(): string[] { return Object.keys(this.load()); }
   set(user: string, link: Link): void { this.save({ ...this.load(), [user]: link }); }
   delete(user: string): boolean {
     const all = { ...this.load() };
@@ -306,6 +308,9 @@ export class Spotify {
   }
 
   unlink(user: string): boolean { return this.cfg.store.delete(user); }
+
+  /** The casa people with a Spotify link (none while Spotify is not set up). Never their tokens. */
+  linkedUsers(): string[] { return this.configured ? this.cfg.store.users() : []; }
 
   status(user: string) {
     const l = this.configured ? this.cfg.store.get(user) : null;

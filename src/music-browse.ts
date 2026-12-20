@@ -385,11 +385,68 @@ export class MusicBrowse {
   }
 }
 
+/** Songs sent in one play when another person's playlist is played by the pipe account. */
+export const PIPE_CHUNK = 100;
+/** At most this many of a playlist's songs are read to find the tapped one. */
+const PIPE_READ_MAX = 500;
+const PLAYABLE = /^spotify:(track|episode):[A-Za-z0-9]{1,64}$/;
+
+/**
+ * Make `viewer`'s pick playable by the PIPE account (the one Spotify account
+ * the speakers answer to, docs/music-rooms.md "One speaker pipe"). Albums,
+ * artists, songs and any playlist the pipe account can open go as they are.
+ * A playlist only the viewer can open (private, their own) is read with the
+ * viewer's token and sent as songs: up to PIPE_CHUNK of them, starting at the
+ * tapped song. Nothing playable: a plain reason, never a silent nothing.
+ */
+export async function forPipe(sp: BrowseSpotify, viewer: string, pipe: string, m: { context_uri?: string; uris?: string[]; offset_uri?: string }): Promise<{ music: { context_uri?: string; uris?: string[]; offset_uri?: string }; note: string | null }> {
+  const ctx = m.context_uri;
+  const pl = ctx ? /^spotify:(?:user:[^:]+:)?playlist:([A-Za-z0-9]{1,64})$/.exec(ctx) : null;
+  if (ctx && /^spotify:(show|episode):/.test(ctx)) throw new BrowseError(409, 'cannot_play', 'Podcasts can\'t be played on the rooms from casa. Pick songs, an album, an artist or a playlist.');
+  // Someone's Liked Songs as a context would play the PIPE account's Liked Songs: refuse rather than play the wrong person's.
+  if (ctx && /^spotify:(user:[^:]+:)?collection(:|$)/.test(ctx)) throw new BrowseError(409, 'cannot_play', 'Open Liked Songs and tap a song to play them on the rooms.');
+  if (!pl) return { music: m, note: null };
+  const id = pl[1]!;
+  try { await sp.call(pipe, 'GET', `/playlists/${id}?fields=id`); return { music: m, note: null }; } catch (e) {
+    if (!(e instanceof SpotifyError) || (e.status !== 403 && e.status !== 404)) throw e;
+  }
+  // Only the viewer can open it: read its songs with the viewer's own token.
+  const uris: string[] = [];
+  let at = -1;
+  try {
+    let total = Infinity;
+    while (uris.length < Math.min(total, PIPE_READ_MAX) && (at < 0 || uris.length < at + PIPE_CHUNK)) {
+      const pg = await sp.call(viewer, 'GET', `/playlists/${id}/items?limit=50&offset=${uris.length}`);
+      const items: any[] = pg?.items ?? [];
+      if (typeof pg?.total === 'number') total = pg.total;
+      if (!items.length) break;
+      for (const x of items) {
+        const u = (x?.item ?? x?.track)?.uri;
+        uris.push(typeof u === 'string' && PLAYABLE.test(u) && !(x?.is_local) ? u : '');
+        if (at < 0 && m.offset_uri && u === m.offset_uri) at = uris.length - 1;
+      }
+    }
+  } catch (e) {
+    if (e instanceof SpotifyError && (e.status === 403 || e.status === 404)) return { music: m, note: null }; // neither can read it: let Spotify try the playlist itself
+    throw e;
+  }
+  const from = uris.slice(Math.max(0, at)).filter(Boolean);
+  if (!from.length) throw new BrowseError(409, 'cannot_play', 'None of this playlist\'s songs can be played on the rooms (local files or podcasts only).');
+  const send = from.slice(0, PIPE_CHUNK);
+  const note = from.length > PIPE_CHUNK || uris.length >= PIPE_READ_MAX ? `Playing ${send.length} songs from this playlist (Spotify takes at most ${PIPE_CHUNK} at once here).` : null;
+  return { music: { uris: send }, note };
+}
+
 const ID = /^[A-Za-z0-9]{1,64}$/;
 const TRACK = /^spotify:track:[A-Za-z0-9]{1,64}$/;
 
-export function registerMusicBrowseRoutes(app: FastifyInstance, deps: { browse: MusicBrowse; audit: Audit; gate: (req: any, reply: any) => Principal | null }): void {
+export function registerMusicBrowseRoutes(app: FastifyInstance, deps: {
+  browse: MusicBrowse; audit: Audit; gate: (req: any, reply: any) => Principal | null;
+  /** The account the speakers play on (the queue lives there), for this person. Default: their own. */
+  pipe?: (user: string) => Promise<string>;
+}): void {
   const { browse, audit, gate } = deps;
+  const pipe = deps.pipe ?? (async (u: string) => u);
   const P = '/api/v1/music/browse';
   const bad = (reply: FastifyReply, reason: string) => reply.code(400).send({ error: 'bad_request', service: 'casa', reason });
   const route = (fn: (req: any, reply: FastifyReply, p: Principal) => Promise<unknown>) => async (req: any, reply: FastifyReply) => {
@@ -399,6 +456,7 @@ export function registerMusicBrowseRoutes(app: FastifyInstance, deps: { browse: 
     try { return await fn(req, reply, p); }
     catch (e) {
       if (e instanceof SpotifyError || e instanceof BrowseError) return reply.code(e.status).send(e.toJSON());
+      if (typeof (e as any)?.status === 'number' && typeof (e as any)?.toJSON === 'function') return reply.code((e as any).status).send((e as any).toJSON()); // MusicError (no pipe)
       throw e;
     }
   };
@@ -416,12 +474,14 @@ export function registerMusicBrowseRoutes(app: FastifyInstance, deps: { browse: 
   app.get(`${P}/album/:id`, route(async (req, _r, p) => browse.album(p.user, String(req.params.id))));
   app.get(`${P}/playlist/:id`, route(async (req, _r, p) => browse.playlist(p.user, String(req.params.id))));
   app.get(`${P}/artist/:id`, route(async (req, _r, p) => browse.artist(p.user, String(req.params.id))));
-  app.get(`${P}/queue`, route(async (_q, _r, p) => browse.queue(p.user)));
+  // The queue is the speakers' queue: it lives with the pipe account, whoever looks or adds.
+  app.get(`${P}/queue`, route(async (_q, _r, p) => browse.queue(await pipe(p.user))));
   app.post(`${P}/queue`, route(async (req, reply, p) => {
     const uri = req.body?.uri;
     if (typeof uri !== 'string' || !TRACK.test(uri)) return bad(reply, 'Not a Spotify song.');
-    await browse.enqueue(p.user, uri);
-    audit.log({ user: p.user, role: p.role, device: p.device, source: 'ui', method: `POST ${P}/queue`, target: uri, decision: 'allow', reason: 'music' });
+    const via = await pipe(p.user);
+    await browse.enqueue(via, uri);
+    audit.log({ user: p.user, role: p.role, device: p.device, source: 'ui', method: `POST ${P}/queue`, target: uri, params: via !== p.user ? { account: via } : undefined, decision: 'allow', reason: 'music' });
     return { ok: true };
   }));
 }

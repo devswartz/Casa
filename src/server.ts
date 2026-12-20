@@ -58,7 +58,7 @@ import { registerSpotifyRoutes, SPOTIFY_CALLBACK_PATH } from './spotify-routes.j
 import { MusicPrefs, MusicZones } from './music-zones.js';
 import { MusicHolds, MusicRooms } from './music-rooms.js';
 import { registerMusicRoutes } from './music-routes.js';
-import { MusicBrowse, registerMusicBrowseRoutes } from './music-browse.js';
+import { MusicBrowse, forPipe, registerMusicBrowseRoutes } from './music-browse.js';
 import { claudeNormalizeLlm, normalizePending } from './kitchen-normalize.js';
 import { AlexaMirror, kitchenMirrorList, readTodo } from './kitchen-alexa.js';
 import { Messages } from './messages.js';
@@ -1020,7 +1020,9 @@ registerSpotifyRoutes(app, {
    HA's Alexa Devices integration, what plays from the person's Spotify. */
 const musicPrefs = new MusicPrefs(env.dataDir);
 const musicZones = new MusicZones({ ha, spotify, prefs: musicPrefs });
-const musicRooms = new MusicRooms({ zones: musicZones, spotify, holds: new MusicHolds(env.dataDir), prefs: musicPrefs });
+/* One speaker pipe (docs/music-rooms.md): the rooms play on the Spotify account the Echos answer to; another
+   person's private playlist is read with their own token and sent as songs (forPipe). */
+const musicRooms = new MusicRooms({ zones: musicZones, spotify, holds: new MusicHolds(env.dataDir), prefs: musicPrefs, resolve: (viewer, pipe, m) => forPipe(spotify, viewer, pipe, m) });
 /* Rooms held quiet for someone's music go back to their own volume within a
    minute of that music stopping, even with no page open. */
 setInterval(() => { void musicRooms.reconcile(); }, 60_000).unref();
@@ -1031,7 +1033,7 @@ registerMusicRoutes(app, {
   gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media'),
 });
 /* Change music, browsed like the Spotify app (docs/music-browse.md). */
-registerMusicBrowseRoutes(app, { browse: new MusicBrowse(spotify), audit, gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media') });
+registerMusicBrowseRoutes(app, { browse: new MusicBrowse(spotify), pipe: (u) => musicRooms.pipeFor(u), audit, gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media') });
 
 /* The Kitchen: shared household recipes, shopping list and week plan
    (docs/kitchen.md). The `kitchen` surface when the policy names one, else

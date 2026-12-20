@@ -20,9 +20,9 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so tests run them in Node.
  */
-import { esc } from './parts.js?v=121';
-import { svg } from './icons.js?v=121';
-import { createBrowse } from './music-browse.js?v=121';
+import { esc } from './parts.js?v=122';
+import { svg } from './icons.js?v=122';
+import { createBrowse } from './music-browse.js?v=122';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
@@ -147,13 +147,19 @@ export function labelOf(st, ids) {
 export function nowHtml(st, pick = [], progress = null) {
   if (!st) return `<div class="mu-card mu-now"><p class="mu-dim">Asking Spotify what's playing…</p></div>`;
   const sp = st.spotify || {};
-  if (!sp.configured || !sp.linked) return accountHtml(sp);
+  if (!sp.configured) return accountHtml(sp);
+  // One speaker pipe: whoever is signed in sees and controls what the rooms play.
+  // Only picking new music needs your own Spotify (browsing is yours).
+  const change = (label, cls = 'mu-btn ghost') => sp.linked
+    ? `<button type="button" class="${cls} mu-change" data-change>${svg('search')}<span>${label}</span></button>`
+    : `<p class="mu-dim mu-linkline">Link your Spotify to pick music. You can still control what plays.</p>
+      <button type="button" class="${cls} mu-change" data-link>${svg('music_note')}<span>Link Spotify</span></button>`;
   const n = st.now;
   if (!n) {
     const where = labelOf(st, [...pick]);
     return `<div class="mu-card mu-now mu-idle">
       <div class="mu-np">${cover(null, 'music_note', 'big')}<div><b>Nothing playing</b><span>${esc(st.idle_reason && st.idle_reason !== 'Nothing playing. Pick music and rooms.' ? st.idle_reason : 'Pick music and rooms.')}</span></div></div>
-      <button type="button" class="mu-btn mu-change" data-change>${svg('search')}<span>${where ? `Pick music for ${esc(where)}` : 'Pick music'}</span></button></div>`;
+      ${change(where ? `Pick music for ${esc(where)}` : 'Pick music', 'mu-btn')}</div>`;
   }
   const dis = new Set(n.disallows || []);
   const pos = typeof progress === 'number' ? progress : n.progress_ms;
@@ -165,7 +171,8 @@ export function nowHtml(st, pick = [], progress = null) {
   return `<div class="mu-card mu-now${n.playing ? ' live' : ''}">
     <div class="mu-np">${cover(n.art, 'music_note', 'big')}<div>
       <b>${esc(n.title || 'Something')}</b><span>${esc([n.artist, n.album].filter(Boolean).join(' · '))}</span>
-      <em class="mu-where${n.rooms?.length ? ' on' : ''}">${n.rooms?.length ? svg('speaker') : ''}${esc(n.playing || !n.rooms?.length ? n.label : `Paused · ${n.label}`)}</em></div></div>
+      <em class="mu-where${n.rooms?.length ? ' on' : ''}">${n.rooms?.length ? svg('speaker') : ''}${esc(n.playing || !n.rooms?.length ? n.label : `Paused · ${n.label}`)}</em>
+      ${st.started_by ? `<small class="mu-by">Started by ${esc(st.started_by)}</small>` : ''}</div></div>
     ${seek}
     <div class="mu-ctl">
       <button type="button" class="mu-sm${n.shuffle ? ' on' : ''}" data-shuffle="${n.shuffle ? 'off' : 'on'}" aria-label="Shuffle" aria-pressed="${n.shuffle}"${dis.has('toggling_shuffle') ? ' disabled' : ''}>${GLYPH.shuffle}</button>
@@ -174,7 +181,7 @@ export function nowHtml(st, pick = [], progress = null) {
       <button type="button" data-player="next" aria-label="Next"${dis.has('skipping_next') ? ' disabled' : ''}>${svg('skip_next')}</button>
       <button type="button" class="mu-sm${rep !== 'off' ? ' on' : ''}" data-repeat="${rep === 'off' ? 'context' : rep === 'context' ? 'track' : 'off'}" aria-label="Repeat${rep === 'track' ? ' one' : rep === 'context' ? ' all' : ''}" aria-pressed="${rep !== 'off'}">${GLYPH.repeat}${rep === 'track' ? '<i>1</i>' : ''}</button>
     </div>
-    <button type="button" class="mu-btn ghost mu-change" data-change>${svg('search')}<span>Change music</span></button></div>`;
+    ${change('Change music')}</div>`;
 }
 
 /* ------------------------------------------------------------------ where */
@@ -402,7 +409,7 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     S.note = slow ? { text: slow, bad: false } : null;
     ids.forEach((i) => S.busy.add(i));
     paint();
-    try { const st = await fn(); if (st?.rooms) take(st); S.note = null; }
+    try { const st = await fn(); if (st?.rooms) take(st); S.note = st?.note ? { text: st.note, bad: false } : null; }
     catch (e) { S.note = { text: e.message, bad: true }; }
     finally { ids.forEach((i) => S.busy.delete(i)); }
     paint();

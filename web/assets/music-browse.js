@@ -26,8 +26,8 @@
  *
  * The *Html helpers and playBody() are pure (no DOM, no fetch): tests run them in Node.
  */
-import { esc } from './parts.js?v=121';
-import { svg } from './icons.js?v=121';
+import { esc } from './parts.js?v=122';
+import { svg } from './icons.js?v=122';
 
 const B = '/api/v1/music/browse';
 export const TABS = [['home', 'Home'], ['search', 'Search'], ['library', 'Your Library']];
@@ -536,7 +536,7 @@ export function createBrowse({ host, call, state, target, took, labelOf, store =
         took(st);
       }
       S.roomsOpen = false;
-      say(`Playing in ${where}`);
+      say(st?.note ? `Playing in ${where}. ${st.note}` : `Playing in ${where}`, false, st?.note ? 6000 : 2600);
     } catch (e) { say(e.message, true); }
   }
 

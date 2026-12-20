@@ -197,3 +197,63 @@ export function fakeBrowseSpotify(SpotifyError, { missing = {}, fail = {}, linke
     },
   };
 }
+
+/* ------------------------------------------------ two accounts, one speaker pipe */
+
+export const HH_ITEM = { name: 'Harbor Lights', artist: 'The Lanterns', album: 'Harbor', image: null, uri: 'spotify:track:t1', duration_ms: 200_000 };
+export const VIDA_MAC = [{ id: 'mac', name: 'Vida’s MacBook Pro', type: 'Computer', is_active: false, restricted: false }];
+
+/** Two (or more) Spotify accounts, each its own player and its own Connect list, as Spotify has it. */
+export function fakeHousehold(SpotifyError, { linked = ['devon', 'vida'], lists = { devon: SP_DEVICES, vida: VIDA_MAC }, playlists = {} } = {}) {
+  const players = new Map();
+  const sp = {
+    lists, calls: [], reads: [],
+    player: (u) => { if (!players.has(u)) players.set(u, { device: null, playing: false, item: null, progress: 0, shuffle: false, repeat: 'off' }); return players.get(u); },
+    linkedUsers: () => [...linked],
+    status: (u) => ({ configured: true, linked: linked.includes(u), reason: linked.includes(u) ? null : 'Your Spotify is not linked yet.', account: null, missing_scopes: [] }),
+    async devices(u) { sp.reads.push(['devices', u]); return sp.lists[u] ?? []; },
+    async nowPlaying(u) {
+      sp.reads.push(['now', u]);
+      const p = sp.player(u);
+      if (!p.device) return { active: false, playing: false, device: null, item: null, reason: 'Nothing is playing.' };
+      const d = (sp.lists[u] ?? []).find((x) => x.id === p.device) ?? { id: p.device, name: p.device, type: 'Speaker' };
+      return { active: true, playing: p.playing, device: { id: d.id, name: d.name, type: d.type }, item: p.item, progress_ms: p.progress, shuffle: p.shuffle, repeat: p.repeat, disallows: [] };
+    },
+    async play(u, o) {
+      sp.calls.push(['play', u, o]);
+      const p = sp.player(u);
+      if (o.device_id && !(sp.lists[u] ?? []).some((d) => d.id === o.device_id)) throw new SpotifyError(404, 'spotify_not_found', 'Spotify could not find that.');
+      if (o.device_id) p.device = o.device_id;
+      if (o.context_uri || o.uris) p.item = { ...HH_ITEM, uri: o.uris?.[0] ?? HH_ITEM.uri };
+      p.playing = true;
+    },
+    async transfer(u, id, play) { sp.calls.push(['transfer', u, id, play]); const p = sp.player(u); p.device = id; if (play) p.playing = true; },
+    async command(u, what) {
+      sp.calls.push([what, u]);
+      const p = sp.player(u);
+      if (!p.device) throw new SpotifyError(404, 'no_active_device', 'Nothing is playing on Spotify right now.');
+      if (what === 'pause') p.playing = false;
+    },
+    async seek(u, ms) { sp.calls.push(['seek', u, ms]); },
+    async shuffle(u, on) { sp.calls.push(['shuffle', u, on]); },
+    async repeat(u, m) { sp.calls.push(['repeat', u, m]); },
+    /** The Web API for browsing: playlists[id] = { owner, uris }; only the owner (or anyone, if public) can open it. */
+    async call(u, method, path) {
+      sp.calls.push(['call', u, `${method} ${path.split('?')[0]}`]);
+      const m = /^\/playlists\/([A-Za-z0-9]+)(\/items)?/.exec(path);
+      if (m) {
+        const pl = playlists[m[1]];
+        if (!pl || (!pl.public && pl.owner !== u)) throw new SpotifyError(404, 'spotify_not_found', 'Spotify could not find that.');
+        if (!m[2]) return { id: m[1] };
+        const q = new URLSearchParams(path.split('?')[1]);
+        const off = Number(q.get('offset') ?? 0), lim = Number(q.get('limit') ?? 50);
+        return { total: pl.uris.length, items: pl.uris.slice(off, off + lim).map((uri) => (uri.startsWith('spotify:local:') ? { is_local: true, item: { uri } } : { item: { uri, name: uri } })) };
+      }
+      if (path.startsWith('/me/player/queue') && method === 'GET') return { currently_playing: null, queue: [] };
+      if (path.startsWith('/me/player/queue') && method === 'POST') { if (!sp.player(u).device) throw new SpotifyError(404, 'no_active_device', 'No active device'); return null; }
+      throw new SpotifyError(404, 'spotify_not_found', `no fake for ${path}`);
+    },
+  };
+  return sp;
+}
+

@@ -1,7 +1,8 @@
 /**
  * Music by room, floor and group: `/api/v1/music` (src/music-zones.ts,
- * docs/music-rooms.md). Behind the `media` surface, as the signed-in casa
- * person (their own Spotify link).
+ * docs/music-rooms.md). Behind the `media` surface. Everything that plays on
+ * the speakers goes through the ONE speaker pipe account (the Spotify the Echos
+ * answer to), whoever is signed in; browsing stays per person (music-browse.ts).
  *
  *   GET  /zones[?fresh=1]          rooms, groups, floors; state, volume, Spotify id or the reason
  *   PUT  /zones/:id/play           {context_uri | uris[, offset_uri]} via Spotify Connect (409 + reason if none)
@@ -13,7 +14,7 @@
  * The page uses the ROOM model (src/music-rooms.ts): rooms and floors only, never
  * a speaker, group or Spotify device name.
  *
- *   GET  /state[?fresh=1]          now playing (this person's Spotify), rooms by floor, chips
+ *   GET  /state[?fresh=1]          now playing on the speakers (shared, started_by), rooms by floor, chips
  *   PUT  /rooms                    {rooms: [id…]} play in exactly these rooms ([] = off)
  *   PUT  /rooms/:id/{on|off|only}  add a room, take it out, move the music to just it
  *   PUT  /rooms/:id/volume         {percent} that room's own volume
@@ -57,9 +58,14 @@ export function registerMusicRoutes(app: FastifyInstance, deps: MusicRouteDeps):
     try { return await fn(req, reply, p); }
     catch (e) {
       if (e instanceof MusicError || e instanceof SpotifyError) return reply.code(e.status).send(e.toJSON());
+      if (typeof (e as any)?.status === 'number' && typeof (e as any)?.toJSON === 'function') return reply.code((e as any).status).send((e as any).toJSON()); // BrowseError from resolving a pick
       throw e;
     }
   };
+
+  /** Spotify on the speakers goes through the one speaker pipe account (docs/music-rooms.md), whoever asks. */
+  const pipe = (p: Principal) => deps.rooms ? deps.rooms.pipeFor(p.user) : Promise.resolve(p.user);
+  const podcast = (reply: FastifyReply) => bad(reply, 'Podcasts can\'t be played on the rooms from casa. Pick songs, an album, an artist or a playlist.');
 
   app.get(`${P}/zones`, route(async (req, _reply, p) => zones.zones(p.user, { fresh: req.query?.fresh === '1' })));
 
@@ -69,18 +75,19 @@ export function registerMusicRoutes(app: FastifyInstance, deps: MusicRouteDeps):
     if (b.search !== undefined) {
       const s = typeof b.search === 'string' ? b.search.trim() : '';
       if (!s || s.length > 200) return bad(reply, 'Say what to search for (at most 200 characters).');
-      const r = await zones.play(p.user, id, { search: s });
+      const r = await zones.play(await pipe(p), id, { search: s });
       log(p, `PUT ${P}/zones/:id/play`, id, { search: s });
       return r;
     }
     const ctx = b.context_uri;
+    if (typeof ctx === 'string' && /^spotify:(show|episode):/.test(ctx)) return podcast(reply);
     if (ctx !== undefined && (typeof ctx !== 'string' || !URI.test(ctx) || /^spotify:(track|episode):/.test(ctx))) return bad(reply, 'Not a Spotify album, artist or playlist.');
     const uris = b.uris;
     if (uris !== undefined && (!Array.isArray(uris) || !uris.length || uris.length > 50 || !uris.every((u: unknown) => typeof u === 'string' && TRACK.test(u)))) return bad(reply, 'Not a list of Spotify tracks.');
     const off = b.offset_uri;
     if (off !== undefined && (typeof off !== 'string' || !TRACK.test(off))) return bad(reply, 'Not a Spotify track.');
     if (!ctx && !uris) return bad(reply, 'Pick a playlist, album or song to play.');
-    const r = await zones.play(p.user, id, { context_uri: ctx, uris, offset_uri: off });
+    const r = await zones.play(await pipe(p), id, { context_uri: ctx, uris, offset_uri: off });
     log(p, `PUT ${P}/zones/:id/play`, id, { uri: ctx ?? uris[0] });
     return r;
   }));
@@ -116,6 +123,7 @@ export function registerMusicRoutes(app: FastifyInstance, deps: MusicRouteDeps):
   if (!rooms) return;
   const music = (b: any, reply: FastifyReply): { context_uri?: string; uris?: string[]; offset_uri?: string } | null => {
     const ctx = b.context_uri;
+    if (typeof ctx === 'string' && /^spotify:(show|episode):/.test(ctx)) { podcast(reply); return null; }
     if (ctx !== undefined && (typeof ctx !== 'string' || !URI.test(ctx) || /^spotify:(track|episode):/.test(ctx))) { bad(reply, 'Not a Spotify album, artist or playlist.'); return null; }
     const uris = b.uris;
     if (uris !== undefined && (!Array.isArray(uris) || !uris.length || uris.length > 50 || !uris.every((u: unknown) => typeof u === 'string' && TRACK.test(u)))) { bad(reply, 'Not a list of Spotify tracks.'); return null; }
@@ -165,21 +173,28 @@ export function registerMusicRoutes(app: FastifyInstance, deps: MusicRouteDeps):
     log(p, `PUT ${P}/play`, ids?.join(','), { uri: m.context_uri ?? m.uris?.[0] });
     return r;
   }));
+  // Controls act on the speakers' music for whoever asks (it may have been started by someone else): audited by who.
   for (const what of ['pause', 'resume', 'next', 'previous'] as const) {
-    app.put(`${P}/player/${what}`, route(async (_req, _reply, p) => rooms.player(p.user, what)));
+    app.put(`${P}/player/${what}`, route(async (_req, _reply, p) => { const r = await rooms.player(p.user, what); log(p, `PUT ${P}/player/${what}`); return r; }));
   }
   app.put(`${P}/player/seek`, route(async (req, reply, p) => {
     const n = Number(req.body?.position_ms);
     if (!Number.isInteger(n) || n < 0 || n > 24 * 3600_000) return bad(reply, 'position_ms is a whole number of milliseconds.');
-    return rooms.seek(p.user, n);
+    const r = await rooms.seek(p.user, n);
+    log(p, `PUT ${P}/player/seek`, undefined, { position_ms: n });
+    return r;
   }));
   app.put(`${P}/player/shuffle`, route(async (req, reply, p) => {
     if (typeof req.body?.on !== 'boolean') return bad(reply, 'on is true or false.');
-    return rooms.shuffle(p.user, req.body.on);
+    const r = await rooms.shuffle(p.user, req.body.on);
+    log(p, `PUT ${P}/player/shuffle`, undefined, { on: req.body.on });
+    return r;
   }));
   app.put(`${P}/player/repeat`, route(async (req, reply, p) => {
     const m = req.body?.mode;
     if (m !== 'off' && m !== 'context' && m !== 'track') return bad(reply, 'mode is off, context or track.');
-    return rooms.repeat(p.user, m);
+    const r = await rooms.repeat(p.user, m);
+    log(p, `PUT ${P}/player/repeat`, undefined, { mode: m });
+    return r;
   }));
 }

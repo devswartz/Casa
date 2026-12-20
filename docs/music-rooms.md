@@ -4,9 +4,11 @@ Media → **Music** (`#music`) is about **rooms**, never speakers. The page neve
 names an Echo, a Dot, an Alexa group or a Spotify Connect device, and casa's
 errors don't either. It has two parts:
 
-- **Now playing** (top): the signed-in person's own Spotify, wherever it plays
-  (started here, on a phone, or by voice). It shows art, title, artist and
-  where it plays ("Office", "Upstairs", "Everywhere", "Playing on a phone").
+- **Now playing** (top): the **household's** music, the speaker pipe's
+  Spotify (see "One speaker pipe" below), wherever it plays (started here, on
+  a phone, or by voice). Everyone signed in sees the same card. It shows art,
+  title, artist, where it plays ("Office", "Upstairs", "Everywhere", "Playing
+  on a phone") and, for music casa started, **Started by Vida** (or "you").
   Controls: a seek bar, shuffle, previous, play/pause, next and repeat.
   **Change music** opens a Spotify-style sheet (Home, Search, Your Library,
   album/playlist/artist pages, Queue; `docs/music-browse.md`). It
@@ -35,7 +37,8 @@ answers with the new state. Code:
 - `src/music-routes.ts`: the API.
 - `web/assets/music-view.js` and `web/assets/music.css`: the page.
 
-Tests: `test/music-rooms.test.mjs`, `test/music-view.test.mjs`,
+Tests: `test/music-rooms.test.mjs`, `test/music-household.test.mjs` (two
+accounts, one speaker pipe), `test/music-view.test.mjs`,
 `test/music-zones.test.mjs` and `test/music-slider-browser.test.mjs` (a real
 browser dragging the sliders against a fake casa whose speakers lag and whose
 polls are stale).
@@ -242,6 +245,50 @@ Errors are `{error, service, reason}`: HA not connected / not answering is a
 carries its plain `reason` (offline, a member not reachable through Spotify,
 or simply not listed); Spotify unlinked/unreachable puts `spotify.reason` on
 the answer and on every zone.
+
+## One speaker pipe (household music)
+
+An Echo can be linked to only **one** Alexa account, and through it to one
+Spotify account. So only that Spotify account can ever play on the speakers;
+we call it the **pipe**. casa finds it, never by name: it is the linked
+account whose Spotify Connect list contains the house's speakers (the most of
+them, if several do). It is remembered (`music_meta` in `music-holds.db`) for
+the times an idle Echo drops off every list, and re-checked every 30 s. With
+one person linked, that person's account is the pipe. When no account lists
+the speakers and none was ever found, plays answer **409 `no_pipe`** with the
+plain reason; nothing is guessed and nothing is woken.
+
+- **Browsing is each person's own.** Search, Recently played, Liked Songs and
+  playlists use the signed-in person's own token (`docs/music-browse.md`).
+- **Playing on rooms always goes on the pipe's stream.** Tracks, albums and
+  artists are sent as they are. A playlist the pipe account cannot open (the
+  other person's private playlist) is read with the browsing person's token
+  and sent as a list of songs, starting at the tapped one, at most 100
+  (Spotify's limit here; the answer's `note` says so when it is cut). Liked
+  Songs and Recently played already go as song lists. Podcasts and episodes
+  cannot be played on the rooms from casa, and casa says so plainly (400). A
+  playlist with only local files says it has no songs Spotify can play (409
+  `cannot_play`).
+- **Controls, room toggles, volume and Add to queue act on the pipe's
+  stream**, whoever taps them, including a person with no Spotify link (they
+  see and control what plays; only *Pick music* asks them to link). Every
+  play and player command is audited with who did it.
+- **Household state is the pipe's stream.** Other accounts' playback away
+  from the speakers (Vida's MacBook) is not shown on this page.
+- **"Started by"**: casa records who started the last play on the rooms
+  (`music_meta` key `started`) and shows "Started by Vida" (or "you").
+- **Listening history**: everything played on the rooms, whoever picked it,
+  counts in the **pipe account's** Spotify history and recommendations
+  (Devon's, as linked today), not the picker's.
+- **The wake** ("Alexa, play Spotify") only ever runs for the pipe account.
+
+Why (found live, 2026-12-20): Vida's Spotify listed only her MacBook. A play
+from her account woke the Echo through HA; Alexa started **Devon's** Spotify
+there (the Echo's linked account); Vida's list never showed the speaker, so
+after 15 s casa paused the wake (Devon's music) and answered `wake_failed`.
+Both accounts were commanding the same Echo and nothing ended up playing.
+With one pipe, a second account never commands a speaker, and polling
+`/state` only reads Spotify (no play, transfer, pause or wake).
 
 ## Waking a speaker Spotify dropped
 
