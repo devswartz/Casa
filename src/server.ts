@@ -12,6 +12,7 @@ import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.
 import { registerRoutes, surfaceGate } from './routes.js';
 import { startTileKeeper } from './tiles.js';
 import { warmAllThumbs } from './archive.js';
+import { frigateStorage } from './frigate-storage.js';
 import { Push } from './push.js';
 import { Chat } from './chat.js';
 import { People, loadPeople } from './people.js';
@@ -50,7 +51,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { Receipts } from './receipts.js';
 import { registerReceiptRoutes, type SureTxn } from './receipts-routes.js';
 import { claudeReceiptLlm } from './receipts-extract.js';
-import { sure } from './upstreams.js';
+import { frigate, sure } from './upstreams.js';
 import { KitchenCatalog } from './kitchen-catalog.js';
 import { Spotify, TokenStore } from './spotify.js';
 import { registerSpotifyRoutes, SPOTIFY_CALLBACK_PATH } from './spotify-routes.js';
@@ -396,6 +397,12 @@ app.get('/api/v1/health', async (req, reply) => {
     maint: maint.stats(),
     fun: fun.stats(),
     tractive_history: tractiveHistory.status(),
+    /* Whether Frigate can still serve what it STORED (not just the live
+       frame): `fault` true means saved snapshots 404 and recording has
+       probably stopped (src/frigate-storage.ts). */
+    frigate_storage: frigate.enabled()
+      ? await frigate.cameras().then((c) => frigateStorage(c)).catch((err) => ({ error: String(err) }))
+      : null,
     signed_urls: env.signingSecret !== '',
   };
 });

@@ -15,6 +15,7 @@ import {
 } from './collector.js';
 import { monthError, moneyMonth, moneyOverview, monthKey, parseMonth } from './money.js';
 import { appDetail, appsAvailable, appsOverview } from './apps.js';
+import { frigateStorage } from './frigate-storage.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 import { climateDetail, vacuumDetail } from './thing.js';
 import { archiveClips, archiveDays, archivePath, sendArchiveFile, thumbPath, warmThumbs } from './archive.js';
@@ -220,10 +221,18 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     if (!p) return;
     if (!frigate.enabled()) return [];
     const all = await frigate.cameras();
-    return all
-      .filter((c) => canRead(policy, p.role, `camera.${c}`).allow)
+    const visible = all.filter((c) => canRead(policy, p.role, `camera.${c}`).allow);
+    // Whether this camera's SAVED pictures still load (src/frigate-storage.ts).
+    // A live tile can look perfect while the disk behind every clip is gone;
+    // `storage.state === 'fault'` is that, in words the page can show.
+    // Bounded: a slow Frigate must not hold up the live tiles; the next poll
+    // reads the cached answer.
+    const storage = await Promise.race([frigateStorage(visible),
+      new Promise<null>((res) => setTimeout(() => res(null), 1500).unref())]);
+    return visible
       .map((c) => ({
         name: c,
+        storage: storage?.cameras.find((x) => x.camera === c) ?? null,
         entity_id: `camera.${c}`,
         // Signed: an <img> cannot carry a bearer token. Minted only after the
         // policy check two lines up.
