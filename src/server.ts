@@ -58,6 +58,7 @@ import { registerSpotifyRoutes, SPOTIFY_CALLBACK_PATH } from './spotify-routes.j
 import { MusicPrefs, MusicZones } from './music-zones.js';
 import { MusicHolds, MusicRooms } from './music-rooms.js';
 import { registerMusicRoutes } from './music-routes.js';
+import { MusicBrowse, registerMusicBrowseRoutes } from './music-browse.js';
 import { claudeNormalizeLlm, normalizePending } from './kitchen-normalize.js';
 import { AlexaMirror, kitchenMirrorList, readTodo } from './kitchen-alexa.js';
 import { Messages } from './messages.js';
@@ -1029,6 +1030,8 @@ registerMusicRoutes(app, {
   audit,
   gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media'),
 });
+/* Change music, browsed like the Spotify app (docs/music-browse.md). */
+registerMusicBrowseRoutes(app, { browse: new MusicBrowse(spotify), audit, gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media') });
 
 /* The Kitchen: shared household recipes, shopping list and week plan
    (docs/kitchen.md). The `kitchen` surface when the policy names one, else

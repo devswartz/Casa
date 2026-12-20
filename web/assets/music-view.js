@@ -20,8 +20,9 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so tests run them in Node.
  */
-import { esc } from './parts.js?v=117';
-import { svg } from './icons.js?v=117';
+import { esc } from './parts.js?v=118';
+import { svg } from './icons.js?v=118';
+import { createBrowse } from './music-browse.js?v=118';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
@@ -248,6 +249,8 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
   const volTimers = new Map();
   const el = () => host();
   void go;
+  /* Change music: the Spotify-style browse sheet (music-browse.js). */
+  const browse = createBrowse({ host: () => el(), call: (p, o) => call(p, o), state: () => S.st, target: () => targetOf(S.st, S.pick), took: (st) => { if (st?.rooms) take(st); paint(); }, labelOf });
 
   async function call(path, opts = {}) {
     let r;
@@ -284,7 +287,8 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       ${S.note ? note(S.note.text, S.note.bad) : ''}
       ${S.err && !S.st ? `<div class="mu-card">${note(S.err)}</div>` : nowHtml(S.st, S.pick, progress())}
       ${S.st && (linked || S.st.rooms?.length) ? `<h3>Where</h3>${whereHtml(S.st, { pick: S.pick, busy: S.busy, edit: S.edit })}` : ''}
-      ${linked ? `<div class="mu-foot">${accountHtml(sp)}${sp.missing_scopes?.length ? note('Recent and Liked need one more Spotify permission: Unlink, then Link Spotify again.', false) : ''}</div>` : ''}`;
+      ${linked ? `<div class="mu-foot">${accountHtml(sp)}${sp.missing_scopes?.length ? note('Parts of Change music need more Spotify permission: Unlink, then Link Spotify again.', false) : ''}</div>` : ''}`;
+    browse.fresh();
   }
 
   function paintSheet() {
@@ -381,7 +385,7 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       if (!ask('Unlink your Spotify from Casa? You can link it again any time.')) return;
       return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.lists = {}; load(true); }, (e) => say(e.message));
     }
-    if (t.hasAttribute('data-change')) return openSheet();
+    if (t.hasAttribute('data-change')) return browse.open();
     if (d.player) return void act(() => send('PUT', `${M}/player/${d.player}`), [], d.player === 'resume' && !S.st?.now?.rooms?.length ? 'Starting…' : null);
     if (d.shuffle) return void act(() => send('PUT', `${M}/player/shuffle`, { on: d.shuffle === 'on' }));
     if (d.repeat) return void act(() => send('PUT', `${M}/player/repeat`, { mode: d.repeat }));
@@ -477,6 +481,6 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       }, POLL_MS);
       ticker = setInterval(tick, 1000);
     },
-    hide() { S.on = false; S.sheet = null; clearTimeout(S.again); clearInterval(timer); clearInterval(ticker); timer = ticker = null; paintSheet(); },
+    hide() { S.on = false; S.sheet = null; browse.close(); clearTimeout(S.again); clearInterval(timer); clearInterval(ticker); timer = ticker = null; paintSheet(); },
   };
 }

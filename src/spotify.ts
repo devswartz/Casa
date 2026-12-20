@@ -38,10 +38,11 @@ export const SCOPES = [
   'playlist-read-private',
   'playlist-read-collaborative',
   'user-read-recently-played',    // Music → Change music → Recent
-  'user-library-read',            // Music → Change music → Liked
+  'user-library-read',            // Music → Change music → Liked Songs, saved albums
+  'user-follow-read',             // Music → Change music → Library → artists you follow
 ];
 /** Scopes added after the first links (2026-12-20): a link without them must be made again to use them. */
-export const LIBRARY_SCOPES = ['user-read-recently-played', 'user-library-read'];
+export const LIBRARY_SCOPES = ['user-read-recently-played', 'user-library-read', 'user-follow-read'];
 /**
  * Said wherever a device is chosen. Alexa multi-room groups ARE Connect devices
  * (checked live 2026-12-19: Upstairs, Downstairs and Cooking are listed, each id the

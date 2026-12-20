@@ -168,8 +168,9 @@ access).
 | `PUT /volume {percent, device_id?}` | 0–100 |
 | `GET /now` | what plays, where, progress; `reason` when nothing |
 
-Recent and Liked need two scopes that links made before 2026-12-20 do not
-have. Status lists them in `missing_scopes`. `/recent` and `/liked` answer
+Recent and Liked need two scopes, and Change music's followed artists a
+third (`user-follow-read`, see `docs/music-browse.md`), that links made
+before 2026-12-20 do not have. Status lists them in `missing_scopes`. `/recent` and `/liked` answer
 409 `relink_needed` ("link Spotify again (Unlink, then Link Spotify)"), and
 the Music page shows a plain note. Unlinking and linking again grants them.
 Nothing else needs them.

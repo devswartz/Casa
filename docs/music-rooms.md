@@ -8,7 +8,8 @@ errors don't either. It has two parts:
   (started here, on a phone, or by voice). It shows art, title, artist and
   where it plays ("Office", "Upstairs", "Everywhere", "Playing on a phone").
   Controls: a seek bar, shuffle, previous, play/pause, next and repeat.
-  **Change music** opens a sheet with Search, Playlists, Recent and Liked. It
+  **Change music** opens a Spotify-style sheet (Home, Search, Your Library,
+  album/playlist/artist pages, Queue; `docs/music-browse.md`). It
   plays on the rooms chosen at the top of the sheet: the rooms on now, or
   those picked while nothing plays. When nothing plays, the card says
   "Nothing playing" and offers *Pick music*.
