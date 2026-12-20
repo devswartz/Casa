@@ -3,9 +3,11 @@
  * Music page's "Change music" opens the Spotify-style sheet; Home, Search (live,
  * grouped, chips), Your Library, album / playlist / artist pages with Back, the
  * "..." menu, Add to queue, the Queue, playing a song in context to the rooms
- * picked, and the Re-link prompt. The browse API is the real one
+ * picked, and the Re-link prompt; the search bar at the top of every page (live
+ * results, recent searches per person) and Home's Recently played (big tiles,
+ * songs that play now). The browse API is the real one
  * (src/music-browse.ts) over a fake Spotify (test/music-fixtures.mjs); the
- * rooms state and /music/play are mocked. Screenshots land in /tmp/mb-*.png.
+ * rooms state and /music/play are mocked. Screenshots land in /tmp/ms-*.png.
  * Skipped, visibly, when playwright or a browser is not on this machine.
  */
 import { test } from 'node:test';
@@ -98,7 +100,7 @@ async function phone(browser, t) {
   await page.waitForSelector('[data-change]');
   return { page, errors };
 }
-const shot = (page, name) => page.screenshot({ path: join(SHOTS, `mb-${name}.png`) });
+const shot = (page, name) => page.screenshot({ path: join(SHOTS, `ms-${name}.png`) });
 const sheetText = (page) => page.locator('.mb-sheet').innerText();
 
 test('Change music: browse like the Spotify app (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 120000 }, async () => {
@@ -241,6 +243,120 @@ test('Change music: loading, a missing permission and a refused part show, never
     // Re-link goes through casa's own link start (the login itself is the person's step).
     await page.locator('[data-brelink]').first().tap();
     await page.waitForFunction(() => location.hash.includes('relinked'));
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    t.srv.close();
+  }
+});
+
+test('Change music: the search bar on every page (live, recent searches per person) and Recently played first (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 120000 }, async () => {
+  const browser = await pw.chromium.launch();
+  const t = await boot();
+  try {
+    const { page, errors } = await phone(browser, t);
+    const tap = (sel) => page.locator(sel).first().tap();
+    const searches = () => t.sp.calls.filter((c) => c.key === 'GET /search').length;
+
+    // Home: the bar on top, then Recently played (tiles, then songs), then Your playlists with Liked Songs first.
+    await tap('[data-change]');
+    await page.waitForSelector('.mb-grid .mb-tile img');
+    await page.waitForSelector('.mb-songs .mb-song img');
+    const top = await page.evaluate(() => {
+      const r = (s) => document.querySelector(s).getBoundingClientRect();
+      return { bar: r('.mb-search input'), h: r('#mb-h-recent'), body: r('.mb-body') };
+    });
+    assert.ok(top.bar.height >= 48 && top.bar.width >= 260, `a big search bar (${top.bar.width}x${top.bar.height})`);
+    assert.ok(top.bar.bottom <= top.body.top && top.h.top - top.body.top < 40, 'the bar is above the page, Recently played opens it');
+    assert.equal(await page.locator('.mb-grid .mb-tile').count(), 6);
+    assert.match(await page.locator('.mb-body').innerText(), /^Recently played[\s\S]*Songs[\s\S]*Your playlists\s*Liked Songs/);
+    await page.waitForTimeout(150);
+    await shot(page, 'home');
+
+    // A recently played song plays now, in the playlist it was played from, in the rooms picked.
+    await tap('.mb-song[data-bplay="0"]');
+    await page.waitForFunction(() => /Playing in Kitchen/.test(document.querySelector('.mb-toast')?.textContent || ''));
+    assert.deepEqual(t.plays.at(-1), { context_uri: 'spotify:playlist:PlSunday001', offset_uri: 'spotify:track:TrHarbor002', rooms: ['kitchen'] });
+
+    // Tap the bar on Home: search opens over Home, nothing searched yet.
+    await tap('#mb-q');
+    await page.waitForSelector('.mb-body[data-view="search"]');
+    assert.ok(await page.locator('[data-bback]').isVisible(), 'Back returns to Home');
+    assert.match(await page.locator('.mb-body').innerText(), /Search for songs, artists/);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'mb-q');
+
+    // Live results as you type, debounced (not one search per letter); the keyboard stays.
+    const before = searches();
+    await page.locator('#mb-q').pressSequentially('lantern', { delay: 40 });
+    await page.waitForSelector('.mb-topres');
+    assert.ok(searches() - before <= 2, `debounced: ${searches() - before} searches for 7 letters`);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'mb-q', 'results painted without taking the field away');
+    assert.ok(await page.locator('[data-bclear]').isVisible());
+    await page.waitForTimeout(150);
+    await shot(page, 'search-live');
+
+    // Enter keeps it as a recent search (this person's, on this device); Clear shows the recents.
+    await page.locator('#mb-q').press('Enter');
+    await page.waitForFunction(() => localStorage.getItem('casa.music.searches.devon') === '["lantern"]');
+    await tap('#mb-q');
+    await page.locator('#mb-q').fill('glass');
+    await page.waitForFunction(() => /Glass Sky/.test(document.querySelector('.mb-topres')?.textContent || ''));
+    await tap('.mb-card[data-bgo="album:AlGlassSky1"]');
+    await page.waitForSelector('.mb-num');
+    await tap('[data-bback]');
+    await page.waitForSelector('.mb-topres');
+    await tap('[data-bclear]');
+    await page.waitForSelector('.mb-recents');
+    assert.equal(await page.locator('#mb-q').inputValue(), '');
+    assert.deepEqual(await page.locator('.mb-rq').allInnerTexts(), ['glass', 'lantern'], 'opening a result keeps the search too, newest first');
+    await page.waitForTimeout(100);
+    await shot(page, 'recents');
+    await tap('.mb-rq[data-brq="1"]');
+    await page.waitForFunction(() => /The Paper Lanterns/.test(document.querySelector('.mb-topres')?.textContent || ''));
+    assert.equal(await page.locator('#mb-q').inputValue(), 'lantern');
+    await tap('[data-bclear]');
+    await page.waitForSelector('.mb-recents');
+    await tap('[data-brdel="0"]');
+    assert.deepEqual(await page.locator('.mb-rq').allInnerTexts(), ['glass']);
+    await tap('[data-brclear]');
+    await page.waitForFunction(() => !document.querySelector('.mb-recents') && !localStorage.getItem('casa.music.searches.devon'));
+
+    // Back to Home: the bar is empty again. The bar also works from a detail page and Library.
+    await tap('[data-bback]');
+    await page.waitForSelector('.mb-body[data-view="home"] .mb-grid');
+    assert.equal(await page.locator('#mb-q').inputValue(), '');
+    await tap('[data-btab="library"]');
+    await page.waitForSelector('[data-bgo="liked:"]');
+    await tap('[data-bgo="playlist:PlSunday001"]');
+    await page.waitForSelector('.mb-sheet .mb-track');
+    assert.ok(await page.locator('#mb-q').isVisible(), 'the bar is on detail pages too');
+    await tap('#mb-q');
+    await page.locator('#mb-q').fill('mara');
+    await page.waitForFunction(() => /Mara Vale/.test(document.querySelector('.mb-topres')?.textContent || ''));
+    await tap('[data-bback]');
+    await page.waitForSelector('.mb-hero');
+    assert.match(await page.locator('.mb-hero').innerText(), /Sunday Kitchen/);
+    assert.doesNotMatch(await page.locator('.mb-sheet').innerText(), DEVICE_WORDS);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    t.srv.close();
+  }
+});
+
+test('Change music: without the recently-played permission Home shows Re-link, then Your playlists and Liked Songs big (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+  const browser = await pw.chromium.launch();
+  const t = await boot({ missing: { devon: ['user-read-recently-played'] } });
+  try {
+    const { page, errors } = await phone(browser, t);
+    await page.locator('[data-change]').first().tap();
+    await page.waitForSelector('.mb-hot [data-brelink]');
+    await page.waitForSelector('.mb-shelf .mb-grid .mb-tile img');
+    const txt = await page.locator('.mb-body').innerText();
+    assert.match(txt, /^Recently played\s*Re-link Spotify to enable what you played recently[\s\S]*Your playlists\s*Liked Songs[\s\S]*Sunday Kitchen/);
+    assert.ok(!t.sp.calls.some((c) => c.key === 'GET /me/player/recently-played'));
+    await page.waitForTimeout(150);
+    await shot(page, 'relink-home');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

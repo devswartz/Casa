@@ -116,8 +116,10 @@ export const SPA = (() => {
   const plOwn = { id: 'PlSunday001', uri: 'spotify:playlist:PlSunday001', name: 'Sunday Kitchen', description: 'Slow songs for <i>slow</i> mornings', images: img('plSun'), owner: { id: 'devon_sp', display_name: 'Devon' }, items: { total: 3 } };
   const plRoad = { id: 'PlRoadTrip1', uri: 'spotify:playlist:PlRoadTrip1', name: 'Road Trip', description: '', images: img('plRoad'), owner: { id: 'devon_sp', display_name: 'Devon' }, items: { total: 2 } };
   const plOther = { id: 'PlOthers001', uri: 'spotify:playlist:PlOthers001', name: 'Indie Mix', description: 'Fresh picks', images: img('plOth'), owner: { id: 'someone', display_name: 'Someone Else' }, items: { total: 40 } };
+  // A Spotify-made playlist Devon played but does not follow (looked up by id).
+  const plSpotify = { id: 'PlSpotify01', uri: 'spotify:playlist:PlSpotify01', name: 'Daily Calm', description: '', images: img('plCalm'), owner: { id: 'spotify', display_name: 'Spotify' }, items: { total: 60 } };
   const plVida = { id: 'PlVidaYoga1', uri: 'spotify:playlist:PlVidaYoga1', name: 'Yoga Flow', description: '', images: img('plYoga'), owner: { id: 'vida_sp', display_name: 'Vida' }, items: { total: 1 } };
-  return { lanterns, mara, tides, harbor, glass, wave, T, simple, plOwn, plRoad, plOther, plVida };
+  return { lanterns, mara, tides, harbor, glass, wave, T, simple, plOwn, plRoad, plOther, plVida, plSpotify };
 })();
 
 /**
@@ -127,7 +129,7 @@ export const SPA = (() => {
  * in (from dist) so instanceof holds.
  */
 export function fakeBrowseSpotify(SpotifyError, { missing = {}, fail = {}, linked = { devon: true, vida: true }, configured = true } = {}) {
-  const { T, simple, harbor, glass, wave, lanterns, mara, tides, plOwn, plRoad, plOther, plVida } = SPA;
+  const { T, simple, harbor, glass, wave, lanterns, mara, tides, plOwn, plRoad, plOther, plVida, plSpotify } = SPA;
   const calls = [];
   const per = {
     devon: {
@@ -142,6 +144,10 @@ export function fakeBrowseSpotify(SpotifyError, { missing = {}, fail = {}, linke
         { track: T.wave1, context: { uri: tides.uri, type: 'artist' } },
         { track: T.harbor3, context: { uri: plOther.uri, type: 'playlist' } },
         { track: T.glass1, context: null },
+        { track: T.harbor4, context: { uri: plSpotify.uri, type: 'playlist' } },
+        { track: T.harbor2, context: { uri: 'spotify:playlist:PlGone00001', type: 'playlist' } },
+        { track: T.glass3, context: { uri: 'spotify:user:devon_sp:collection', type: 'collection' } },
+        { track: T.wave1, context: null },
       ] }),
       'GET /me/player/queue': () => ({ currently_playing: T.harbor1, queue: [T.harbor2, T.harbor3, T.glass2] }),
     },
@@ -170,6 +176,7 @@ export function fakeBrowseSpotify(SpotifyError, { missing = {}, fail = {}, linke
     'GET /albums/AlHarbor001': () => ({ ...harbor, tracks: { items: [T.harbor1, T.harbor2, T.harbor3, T.harbor4].map(simple), total: 4 } }),
     'GET /albums/AlGlassSky1': () => ({ ...glass, tracks: { items: [T.glass1, T.glass2, T.glass3].map(simple), total: 3 } }),
     'GET /playlists/PlSunday001': () => ({ ...plOwn, items: { items: [T.harbor1, T.glass2, T.wave1].map((t) => ({ added_at: '2026-11-01T00:00:00Z', item: t })), total: 3 } }),
+    'GET /playlists/PlSpotify01': () => plSpotify,
     'GET /playlists/PlOthers001': () => ({ ...plOther, items: { total: 40 } }),
     'GET /playlists/PlOthers001/items': () => { throw new SpotifyError(403, 'spotify_refused', 'Spotify refused (HTTP 403: Forbidden)'); },
     'GET /artists/ArLantern01': () => lanterns,

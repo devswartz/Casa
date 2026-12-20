@@ -11,6 +11,7 @@ import { fakeBrowseSpotify, SPA } from './music-fixtures.mjs';
 import {
   homeHtml, libraryHtml, searchHtml, albumHtml, playlistHtml, artistHtml, likedHtml, queueHtml, menuHtml,
   failHtml, roomsHtml, miniHtml, playBody, tracksOf, skel,
+  searchBarHtml, recentSearchesHtml, rememberSearch, recentsKey, RECENT_MAX,
 } from '../web/assets/music-browse.js';
 
 const DEVICE_WORDS = /echo|\bdot\b|alexa|spotify connect|device|speaker group/i;
@@ -48,9 +49,24 @@ test('home: recently played as albums/playlists/artists (once each), your playli
   const sh = Object.fromEntries(r.body.shelves.map((s) => [s.id, s]));
   assert.deepEqual(Object.keys(sh), ['recent', 'playlists', 'albums', 'artists']);
   assert.deepEqual(sh.recent.items.map((c) => `${c.kind}:${c.name}`),
-    ['playlist:Sunday Kitchen', 'album:Glass Sky', 'artist:Tide Runners', 'playlist:Indie Mix'],
-    'own playlists by context, the artist context, then albums; each once; songs from Glass Sky without a context fold into it');
+    ['playlist:Sunday Kitchen', 'album:Glass Sky', 'artist:Tide Runners', 'playlist:Indie Mix', 'playlist:Daily Calm', 'liked:Liked Songs', 'album:Harbor Lights', 'album:Low Tide'],
+    'played-from contexts first, newest first, each once (Sunday Kitchen twice = once); a playlist not followed is looked up; Liked Songs is a card; '
+    + 'songs played with no context, or from a playlist Spotify will not describe, fold into their album after them');
   assert.ok(sh.recent.items[2].image, 'the artist gets its picture from the followed list');
+  assert.equal(sh.recent.items[4].subtitle, 'By Spotify · 60 songs');
+  const looked = a.sp.calls.filter((c) => /^GET \/playlists\//.test(c.key)).map((c) => c.key).sort();
+  assert.deepEqual(looked, ['GET /playlists/PlGone00001', 'GET /playlists/PlSpotify01'], 'only playlists the person does not follow are looked up');
+  // The songs themselves, once each, each with the context a tap plays it in.
+  assert.deepEqual(r.body.recent_tracks.items.map((t) => [t.name, t.context]), [
+    ['Salt in the Rigging', 'spotify:playlist:PlSunday001'],
+    ['Harbor Lights', 'spotify:playlist:PlSunday001'],
+    ['Paper Moons', 'spotify:album:AlGlassSky1'],
+    ['Low Tide', 'spotify:album:AlWaveSgl01'],
+    ['Lighthouse Keeper', 'spotify:playlist:PlOthers001'],
+    ['Glass Sky', 'spotify:album:AlGlassSky1'],
+    ['Last Ferry Home', 'spotify:playlist:PlSpotify01'],
+    ['Slow Comet', 'spotify:album:AlGlassSky1'],
+  ], 'an artist or Liked Songs context plays in the song’s album (Spotify cannot start those at a song)');
   assert.deepEqual(sh.playlists.items.map((c) => c.name), ['Sunday Kitchen', 'Road Trip', 'Indie Mix']);
   assert.equal(sh.playlists.items[0].subtitle, 'By Devon · 3 songs');
   assert.deepEqual(sh.albums.items.map((c) => c.subtitle), ['2023 · The Paper Lanterns', '2025 · Mara Vale']);
@@ -85,9 +101,84 @@ test('a missing permission is a Re-link prompt for just that part; the rest stil
   assert.equal(sh.playlists.items.length, 3);
   assert.ok(!a.sp.calls.some((c) => c.key === 'GET /me/following'), 'casa does not ask Spotify for what the link cannot see');
   assert.deepEqual(r.body.missing_scopes.sort(), ['user-follow-read', 'user-read-recently-played']);
+  assert.equal(r.body.recent_tracks.error, 'relink_needed');
   const html = homeHtml(r.body);
   assert.match(html, /data-brelink/);
   assert.match(html, /Re-link Spotify/);
+  assert.equal(html.match(/data-brelink/g).length, 2, 'one prompt for Recently played (songs share it), one for Your artists');
+  // Without Recently played, Your playlists and Liked Songs take the big grid, Liked first.
+  const pl = html.slice(html.indexOf('<h3>Your playlists</h3>'));
+  assert.match(pl, /^<h3>Your playlists<\/h3><div class="mb-grid"><button type="button" class="mb-tile" data-bgo="liked:">/);
+  assert.match(pl, /Playlist · 128 songs/);
+  assert.match(pl, /data-bgo="playlist:PlSunday001"/);
+  assert.ok(html.indexOf('Recently played') < html.indexOf('Your playlists'));
+});
+
+test('home html: Recently played leads, big tiles then a row of songs that play now; Your playlists with Liked Songs first', async () => {
+  const a = await app();
+  const d = (await a.call('GET', `${B}/home`)).body;
+  const html = homeHtml(d);
+  assert.ok(html.startsWith('<section class="mb-hot"'), 'Recently played is the first thing on Home');
+  assert.match(html, /<h2 class="mb-big" id="mb-h-recent">Recently played<\/h2><div class="mb-grid">/);
+  const grid = html.slice(html.indexOf('mb-grid'), html.indexOf('mb-songs'));
+  assert.equal((grid.match(/class="mb-tile/g) || []).length, 6, 'at most six big tiles');
+  assert.match(grid, /data-bgo="liked:"/);
+  const songs = html.slice(html.indexOf('mb-songs'), html.indexOf('Your playlists'));
+  assert.equal((songs.match(/class="mb-song"/g) || []).length, 8);
+  assert.match(songs, /data-bplay="0" aria-label="Play Salt in the Rigging by The Paper Lanterns"/);
+  const pl = html.slice(html.indexOf('<h3>Your playlists</h3>'));
+  assert.match(pl, /^<h3>Your playlists<\/h3><div class="mb-row"><button type="button" class="mb-card" data-bgo="liked:">/);
+  assert.ok(html.indexOf('Your playlists') < html.indexOf('Your albums'));
+  // A tap plays the song now, where it was played from; the ... menu can find it too.
+  assert.deepEqual(playBody('home', d, 0), { context_uri: 'spotify:playlist:PlSunday001', offset_uri: 'spotify:track:TrHarbor002' });
+  assert.deepEqual(playBody('home', d, 3), { context_uri: 'spotify:album:AlWaveSgl01', offset_uri: 'spotify:track:TrLowTide01' });
+  assert.deepEqual(playBody('home', { recent_tracks: { items: [{ uri: 'spotify:track:x', context: null }] } }, 0), { uris: ['spotify:track:x'] });
+  assert.equal(tracksOf('home', d).length, 8);
+  assert.deepEqual(tracksOf('home', { recent_tracks: { error: 'relink_needed' } }), []);
+  // Vida: nothing played yet says so, and her own playlists show as the grid.
+  const v = homeHtml((await a.call('GET', `${B}/home`, undefined, 'vida')).body);
+  assert.match(v, /Nothing played recently on this Spotify account/);
+  assert.match(v, /Yoga Flow/);
+  assert.doesNotMatch(v, /mb-songs/);
+});
+
+test('home: a refused recently-played says why (visible), playlists and Liked Songs still show', async () => {
+  const a = await app({ fail: { 'GET /me/player/recently-played': [429, 'rate_limited', 'Spotify is busy: try again in 30 s.'] } });
+  const d = (await a.call('GET', `${B}/home`)).body;
+  assert.equal(d.shelves[0].error, 'rate_limited');
+  assert.equal(d.recent_tracks.error, 'rate_limited');
+  const html = homeHtml(d);
+  assert.equal((html.match(/Spotify is busy/g) || []).length, 1, 'said once, not once per part');
+  assert.match(html, /role="alert"/);
+  assert.match(html, /data-bgo="liked:"/);
+  assert.match(html, /Sunday Kitchen/);
+});
+
+test('search bar and recent searches: per person, newest first, once each, capped, escaped, clearable', () => {
+  assert.match(searchBarHtml(''), /id="mb-q"[^>]*type="search"/);
+  assert.match(searchBarHtml(''), /data-bclear aria-label="Clear search" hidden>/);
+  assert.doesNotMatch(searchBarHtml('glass'), /hidden>/);
+  assert.match(searchBarHtml('"><x'), /value="&quot;&gt;&lt;x"/);
+  let r = [];
+  for (const q of ['lantern', 'glass sky', '  Lantern ', '', 'mara']) r = rememberSearch(r, q);
+  assert.deepEqual(r, ['mara', 'Lantern', 'glass sky']);
+  for (let i = 0; i < 20; i++) r = rememberSearch(r, `q${i}`);
+  assert.equal(r.length, RECENT_MAX);
+  assert.equal(r[0], 'q19');
+  assert.deepEqual(rememberSearch(null, ''), [], 'a broken store is no recents');
+  assert.deepEqual(rememberSearch(['ok', 3, null], ''), ['ok']);
+  assert.equal(recentsKey('devon'), 'casa.music.searches.devon');
+  assert.notEqual(recentsKey('devon'), recentsKey('vida'));
+  assert.equal(recentsKey(null), null, 'no person known: nothing is kept');
+  const h = recentSearchesHtml(['<b>x', 'mara']);
+  assert.match(h, /Recent searches/);
+  assert.match(h, /data-brclear/);
+  assert.match(h, /data-brq="1"/);
+  assert.match(h, /data-brdel="0" aria-label="Remove &lt;b&gt;x"/);
+  assert.doesNotMatch(h, /<b>x/);
+  assert.match(recentSearchesHtml([]), /Search for songs, artists/);
+  assert.match(searchHtml(null, { q: '', recent: ['mara'] }), /Recent searches/);
+  assert.doesNotMatch(searchHtml(null, { q: '  ', recent: ['mara'] }), /data-btype/, 'no type chips until there is a query');
 });
 
 test('a part Spotify refuses shows its reason, never an empty shelf; a 403 about scope asks to re-link', async () => {

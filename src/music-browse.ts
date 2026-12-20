@@ -1,7 +1,7 @@
 /**
  * Music → Change music, browsed like the Spotify app (docs/music-browse.md).
  *
- *   GET  /api/v1/music/browse/home            shelves: Recently played, Your playlists, Liked Songs, Your albums, Your artists
+ *   GET  /api/v1/music/browse/home            shelves: Recently played, Your playlists, Your albums, Your artists; recently played songs; Liked Songs count
  *   GET  /api/v1/music/browse/library         playlists, Liked Songs (count), saved albums, followed artists
  *   GET  /api/v1/music/browse/liked           Liked Songs (newest 50)
  *   GET  /api/v1/music/browse/search?q=&type= top result, songs, artists, albums, playlists
@@ -50,6 +50,9 @@ export interface Fail { error: string; reason: string; scope?: string }
 const SCOPE_OF = { recent: 'user-read-recently-played', library: 'user-library-read', follow: 'user-follow-read' } as const;
 const WHAT = { recent: 'what you played recently', library: 'your Liked Songs and saved albums', follow: 'the artists you follow' } as const;
 const MAX_TRACKS = 200;
+/** At most this many playlists from Recently played are looked up (ones the person does not follow). */
+const RECENT_LOOKUPS = 6;
+const LIKED: Card = { kind: 'liked', uri: 'liked', id: '', name: 'Liked Songs', subtitle: 'Playlist', image: null };
 
 /** The smallest image at least `min` px wide, else the biggest there is. */
 export function imageOf(images: unknown, min = 160): string | null {
@@ -164,34 +167,71 @@ export class MusicBrowse {
   }
 
   /**
-   * Recently played, as Spotify's app shows it: the album, playlist or artist
-   * each song was played from, newest first, each once. A playlist not among
-   * the person's own is shown as the song's album instead (no extra lookups).
+   * Recently played, as Spotify's app shows it, from ONE call to
+   * /me/player/recently-played:
+   *  - `cards`: the album, playlist or artist each song was played from,
+   *    newest first, each once. Playlist and album contexts come first; a song
+   *    played with no context (a list of songs) folds into its album after them.
+   *    A playlist the person does not follow is looked up (a few at most); if
+   *    Spotify will not say, the song's album stands in. Liked Songs is a card.
+   *  - `tracks`: the songs themselves, newest first, each once, each with the
+   *    context a tap plays it in (its playlist or album; an artist or Liked
+   *    Songs context plays in the song's album, since Spotify cannot start
+   *    those at a given song).
    */
-  private recentPart(user: string, playlists: Part<Card>): Promise<Part<Card>> {
-    return this.part(user, 'recent', async () => {
-      const d = await this.sp.call(user, 'GET', '/me/player/recently-played?limit=50');
+  private recentPart(user: string, playlists: Part<Card>): Promise<{ cards: Part<Card>; tracks: Part<Track & { context: string | null }> }> {
+    const m = this.missing(user, 'recent');
+    if (m) return Promise.resolve({ cards: m, tracks: m });
+    return (async () => {
+      let d: any;
+      try { d = await this.sp.call(user, 'GET', '/me/player/recently-played?limit=50'); } catch (e) { const f = this.fail(e, 'recent'); return { cards: f, tracks: f }; }
       const own = new Map(('items' in playlists ? playlists.items : []).map((p) => [p.uri, p]));
+      const rows = ((d?.items ?? []) as any[]).filter((x) => typeof x?.track?.uri === 'string');
+      // Playlists not among the person's own or followed: ask Spotify for their name and art (a few, at once).
+      const ask = [...new Set(rows.map((x) => x.context?.uri as string | undefined).filter((u): u is string => !!u && u.startsWith('spotify:playlist:') && !own.has(u)))].slice(0, RECENT_LOOKUPS);
+      const looked = new Map<string, Card | null>(await Promise.all(ask.map(async (u) => {
+        const id = u.split(':')[2] ?? '';
+        if (!ID.test(id)) return [u, null] as [string, Card | null];
+        try { return [u, slimPlaylist(await this.sp.call(user, 'GET', `/playlists/${id}?fields=id,uri,name,images,owner(display_name),items(total),tracks(total)`))] as [string, Card | null]; }
+        catch (e) { this.fail(e); return [u, null] as [string, Card | null]; }
+      })));
       const seen = new Set<string>();
-      const items: Card[] = [];
-      for (const x of (d?.items ?? []) as any[]) {
-        const t = x?.track;
-        if (!t?.uri) continue;
-        const ctx = x.context?.uri as string | undefined;
+      const first: Card[] = [];
+      const later: Card[] = [];
+      const seenT = new Set<string>();
+      const tracks: (Track & { context: string | null })[] = [];
+      for (const x of rows) {
+        const t = x.track;
+        const ctx = typeof x.context?.uri === 'string' ? x.context.uri as string : null;
         let c: Card | null = null;
+        let real = Boolean(ctx);
         if (ctx && own.has(ctx)) c = own.get(ctx)!;
+        else if (ctx && looked.get(ctx)) c = looked.get(ctx)!;
+        else if (ctx?.startsWith('spotify:album:')) c = slimAlbum(t.album);
         else if (ctx?.startsWith('spotify:artist:')) c = slimArtist((t.artists ?? []).find((a: any) => a?.uri === ctx) ?? null);
-        if (!c) c = slimAlbum(t.album);
-        if (c && !seen.has(c.uri)) { seen.add(c.uri); items.push(c); }
+        else if (ctx && /^spotify:user:[^:]+:collection$/.test(ctx)) c = { ...LIKED };
+        if (!c) { c = slimAlbum(t.album); real = false; }
+        if (c && !seen.has(c.uri)) { seen.add(c.uri); (real ? first : later).push(c); }
+        const s = slimTrack(t);
+        if (s && !seenT.has(s.uri)) {
+          seenT.add(s.uri);
+          const play = ctx && (ctx.startsWith('spotify:playlist:') || ctx.startsWith('spotify:album:')) ? ctx : s.album?.uri ?? null;
+          tracks.push({ ...s, context: play });
+        }
       }
-      return { items: items.slice(0, 20), reason: items.length ? null : 'Nothing played recently on this Spotify account.' };
-    });
+      const cards = [...first, ...later].slice(0, 12);
+      const none = 'Nothing played recently on this Spotify account.';
+      return {
+        cards: { items: cards, reason: cards.length ? null : none },
+        tracks: { items: tracks.slice(0, 20), reason: tracks.length ? null : none },
+      };
+    })();
   }
 
   async home(user: string) {
     this.need(user);
     const playlists = await this.playlistsPart(user);
-    const [recent, liked, albums, artists] = await Promise.all([this.recentPart(user, playlists), this.likedCount(user), this.albumsPart(user), this.artistsPart(user)]);
+    const [{ cards: recent, tracks: recentTracks }, liked, albums, artists] = await Promise.all([this.recentPart(user, playlists), this.likedCount(user), this.albumsPart(user), this.artistsPart(user)]);
     // Recently played names an artist without a picture; the followed list has it.
     if ('items' in recent && 'items' in artists) {
       const pic = new Map(artists.items.map((a) => [a.uri, a.image]));
@@ -205,6 +245,7 @@ export class MusicBrowse {
         shelf('albums', 'Your albums', albums),
         shelf('artists', 'Your artists', artists),
       ],
+      recent_tracks: recentTracks,
       liked,
       missing_scopes: this.sp.status(user).missing_scopes ?? [],
       note: 'Spotify no longer gives apps like casa its new releases or editorial playlists, so Home shows your own music.',
