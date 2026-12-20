@@ -1,28 +1,31 @@
 /*
- * Media -> Music (#music): music by ROOM, FLOOR and GROUP, Sonos-like.
- * Design: docs/music-rooms.md. Server: src/music-routes.ts (zones, via Home
- * Assistant's Alexa Devices) and src/spotify-routes.ts (what plays).
+ * Media -> Music (#music): one thing playing, in the ROOMS you choose.
+ * Design: docs/music-rooms.md. Server: src/music-rooms.ts via /api/v1/music
+ * (rooms, floors, now playing) and src/spotify-routes.ts (search, playlists,
+ * recent, liked, link).
  *
- *   #music   the chosen zone (now playing, controls, volume, each member's
- *            volume), Rooms by floor, Alexa groups, search, your playlists
+ *   Now playing   this person's Spotify, wherever it plays (started here, on a
+ *                 phone, by voice): art, title, seek, shuffle/prev/play/next/
+ *                 repeat, and Change music (search, playlists, recent, liked).
+ *   Where         rooms by floor as big toggles, each with its own volume;
+ *                 Everywhere / floor chips, All off, and one volume for all.
+ *                 Turning a room on joins the music; "Only here" moves it.
  *
- * Tap a room or group, then a playlist or song: it plays there, exactly,
- * through Spotify Connect (a group plays in Alexa's own sync). Each person
- * links THEIR OWN Spotify (Devon and Vida separately); nothing is shared.
+ * Rooms and floors only: the page never names a speaker, group or Spotify
+ * device (the server never sends one). Each person links THEIR OWN Spotify.
  *
- * FAILS VISIBLY: Home Assistant unreachable, group members unknown, Spotify
- * not set up / not linked / not Premium / unreachable, a zone Spotify does not
- * list: each shows casa's plain reason where the list or control would be. A
- * zone Spotify does not list is woken through Alexa first when it can be
- * (server side, up to ~15 s), else may "play by search" (HA asks Alexa by name; not
- * exact), only when ticked, and labelled so.
+ * FAILS VISIBLY: Spotify not set up / not linked / not answering, Home
+ * Assistant unreachable, a room that cannot play: each shows casa's plain
+ * reason where the control would be.
  *
- * The *Html helpers are pure (no DOM, no fetch) so test/spotify.test.mjs runs them in Node.
+ * The *Html helpers are pure (no DOM, no fetch) so tests run them in Node.
  */
-import { esc } from './parts.js?v=116';
-import { svg } from './icons.js?v=116';
+import { esc } from './parts.js?v=117';
+import { svg } from './icons.js?v=117';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
+export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
+const POLL_MS = 3000;
 
 /** A casa error body → its plain reason. */
 export function reasonOf(data, status) {
@@ -38,14 +41,20 @@ export const fmtTime = (ms) => {
 };
 
 const note = (text, bad = true) => `<p class="mu-note${bad ? ' bad' : ''}" role="${bad ? 'alert' : 'status'}">${esc(text)}</p>`;
-const cover = (url, glyph = 'music_note') => `<span class="mu-art">${url ? `<img loading="lazy" decoding="async" alt="" src="${esc(url)}">` : svg(glyph)}</span>`;
+const cover = (url, glyph = 'music_note', cls = '') => `<span class="mu-art${cls ? ` ${cls}` : ''}">${url ? `<img loading="lazy" decoding="async" alt="" src="${esc(url)}">` : svg(glyph)}</span>`;
+/** Shuffle and repeat are not in the shared glyph table: drawn here, same currentColor rules. */
+const GLYPH = {
+  shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h4v4M4 20 20 4M20 16v4h-4M15 15l5 5M4 4l5 5"/></svg>',
+  repeat: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>',
+  volume: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 8.5a5 5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+};
 
 /** The link card: not set up, not linked, or linked (with who and whether Premium). */
 export function accountHtml(st) {
   if (!st) return '';
   if (!st.configured) return `<div class="mu-card">${note(st.reason || 'Spotify is not set up on this casa yet.')}</div>`;
   if (!st.linked) {
-    return `<div class="mu-card"><p>${esc(st.reason || 'Your Spotify is not linked yet.')} Link your own Spotify account to play it on the Echo Dots.</p>
+    return `<div class="mu-card"><p>${esc(st.reason || 'Your Spotify is not linked yet.')} Link your own Spotify account to play it in your rooms.</p>
       <button type="button" class="mu-btn" data-link>${svg('music_note')}<span>Link Spotify</span></button></div>`;
   }
   const a = st.account || {};
@@ -54,113 +63,132 @@ export function accountHtml(st) {
     ${st.reason ? note(st.reason) : ''}</div>`;
 }
 
-/* ------------------------------------------------------------------ rooms */
+/* ------------------------------------------------------------------ now playing */
 
-const pct = (v) => (typeof v === 'number' ? Math.round(v) : null);
-
-/** What a zone is doing, in a few words. */
-export function zoneLine(z) {
-  if (z.state === 'unavailable') return 'Unavailable in Home Assistant';
-  if (z.title && (z.state === 'playing' || z.state === 'paused')) return `${z.state === 'paused' ? 'Paused · ' : ''}${z.title}${z.artist ? ` · ${z.artist}` : ''}`;
-  return z.state === 'playing' ? 'Playing' : z.state === 'paused' ? 'Paused' : 'Nothing playing';
+/** Where the Change music sheet plays: the rooms on now, else the picked ones. */
+export function targetOf(st, pick) {
+  const on = st?.now?.rooms || [];
+  return on.length ? on : [...(pick || [])];
 }
 
-const slider = (z, attr = 'data-zvol') => (pct(z.volume) === null
-  ? '<span class="mu-dim">no volume</span>'
-  : `<label class="mu-vol mu-zvol"><input type="range" min="0" max="100" step="1" value="${pct(z.volume)}" ${attr}="${esc(z.id)}" aria-label="${esc(z.name)} volume"><output>${pct(z.volume)}</output></label>`);
-
-/** One room or group row: tap to make it where music plays; play/pause and volume right here. */
-export function zoneRow(z, sel, Z) {
-  const on = sel === z.id;
-  const pp = z.state === 'playing' || z.state === 'paused'
-    ? `<button type="button" class="mu-zpp" data-zcmd="${z.state === 'playing' ? 'pause' : 'resume'}" data-z="${esc(z.id)}" aria-label="${z.state === 'playing' ? 'Pause' : 'Play'} ${esc(z.name)}">${svg(z.state === 'playing' ? 'pause' : 'play_arrow')}</button>` : '';
-  const members = z.kind === 'group'
-    ? (z.members ? z.members.map((m) => Z?.byId?.get(m)?.name || m).join(', ') : 'members unknown')
-    : '';
-  return `<div class="mu-zone${on ? ' on' : ''}${z.playing ? ' playing' : ''}">
-    <button type="button" class="mu-zsel" data-zone="${esc(z.id)}" aria-pressed="${on}">
-      ${svg(z.kind === 'group' ? 'group' : 'speaker')}<span><b>${esc(z.name)}</b><em>${esc(zoneLine(z))}</em>${members ? `<em class="mu-mem">${esc(members)}</em>` : ''}${z.spotify_id ? '' : z.can_wake ? '<em class="mu-nosp">Wakes when played</em>' : '<em class="mu-nosp">Not on Spotify</em>'}</span></button>
-    ${pp}${slider(z)}</div>`;
-}
-
-/** Index the GET /zones answer: byId over rooms and groups. */
-export function indexZones(Z) {
-  if (!Z || Z.error) return Z;
-  const byId = new Map([...(Z.rooms || []), ...(Z.groups || [])].map((z) => [z.id, z]));
-  return { ...Z, byId };
+/** Room ids in words, as the server says them: "Everywhere", a floor, or names. */
+export function labelOf(st, ids) {
+  if (!st || !ids.length) return '';
+  const set = new Set(ids);
+  const same = (l) => l.length === set.size && l.every((x) => set.has(x));
+  const chip = (st.chips || []).find((c) => same(c.rooms));
+  if (chip) return chip.name;
+  const names = ids.map((id) => st.rooms.find((r) => r.id === id)?.name || id);
+  if (names.length === 1) return names[0];
+  if (names.length > 3) return `${names[0]} and ${names.length - 1} more rooms`;
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 }
 
 /**
- * The Rooms list, grouped by floor, then the Alexa groups. `Z` is GET /zones
- * (indexed), or { error }. `showHidden` lists hidden zones too.
+ * The Now Playing card. `st` is GET /state (or null while loading); `pick` the
+ * rooms chosen while nothing plays; `progress` the interpolated position.
  */
-export function zonesHtml(Z, sel, showHidden = false) {
-  if (!Z) return `<p class="mu-dim">Finding the rooms…</p>`;
-  if (Z.error) return note(Z.error);
-  const vis = (z) => showHidden || !z.hidden;
-  const notes = [Z.spotify?.reason ? note(`Spotify: ${Z.spotify.reason}`) : '', Z.members_reason ? note(Z.members_reason) : ''].join('');
-  const placed = new Set();
-  const floors = (Z.floors || []).map((f) => {
-    const rooms = f.rooms.map((id) => Z.byId.get(id)).filter((z) => z && vis(z));
-    rooms.forEach((z) => placed.add(z.id));
-    const g = f.group ? Z.byId.get(f.group) : null;
-    const head = g
-      ? `<button type="button" class="mu-btn ghost mu-floorplay" data-zone="${esc(g.id)}">Whole floor: ${esc(g.name)}</button>`
-      : '';
-    return `<div class="mu-floor"><div class="mu-fhd"><h4>${esc(f.name)}</h4>${head}</div>
-      ${f.reason && !g ? `<p class="mu-dim mu-fwhy">${esc(f.reason)}</p>` : ''}
-      ${rooms.length ? rooms.map((z) => zoneRow(z, sel, Z)).join('') : '<p class="mu-dim">Every room here is hidden.</p>'}</div>`;
+export function nowHtml(st, pick = [], progress = null) {
+  if (!st) return `<div class="mu-card mu-now"><p class="mu-dim">Asking Spotify what's playing…</p></div>`;
+  const sp = st.spotify || {};
+  if (!sp.configured || !sp.linked) return accountHtml(sp);
+  const n = st.now;
+  if (!n) {
+    const where = labelOf(st, [...pick]);
+    return `<div class="mu-card mu-now mu-idle">
+      <div class="mu-np">${cover(null, 'music_note', 'big')}<div><b>Nothing playing</b><span>${esc(st.idle_reason && st.idle_reason !== 'Nothing playing. Pick music and rooms.' ? st.idle_reason : 'Pick music and rooms.')}</span></div></div>
+      <button type="button" class="mu-btn mu-change" data-change>${svg('search')}<span>${where ? `Pick music for ${esc(where)}` : 'Pick music'}</span></button></div>`;
+  }
+  const dis = new Set(n.disallows || []);
+  const pos = typeof progress === 'number' ? progress : n.progress_ms;
+  const dur = n.duration_ms;
+  const seek = typeof dur === 'number' && dur > 0
+    ? `<div class="mu-seek"><input type="range" min="0" max="${dur}" step="1000" value="${Math.min(dur, Math.max(0, pos || 0))}" data-seek aria-label="Position"${dis.has('seeking') ? ' disabled' : ''}>
+        <div class="mu-times"><span data-pos>${fmtTime(pos || 0)}</span><span>${fmtTime(dur)}</span></div></div>` : '';
+  const rep = n.repeat === 'track' ? 'track' : n.repeat === 'context' ? 'context' : 'off';
+  return `<div class="mu-card mu-now${n.playing ? ' live' : ''}">
+    <div class="mu-np">${cover(n.art, 'music_note', 'big')}<div>
+      <b>${esc(n.title || 'Something')}</b><span>${esc([n.artist, n.album].filter(Boolean).join(' · '))}</span>
+      <em class="mu-where${n.rooms?.length ? ' on' : ''}">${n.rooms?.length ? svg('speaker') : ''}${esc(n.playing || !n.rooms?.length ? n.label : `Paused · ${n.label}`)}</em></div></div>
+    ${seek}
+    <div class="mu-ctl">
+      <button type="button" class="mu-sm${n.shuffle ? ' on' : ''}" data-shuffle="${n.shuffle ? 'off' : 'on'}" aria-label="Shuffle" aria-pressed="${n.shuffle}"${dis.has('toggling_shuffle') ? ' disabled' : ''}>${GLYPH.shuffle}</button>
+      <button type="button" data-player="previous" aria-label="Previous"${dis.has('skipping_prev') ? ' disabled' : ''}>${svg('skip_previous')}</button>
+      <button type="button" class="mu-pp" data-player="${n.playing ? 'pause' : 'resume'}" aria-label="${n.playing ? 'Pause' : 'Play'}">${svg(n.playing ? 'pause' : 'play_arrow')}</button>
+      <button type="button" data-player="next" aria-label="Next"${dis.has('skipping_next') ? ' disabled' : ''}>${svg('skip_next')}</button>
+      <button type="button" class="mu-sm${rep !== 'off' ? ' on' : ''}" data-repeat="${rep === 'off' ? 'context' : rep === 'context' ? 'track' : 'off'}" aria-label="Repeat${rep === 'track' ? ' one' : rep === 'context' ? ' all' : ''}" aria-pressed="${rep !== 'off'}">${GLYPH.repeat}${rep === 'track' ? '<i>1</i>' : ''}</button>
+    </div>
+    <button type="button" class="mu-btn ghost mu-change" data-change>${svg('search')}<span>Change music</span></button></div>`;
+}
+
+/* ------------------------------------------------------------------ where */
+
+const STATUS_LINE = { playing: 'Playing', paused: 'Paused', off: 'Off', unavailable: 'Offline' };
+
+/** One room: a big toggle, what it is doing, its own volume. */
+export function tileHtml(r, ctx) {
+  const { live, pick, busy, edit } = ctx;
+  const picked = !live && pick.has(r.id);
+  const on = r.on || picked;
+  const line = r.status === 'other'
+    ? (r.other?.title ? `Also playing: ${r.other.title}` : 'Something else is playing')
+    : r.note && r.status !== 'unavailable' ? r.note
+    : picked ? 'Will play here' : STATUS_LINE[r.status] || 'Off';
+  const dead = r.status === 'unavailable' || (!r.can_play && !r.on && r.status !== 'other');
+  const vol = typeof r.volume === 'number' ? Math.round(r.volume) : null;
+  const only = live && r.can_play && !(r.on && ctx.onCount === 1);
+  const cls = ['mu-room', on ? 'on' : '', r.status === 'other' ? 'other' : '', dead ? 'dead' : '', busy.has(r.id) ? 'busy' : '', r.hidden ? 'hid' : ''].filter(Boolean).join(' ');
+  if (edit) {
+    return `<div class="${cls}"><div class="mu-rtop"><span class="mu-rname"><b>${esc(r.name)}</b><em>${r.hidden ? 'Hidden' : 'Shown'}</em></span></div>
+      <button type="button" class="mu-btn ghost mu-hide" data-hide="${esc(r.id)}" data-to="${r.hidden ? 'show' : 'hide'}">${r.hidden ? 'Show' : 'Hide'}</button></div>`;
+  }
+  return `<div class="${cls}">
+    <button type="button" class="mu-rtop" data-room="${esc(r.id)}" aria-pressed="${on}"${dead ? ' disabled' : ''}>
+      <span class="mu-dot" aria-hidden="true">${svg(r.status === 'other' ? 'music_note' : 'speaker')}</span>
+      <span class="mu-rname"><b>${esc(r.name)}</b><em>${esc(line)}</em></span></button>
+    <div class="mu-rbot">${vol === null ? '<span class="mu-dim">No volume</span>' : `<input type="range" min="0" max="100" step="1" value="${vol}" data-rvol="${esc(r.id)}" aria-label="${esc(r.name)} volume"${dead ? ' disabled' : ''}><output>${vol}</output>`}
+    ${only ? `<button type="button" class="mu-only" data-only="${esc(r.id)}" aria-label="Play only in ${esc(r.name)}">${r.on ? 'Only' : 'Move'}</button>` : ''}</div></div>`;
+}
+
+/**
+ * The Where panel: chips, one volume for every room on, then each floor's
+ * rooms. `pick` (a Set) is the rooms chosen while nothing plays.
+ */
+export function whereHtml(st, { pick = new Set(), busy = new Set(), edit = false } = {}) {
+  if (!st) return '<p class="mu-dim">Finding the rooms…</p>';
+  const live = Boolean(st.now);
+  const on = new Set((st.rooms || []).filter((r) => r.on).map((r) => r.id));
+  const sel = live ? on : pick;
+  const reason = st.rooms_reason ? note(st.rooms_reason) : '';
+  if (!st.rooms?.length) return reason || note('casa found no rooms with a speaker in Home Assistant.');
+  const same = (l) => l.length === sel.size && l.every((x) => sel.has(x));
+  const chips = `<div class="mu-chips" role="group" aria-label="Quick rooms">
+    ${(st.chips || []).map((c) => `<button type="button" class="mu-chip${sel.size && same(c.rooms) ? ' on' : ''}" data-chip="${esc(c.id)}" aria-pressed="${sel.size > 0 && same(c.rooms)}">${esc(c.name)}</button>`).join('')}
+    ${sel.size ? `<button type="button" class="mu-chip off" data-alloff>${live ? 'All off' : 'Clear'}</button>` : ''}</div>`;
+  const onVols = (st.rooms || []).filter((r) => r.on && typeof r.volume === 'number').map((r) => r.volume);
+  const master = live && onVols.length > 1
+    ? `<label class="mu-master">${GLYPH.volume}<span>All rooms</span><input type="range" min="0" max="100" step="1" value="${Math.round(onVols.reduce((a, b) => a + b, 0) / onVols.length)}" data-master aria-label="Volume in every room playing"><output>${Math.round(onVols.reduce((a, b) => a + b, 0) / onVols.length)}</output></label>` : '';
+  const ctx = { live, pick, busy, edit, onCount: on.size };
+  const byId = new Map(st.rooms.map((r) => [r.id, r]));
+  const shown = new Set();
+  const floors = (st.floors || []).map((f) => {
+    const rooms = f.rooms.map((id) => byId.get(id)).filter(Boolean);
+    rooms.forEach((r) => shown.add(r.id));
+    return `<section class="mu-floor"><h4>${esc(f.name)}</h4><div class="mu-grid">${rooms.map((r) => tileHtml(r, ctx)).join('')}</div></section>`;
   }).join('');
-  const other = (Z.rooms || []).filter((z) => !placed.has(z.id) && vis(z) && !(Z.floors || []).some((f) => f.rooms.includes(z.id)));
-  const groups = (Z.groups || []).filter(vis);
-  const hidden = [...(Z.rooms || []), ...(Z.groups || [])].filter((z) => z.hidden).length;
-  return `${notes}${floors}
-    ${other.length ? `<div class="mu-floor"><div class="mu-fhd"><h4>${(Z.floors || []).length ? 'Other rooms' : 'Rooms'}</h4></div>${other.map((z) => zoneRow(z, sel, Z)).join('')}</div>` : ''}
-    <div class="mu-floor"><div class="mu-fhd"><h4>Groups</h4></div>
-      ${groups.length ? groups.map((z) => zoneRow(z, sel, Z)).join('') : '<p class="mu-dim">No Alexa speaker groups.</p>'}
-      <p class="mu-dim mu-group">Groups play in sync on every speaker in them. Make a new group in the Alexa app: Devices &gt; + &gt; Combine speakers &gt; Multi-room music. Casa picks it up by itself.</p></div>
-    ${hidden ? `<button type="button" class="mu-btn ghost mu-hidden" data-showhidden>${showHidden ? 'Hide the hidden ones' : `Show ${hidden} hidden`}</button>` : ''}`;
+  const hidden = st.rooms.filter((r) => !shown.has(r.id));
+  const quiet = st.via?.kind === 'group_quiet' && st.via.quiet?.length
+    ? `<p class="mu-dim mu-quiet">${esc(labelOf(st, st.via.quiet))} ${st.via.quiet.length === 1 ? 'is' : 'are'} kept silent so the music stays in sync. Asking Alexa there will answer quietly until the music stops.</p>` : '';
+  const editRows = edit && hidden.length ? `<section class="mu-floor"><h4>Hidden</h4><div class="mu-grid">${hidden.map((r) => tileHtml(r, ctx)).join('')}</div></section>` : '';
+  return `${reason}${edit ? '' : chips}${edit ? '' : master}${floors}${editRows}${quiet}
+    <button type="button" class="mu-btn ghost mu-edit" data-edit>${edit ? 'Done' : hidden.length ? `Edit rooms (${hidden.length} hidden)` : 'Edit rooms'}</button>`;
 }
 
-/**
- * The chosen zone: what plays there, transport, volume, each member's own
- * volume for a group, and why it cannot take exact Spotify items (with the
- * optional "play by search" fallback).
- */
-export function zoneCardHtml(z, Z, bySearch = false) {
-  if (!z) return `<div class="mu-card mu-now"><p class="mu-dim">Tap a room or group to play music there.</p></div>`;
-  const live = z.state === 'playing' || z.state === 'paused';
-  const ctl = live ? `<div class="mu-ctl">
-      <button type="button" data-zcmd="previous" data-z="${esc(z.id)}" aria-label="Previous">${svg('skip_previous')}</button>
-      <button type="button" class="mu-pp" data-zcmd="${z.state === 'playing' ? 'pause' : 'resume'}" data-z="${esc(z.id)}" aria-label="${z.state === 'playing' ? 'Pause' : 'Play'}">${svg(z.state === 'playing' ? 'pause' : 'play_arrow')}</button>
-      <button type="button" data-zcmd="next" data-z="${esc(z.id)}" aria-label="Next">${svg('skip_next')}</button>
-      <button type="button" data-zcmd="stop" data-z="${esc(z.id)}" aria-label="Stop">${svg('stop')}</button></div>` : '';
-  const members = z.kind === 'group' && z.members?.length
-    ? `<div class="mu-members">${z.members.map((m) => Z?.byId?.get(m)).filter(Boolean).map((m) => `<div class="mu-member"><span>${esc(m.name)}</span>${slider(m)}</div>`).join('')}</div>` : '';
-  const why = z.spotify_id ? '' : `${note(z.reason || `${z.name} is not on Spotify's speaker list.`, !z.can_wake)}
-    ${z.can_search ? `<label class="mu-bysearch"><input type="checkbox" data-bysearch${bySearch ? ' checked' : ''}> Play by search instead <span class="mu-dim">(Alexa finds the name on Spotify; not exact)</span></label>` : ''}`;
-  const dv = z.kind === 'room' ? `<div class="mu-prefs">
-      ${z.default_volume !== null && z.default_volume !== undefined
-        ? `<span class="mu-dim">Starts at ${z.default_volume}%</span><button type="button" class="mu-btn ghost" data-defvol="clear">Clear</button>`
-        : pct(z.volume) !== null ? `<button type="button" class="mu-btn ghost" data-defvol="${pct(z.volume)}">Start at ${pct(z.volume)}% each time</button>` : ''}
-      <button type="button" class="mu-btn ghost" data-hide="${z.hidden ? 'show' : 'hide'}">${z.hidden ? 'Show in list' : 'Hide from list'}</button></div>`
-    : `<div class="mu-prefs"><button type="button" class="mu-btn ghost" data-hide="${z.hidden ? 'show' : 'hide'}">${z.hidden ? 'Show in list' : 'Hide from list'}</button></div>`;
-  return `<div class="mu-card mu-now">
-    <div class="mu-np">${cover(z.art, z.kind === 'group' ? 'group' : 'speaker')}<div><em>Playing in</em><b>${esc(z.name)}</b><span>${esc(zoneLine(z))}</span></div></div>
-    ${ctl}${pct(z.volume) !== null ? `<div class="mu-zmain">${z.kind === 'group' ? '<span class="mu-dim">All</span>' : ''}${slider(z)}</div>` : ''}${members}${why}${dv}</div>`;
-}
+/* ------------------------------------------------------------------ change music */
 
-/** What Alexa is asked for in "play by search": the item's own words. */
-export function phraseOf(x) {
-  const by = (x.subtitle || '').split(' · ')[0];
-  if (x.kind === 'playlist') return `${x.name} playlist`;
-  if (x.kind === 'artist') return x.name;
-  return by ? `${x.name} by ${by}` : x.name;
-}
-
-/** One row of results or playlists. Tracks play alone; the rest play as a whole. */
+/** One row of results or a list. Tracks play alone; the rest play as a whole. */
 function itemRow(x) {
-  const play = x.kind === 'track' ? `data-track="${esc(x.uri)}"` : `data-ctx="${esc(x.uri)}"`;
+  const play = x.kind === 'track' || x.kind === 'episode' ? `data-track="${esc(x.uri)}"` : `data-ctx="${esc(x.uri)}"`;
   return `<button type="button" class="mu-item" ${play}>${cover(x.image, 'music_note')}<span><b>${esc(x.name)}</b><em>${esc(x.subtitle || '')}</em></span>${svg('play_arrow')}</button>`;
 }
 
@@ -178,15 +206,47 @@ export function playlistsHtml(p) {
   return p.playlists?.length ? `<div class="mu-list">${p.playlists.map(itemRow).join('')}</div>` : note(p.reason || 'No playlists.', false);
 }
 
-const SEL_KEY = 'casa.music.zone';
+/** Recent or Liked: GET /spotify/recent|liked ({items, reason}) or { error }. */
+export function itemsHtml(p, what) {
+  if (!p) return `<p class="mu-dim">Reading ${what}…</p>`;
+  if (p.error) return note(p.error);
+  return p.items?.length ? `<div class="mu-list">${p.items.map(itemRow).join('')}</div>` : note(p.reason || 'Nothing here.', false);
+}
+
+/**
+ * The Change music sheet: where it will play (room chips you can change), then
+ * Search / Playlists / Recent / Liked. `sh` = { tab, q, res, busy, lists, rooms:Set }.
+ */
+export function sheetHtml(st, sh) {
+  if (!sh) return '';
+  const rooms = (st?.rooms || []).filter((r) => !r.hidden && (r.can_play || r.on));
+  const picker = `<div class="mu-chips mu-to" role="group" aria-label="Play in">
+    ${rooms.map((r) => `<button type="button" class="mu-chip${sh.rooms.has(r.id) ? ' on' : ''}" data-to="${esc(r.id)}" aria-pressed="${sh.rooms.has(r.id)}">${esc(r.name)}</button>`).join('')}</div>`;
+  const label = labelOf(st, [...sh.rooms]);
+  let body = '';
+  if (sh.tab === 'search') {
+    body = `<form class="mu-search" data-search><input id="mu-q" type="search" placeholder="Songs, albums, artists, playlists" value="${esc(sh.q || '')}" autocomplete="off" enterkeyhint="search"><button type="submit" class="mu-btn" aria-label="Search">${svg('search')}</button></form>
+      ${sh.busy ? '<p class="mu-dim">Searching…</p>' : sh.res ? resultsHtml(sh.res) : '<p class="mu-dim">Search Spotify, or pick from your playlists, recent or liked songs.</p>'}`;
+  } else if (sh.tab === 'playlists') body = playlistsHtml(sh.lists.playlists);
+  else if (sh.tab === 'recent') body = itemsHtml(sh.lists.recent, 'what you played recently');
+  else body = itemsHtml(sh.lists.liked, 'your Liked Songs');
+  return `<div class="mu-sheet" role="dialog" aria-modal="true" aria-label="Change music"><div class="mu-scrim" data-close></div>
+    <div class="mu-panel">
+      <div class="mu-shd"><b>${sh.rooms.size ? `Play in ${esc(label)}` : 'Pick rooms to play in'}</b><button type="button" class="mu-x" data-close aria-label="Close">${svg('close')}</button></div>
+      ${picker}
+      ${sh.err ? note(sh.err) : ''}
+      <div class="mu-tabs" role="tablist">${TABS.map(([k, l]) => `<button type="button" role="tab" class="mu-tab${sh.tab === k ? ' on' : ''}" data-tab="${k}" aria-selected="${sh.tab === k}">${l}</button>`).join('')}</div>
+      <div class="mu-body">${body}</div></div></div>`;
+}
+
+/* ------------------------------------------------------------------ the page */
 
 export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.confirm(m) }) {
-  const store = globalThis.localStorage;
-  const S = { on: false, st: null, stErr: null, Z: null, sel: null, bySearch: false, showHidden: false, pls: null, q: '', res: null, busy: false, note: null, dragging: false };
-  try { S.sel = store?.getItem(SEL_KEY) || null; } catch { /* private mode */ }
-  let timer = null;
+  const S = { on: false, st: null, err: null, note: null, pick: new Set(), busy: new Set(), edit: false, sheet: null, at: 0, drag: 0, lists: {} };
+  let timer = null, ticker = null;
   const volTimers = new Map();
   const el = () => host();
+  void go;
 
   async function call(path, opts = {}) {
     let r;
@@ -197,127 +257,190 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     return data;
   }
   const send = (method, path, body) => call(path, { method, body: JSON.stringify(body ?? {}) });
-  const fail = (e) => ({ error: e?.message || String(e) });
-  const zone = () => (S.Z?.byId ? S.Z.byId.get(S.sel) : null) || null;
-  const zp = (id, what) => `/api/v1/music/zones/${encodeURIComponent(id)}/${what}`;
+  const M = '/api/v1/music';
 
-  /** The zone to show first: the remembered one, else the one playing, else the first on Spotify. */
-  function pickSel() {
-    if (!S.Z?.byId) return;
-    if (S.sel && S.Z.byId.has(S.sel)) return;
-    const all = [...S.Z.rooms, ...S.Z.groups];
-    S.sel = (all.find((z) => z.playing) || all.find((z) => z.spotify_id && !z.hidden) || all[0] || {}).id || null;
+  function frame() {
+    const h = el();
+    if (!h) return null;
+    if (!h.querySelector('[data-mu-main]')) h.innerHTML = '<div data-mu-main></div><div data-mu-sheet></div>';
+    return h;
   }
+
+  const progress = () => {
+    const n = S.st?.now;
+    if (!n || typeof n.progress_ms !== 'number') return null;
+    const p = n.progress_ms + (n.playing ? Date.now() - S.at : 0);
+    return typeof n.duration_ms === 'number' ? Math.min(p, n.duration_ms) : p;
+  };
 
   function paint() {
-    const h = el();
+    const h = frame();
     if (!h || !S.on) return;
-    const linked = S.st?.configured && S.st?.linked;
-    const focus = document.activeElement?.id === 'mu-q';
-    const z = zone();
-    h.innerHTML = `<div class="dhd"><h2>Music</h2><button type="button" class="mu-btn ghost mu-refresh" data-refresh aria-label="Refresh">${svg('replay')}</button></div>
+    const main = h.querySelector('[data-mu-main]');
+    const sp = S.st?.spotify;
+    const linked = sp?.configured && sp?.linked;
+    main.innerHTML = `<div class="dhd"><h2>Music</h2><button type="button" class="mu-btn ghost mu-refresh" data-refresh aria-label="Refresh">${svg('replay')}</button></div>
       ${S.note ? note(S.note.text, S.note.bad) : ''}
-      ${S.stErr ? `<div class="mu-card">${note(S.stErr)}</div>` : accountHtml(S.st)}
-      ${S.Z && !S.Z.error ? zoneCardHtml(z, S.Z, S.bySearch) : ''}
-      <h3>Rooms</h3>${zonesHtml(S.Z, S.sel, S.showHidden)}
-      ${linked ? `<h3>Search${z ? ` <span class="mu-in">plays in ${esc(z.name)}</span>` : ''}</h3><form class="mu-search" data-search><input id="mu-q" type="search" placeholder="Songs, albums, artists, playlists" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search"><button type="submit" class="mu-btn" aria-label="Search">${svg('search')}</button></form>
-        ${S.busy ? '<p class="mu-dim">Searching…</p>' : resultsHtml(S.res)}
-        <h3>Your playlists</h3>${playlistsHtml(S.pls)}` : ''}`;
-    if (focus) { const i = h.querySelector('#mu-q'); i?.focus(); i?.setSelectionRange?.(i.value.length, i.value.length); }
+      ${S.err && !S.st ? `<div class="mu-card">${note(S.err)}</div>` : nowHtml(S.st, S.pick, progress())}
+      ${S.st && (linked || S.st.rooms?.length) ? `<h3>Where</h3>${whereHtml(S.st, { pick: S.pick, busy: S.busy, edit: S.edit })}` : ''}
+      ${linked ? `<div class="mu-foot">${accountHtml(sp)}${sp.missing_scopes?.length ? note('Recent and Liked need one more Spotify permission: Unlink, then Link Spotify again.', false) : ''}</div>` : ''}`;
   }
 
-  async function loadZones(fresh = false) {
-    try { S.Z = indexZones(await call(`/api/v1/music/zones${fresh ? '?fresh=1' : ''}`)); pickSel(); } catch (e) { S.Z = fail(e); }
+  function paintSheet() {
+    const h = frame();
+    if (!h) return;
+    const box = h.querySelector('[data-mu-sheet]');
+    const focus = document.activeElement?.id === 'mu-q';
+    const scroll = box.querySelector('.mu-body')?.scrollTop || 0;
+    box.innerHTML = S.on ? sheetHtml(S.st, S.sheet) : '';
+    const b = box.querySelector('.mu-body');
+    if (b) b.scrollTop = scroll;
+    if (focus) { const i = box.querySelector('#mu-q'); i?.focus(); i?.setSelectionRange?.(i.value.length, i.value.length); }
+  }
+
+  function take(st) {
+    S.st = st; S.at = Date.now(); S.err = null;
+    if (st?.now) S.pick.clear();
   }
   async function load(fresh = false) {
-    try { S.st = await call('/api/v1/spotify/status'); S.stErr = null; } catch (e) { S.st = null; S.stErr = e.message; }
-    paint();
-    const linked = S.st?.configured && S.st?.linked;
-    await Promise.all([loadZones(fresh), linked ? (async () => { try { S.pls = await call('/api/v1/spotify/playlists'); } catch (e) { S.pls = fail(e); } })() : null]);
+    try { take(await call(`${M}/state${fresh ? '?fresh=1' : ''}`)); } catch (e) { S.err = e.message; if (!S.st) S.st = null; }
+    if (S.err && S.st) S.note = { text: S.err, bad: true };
     paint();
   }
 
-  const say = (text, bad = true) => { S.note = { text, bad }; paint(); };
-  async function act(fn) {
-    S.note = null;
-    try {
-      const r = await fn();
-      if (r?.note || r?.volume_note) say([r.note, r.volume_note].filter(Boolean).join(' '), Boolean(r.volume_note));
-      else if (S.note) { S.note = null; paint(); } // a "Waking…" note set while it ran
-    }
-    catch (e) { say(e.message); }
-    // HA and Spotify take a moment to reflect a change.
-    setTimeout(async () => { if (!S.on) return; await loadZones(); paint(); }, 1500);
+  const say = (text, bad = true) => { S.note = text ? { text, bad } : null; paint(); };
+  /** Run a change; the answer IS the new state. `ids` show as busy meanwhile. */
+  async function act(fn, ids = [], slow = null) {
+    S.note = slow ? { text: slow, bad: false } : null;
+    ids.forEach((i) => S.busy.add(i));
+    paint();
+    try { const st = await fn(); if (st?.rooms) take(st); S.note = null; }
+    catch (e) { S.note = { text: e.message, bad: true }; }
+    finally { ids.forEach((i) => S.busy.delete(i)); }
+    paint();
+    if (S.sheet) paintSheet();
   }
 
-  /** Play an item on the chosen zone: exact through Spotify, or by search when asked to. */
-  function playItem(body, phrase) {
-    const z = zone();
-    if (!z) return say('Tap a room or group first: that is where it plays.');
-    if (!z.spotify_id) {
-      if (S.bySearch && z.can_search) return void act(() => send('PUT', zp(z.id, 'play'), { search: phrase }));
-      if (!z.can_wake) return say(`${z.reason || `${z.name} is not on Spotify's speaker list.`}${z.can_search ? ' Tick "Play by search instead" to let Alexa find it by name.' : ''}`);
-      // casa wakes it through Alexa first (up to ~15 s), then plays exactly; a failure comes back with its reason.
-      act(() => send('PUT', zp(z.id, 'play'), body));
-      return say(`Waking ${z.name} through Alexa, then playing…`, false);
+  const roomsOn = () => (S.st?.rooms || []).filter((r) => r.on).map((r) => r.id);
+  const name = (id) => S.st?.rooms?.find((r) => r.id === id)?.name || 'that room';
+
+  function toggleRoom(id) {
+    const r = S.st?.rooms?.find((x) => x.id === id);
+    if (!r) return;
+    if (!S.st.now) { // nothing playing: choose where the next music goes
+      if (S.pick.has(id)) S.pick.delete(id); else S.pick.add(id);
+      return paint();
     }
-    return void act(() => send('PUT', zp(z.id, 'play'), body));
+    if (r.on || r.status === 'other') return void act(() => send('PUT', `${M}/rooms/${encodeURIComponent(id)}/off`), [id]);
+    return void act(() => send('PUT', `${M}/rooms/${encodeURIComponent(id)}/on`), [id], `Starting the music in ${r.name}…`);
   }
 
-  function itemByUri(uri) {
-    const lists = [S.res?.tracks, S.res?.albums, S.res?.artists, S.res?.playlists, S.pls?.playlists];
-    for (const l of lists) { const x = (l || []).find((i) => i.uri === uri); if (x) return x; }
-    return null;
+  function setRooms(ids, words) {
+    if (!S.st?.now) { S.pick = new Set(ids); return paint(); }
+    const busy = [...new Set([...ids, ...roomsOn()])];
+    return void act(() => send('PUT', `${M}/rooms`, { rooms: ids }), busy, ids.length ? `Moving the music to ${words}…` : null);
+  }
+
+  /* ---- the Change music sheet */
+  async function loadList(tab) {
+    const url = tab === 'playlists' ? '/api/v1/spotify/playlists' : `/api/v1/spotify/${tab}`;
+    try { S.sheet.lists[tab] = await call(url); } catch (e) { S.sheet.lists[tab] = { error: e.message }; }
+    if (S.sheet) paintSheet();
+  }
+  function openSheet() {
+    const tgt = targetOf(S.st, S.pick);
+    S.sheet = { tab: 'playlists', q: '', res: null, busy: false, err: null, rooms: new Set(tgt), lists: S.lists };
+    paintSheet();
+    if (!S.lists.playlists || S.lists.playlists.error) loadList('playlists');
+  }
+  function closeSheet() { S.sheet = null; paintSheet(); }
+  function playFromSheet(body) {
+    const sh = S.sheet;
+    if (!sh.rooms.size) { sh.err = 'Pick one or more rooms first.'; return paintSheet(); }
+    const rooms = [...sh.rooms];
+    const where = labelOf(S.st, rooms);
+    closeSheet();
+    act(() => send('PUT', `${M}/play`, { ...body, rooms }), rooms, `Starting in ${where}…`);
   }
 
   function onClick(ev) {
-    const t = ev.target.closest('button');
+    const t = ev.target.closest('button,[data-close]');
     if (!t || !el()?.contains(t)) return;
+    const d = t.dataset;
+    if (d.close !== undefined) return closeSheet();
     if (t.hasAttribute('data-refresh')) return void load(true);
-    if (t.hasAttribute('data-link')) {
-      return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message));
-    }
+    if (t.hasAttribute('data-link')) return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message));
     if (t.hasAttribute('data-unlink')) {
       if (!ask('Unlink your Spotify from Casa? You can link it again any time.')) return;
-      return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.pls = S.res = null; load(true); }, (e) => say(e.message));
+      return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.lists = {}; load(true); }, (e) => say(e.message));
     }
-    if (t.hasAttribute('data-showhidden')) { S.showHidden = !S.showHidden; return void paint(); }
-    if (t.dataset.zone) {
-      S.sel = t.dataset.zone; S.bySearch = false; S.note = null;
-      try { store?.setItem(SEL_KEY, S.sel); } catch { /* private mode */ }
-      return void paint();
+    if (t.hasAttribute('data-change')) return openSheet();
+    if (d.player) return void act(() => send('PUT', `${M}/player/${d.player}`), [], d.player === 'resume' && !S.st?.now?.rooms?.length ? 'Starting…' : null);
+    if (d.shuffle) return void act(() => send('PUT', `${M}/player/shuffle`, { on: d.shuffle === 'on' }));
+    if (d.repeat) return void act(() => send('PUT', `${M}/player/repeat`, { mode: d.repeat }));
+    if (d.room) return toggleRoom(d.room);
+    if (d.only) return void act(() => send('PUT', `${M}/rooms/${encodeURIComponent(d.only)}/only`), [...new Set([d.only, ...roomsOn()])], `Moving the music to ${name(d.only)}…`);
+    if (d.chip) { const c = S.st?.chips?.find((x) => x.id === d.chip); return c ? setRooms(c.rooms, c.name) : undefined; }
+    if (t.hasAttribute('data-alloff')) return setRooms([], '');
+    if (t.hasAttribute('data-edit')) { S.edit = !S.edit; return paint(); }
+    if (d.hide) return void act(() => send('PUT', `${M}/rooms/${encodeURIComponent(d.hide)}/prefs`, { hidden: d.to === 'hide' }));
+    if (!S.sheet) return;
+    if (d.to) { if (S.sheet.rooms.has(d.to)) S.sheet.rooms.delete(d.to); else S.sheet.rooms.add(d.to); S.sheet.err = null; return paintSheet(); }
+    if (d.tab) {
+      S.sheet.tab = d.tab; paintSheet();
+      if (d.tab !== 'search' && (!S.lists[d.tab] || S.lists[d.tab].error)) loadList(d.tab);
+      if (d.tab === 'search') el()?.querySelector('#mu-q')?.focus();
+      return;
     }
-    if (t.dataset.zcmd && t.dataset.z) return void act(() => send('PUT', zp(t.dataset.z, t.dataset.zcmd), {}));
-    if (t.dataset.hide && zone()) return void act(() => send('PUT', zp(zone().id, 'prefs'), { hidden: t.dataset.hide === 'hide' }));
-    if (t.dataset.defvol && zone()) return void act(() => send('PUT', zp(zone().id, 'prefs'), { default_volume: t.dataset.defvol === 'clear' ? null : Number(t.dataset.defvol) }));
-    if (t.dataset.track) { const x = itemByUri(t.dataset.track); return void playItem({ uris: [t.dataset.track] }, x ? phraseOf(x) : ''); }
-    if (t.dataset.ctx) { const x = itemByUri(t.dataset.ctx); return void playItem({ context_uri: t.dataset.ctx }, x ? phraseOf(x) : ''); }
+    if (d.track) return playFromSheet({ uris: [d.track] });
+    if (d.ctx) return playFromSheet({ context_uri: d.ctx });
   }
 
   async function onSubmit(ev) {
-    if (!ev.target.matches?.('[data-search]')) return;
+    if (!ev.target.matches?.('[data-search]') || !S.sheet) return;
     ev.preventDefault();
-    S.q = ev.target.querySelector('#mu-q')?.value.trim() || '';
-    if (!S.q) return;
-    S.busy = true; paint();
-    try { S.res = await call(`/api/v1/spotify/search?${new URLSearchParams({ q: S.q })}`); } catch (e) { S.res = fail(e); }
-    S.busy = false; paint();
+    const sh = S.sheet;
+    sh.q = ev.target.querySelector('#mu-q')?.value.trim() || '';
+    if (!sh.q) return;
+    sh.busy = true; paintSheet();
+    try { sh.res = await call(`/api/v1/spotify/search?${new URLSearchParams({ q: sh.q })}`); } catch (e) { sh.res = { error: e.message }; }
+    sh.busy = false;
+    if (S.sheet === sh) { document.activeElement?.blur?.(); paintSheet(); }
   }
 
+  /** Sliders: show the number at once, send after a short pause, take the answer once let go. */
   function onInput(ev) {
-    if (ev.target.matches?.('[data-bysearch]')) { S.bySearch = ev.target.checked; return; }
-    const id = ev.target.getAttribute?.('data-zvol');
-    if (!id) return;
-    const v = Number(ev.target.value);
-    const out = ev.target.parentElement?.querySelector('output');
+    const t = ev.target;
+    const out = t.parentElement?.querySelector('output');
+    if (t.hasAttribute?.('data-seek')) {
+      const p = t.parentElement?.querySelector('[data-pos]');
+      if (p) p.textContent = fmtTime(Number(t.value));
+      if (ev.type !== 'change') { S.drag = Date.now(); return; }
+      S.drag = 0;
+      return void act(() => send('PUT', `${M}/player/seek`, { position_ms: Number(t.value) }));
+    }
+    const key = t.getAttribute?.('data-rvol') ?? (t.hasAttribute?.('data-master') ? '*' : null);
+    if (key === null) return;
+    const v = Number(t.value);
     if (out) out.textContent = String(v);
-    S.dragging = true;
-    clearTimeout(volTimers.get(id));
-    volTimers.set(id, setTimeout(() => {
-      volTimers.delete(id);
-      S.dragging = volTimers.size > 0;
-      send('PUT', zp(id, 'volume'), { percent: v }).then(() => setTimeout(async () => { if (!S.on || S.dragging) return; await loadZones(); paint(); }, 1500), (e) => say(e.message));
-    }, 300));
+    S.drag = Date.now();
+    clearTimeout(volTimers.get(key));
+    volTimers.set(key, setTimeout(() => {
+      volTimers.delete(key);
+      const path = key === '*' ? `${M}/volume` : `${M}/rooms/${encodeURIComponent(key)}/volume`;
+      send('PUT', path, { percent: v }).then((st) => {
+        if (volTimers.size || Date.now() - S.drag < 700) return; // still sliding: the poll catches up
+        S.drag = 0; take(st); paint();
+      }, (e) => { S.drag = 0; say(e.message); });
+    }, 250));
+  }
+
+  function tick() {
+    if (!S.on || !S.st?.now?.playing || Date.now() - S.drag < 1500) return;
+    const h = el();
+    const r = h?.querySelector('[data-seek]');
+    const p = progress();
+    if (r && p !== null && document.activeElement !== r) { r.value = String(p); const t = h.querySelector('[data-pos]'); if (t) t.textContent = fmtTime(p); }
   }
 
   let wired = null;
@@ -329,6 +452,7 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     h.addEventListener('submit', onSubmit);
     h.addEventListener('input', onInput);
     h.addEventListener('change', onInput);
+    globalThis.addEventListener?.('keydown', (e) => { if (e.key === 'Escape' && S.sheet && S.on) closeSheet(); });
   }
 
   return {
@@ -336,14 +460,16 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       S.on = true;
       wire();
       load();
-      clearInterval(timer);
-      // Rooms change on their own (Alexa, other people): poll gently while the page is open.
+      clearInterval(timer); clearInterval(ticker);
+      // What plays and where changes on its own (phones, voice, other people): poll while open.
       timer = setInterval(async () => {
-        if (!S.on || document.hidden || S.dragging || document.activeElement?.matches?.('[data-zvol],#mu-q')) return;
-        await loadZones(); paint();
-      }, 5000);
+        if (!S.on || document.hidden || S.busy.size || Date.now() - S.drag < 2000 || volTimers.size) return;
+        if (document.activeElement?.matches?.('input[type=range]')) return;
+        try { take(await call(`${M}/state`)); if (S.note?.bad === false) S.note = null; } catch (e) { S.note = { text: e.message, bad: true }; }
+        paint();
+      }, POLL_MS);
+      ticker = setInterval(tick, 1000);
     },
-    hide() { S.on = false; clearInterval(timer); timer = null; },
+    hide() { S.on = false; S.sheet = null; clearInterval(timer); clearInterval(ticker); timer = ticker = null; paintSheet(); },
   };
 }
-

@@ -10,7 +10,6 @@ import { tmpDir } from './tmp.mjs';
 import { MusicZones, MusicPrefs, parseDiagnostics, SEARCH_NOTE, WAKE_PHRASE } from '../dist/music-zones.js';
 import { registerMusicRoutes } from '../dist/music-routes.js';
 import { SpotifyError } from '../dist/spotify.js';
-import { zonesHtml, zoneCardHtml, zoneRow, zoneLine, indexZones, phraseOf } from '../web/assets/music-view.js';
 
 import { ECHOES, GROUPS, VOL, fakeHa, SP_DEVICES } from './music-fixtures.mjs';
 
@@ -354,69 +353,15 @@ test('a closed surface is a 404 like every other casa refusal', async () => {
 
 /* ------------------------------------------------------------ the page */
 
-test('web: Rooms by floor with the whole-floor group, then groups with members; reasons shown', async () => {
-  const Z = indexZones(await make({ ha: { admin: true } }).zones.zones('devon'));
-  const html = zonesHtml(Z, 'living_room_dot');
-  assert.ok(html.indexOf('<h4>Upstairs</h4>') < html.indexOf('<h4>Basement</h4>'));
-  assert.match(html, /data-zone="main_floor">Whole floor: Main floor/);
-  assert.match(html, /data-zone="downstairs">Whole floor: Downstairs/);
-  assert.match(html, /<h4>Groups<\/h4>/);
-  assert.match(html, /Bedroom Dot, Kitchen Alexa, Living Room Dot|Kitchen Alexa, Living Room Dot/);
-  assert.match(html, /Combine speakers/);
-  assert.match(html, /class="mu-zone on[^"]*"[^]*?data-zone="living_room_dot"/);
-  assert.match(html, /data-zvol="living_room_dot"/);
-  assert.match(html, /Wakes when played/);
-  assert.match(zonesHtml({ error: 'casa is not connected to Home Assistant.' }), /role="alert"[^>]*>casa is not connected/);
-  assert.match(zonesHtml(null), /Finding the rooms/);
-  const nonAdmin = indexZones(await make({ ha: { admin: false } }).zones.zones('devon'));
-  assert.match(zonesHtml(nonAdmin), /not an HA admin/);
-  assert.match(zonesHtml(nonAdmin), /members unknown/);
-});
-
-test('web: hidden zones leave the list until asked for', async () => {
-  const m = make();
-  m.prefs.set('cooking', { hidden: true });
-  const Z = indexZones(await m.zones.zones('devon'));
-  assert.doesNotMatch(zonesHtml(Z, null), /data-zone="cooking"/);
-  assert.match(zonesHtml(Z, null), /Show 1 hidden/);
-  assert.match(zonesHtml(Z, null, true), /data-zone="cooking"/);
-});
-
-test('web: the chosen zone card: what plays, transport, the group\'s members each with a slider, play-by-search only where needed', async () => {
-  const Z = indexZones(await make({ ha: { states: { upstairs: { state: 'playing', attributes: { media_title: 'Song', media_artist: 'Band' } } } } }).zones.zones('devon'));
-  const up = zoneCardHtml(Z.byId.get('upstairs'), Z);
-  assert.match(up, /Playing in<\/em><b>Upstairs/);
-  assert.match(up, /Song · Band/);
-  for (const c of ['previous', 'pause', 'next', 'stop']) assert.match(up, new RegExp(`data-zcmd="${c}" data-z="upstairs"`));
-  for (const m of ['bedroom_dot', 'kitchen_alexa', 'living_room_dot']) assert.match(up, new RegExp(`data-zvol="${m}"`));
-  assert.doesNotMatch(up, /data-bysearch/);
-  const ev = zoneCardHtml(Z.byId.get('everywhere'), Z);
-  assert.match(ev, /role="status"[^>]*>Everywhere is not on Spotify/);
-  assert.match(ev, /data-bysearch/);
-  assert.match(ev, /not exact/);
-  const room = zoneCardHtml(Z.byId.get('office_echo_dot'), Z);
-  assert.match(room, /data-defvol="27"/);
-  assert.match(room, /data-hide="hide"/);
-  assert.match(zoneCardHtml(null, Z), /Tap a room or group/);
-});
-
-test('web: zone lines and search phrases', () => {
-  assert.equal(zoneLine({ state: 'idle' }), 'Nothing playing');
-  assert.equal(zoneLine({ state: 'paused', title: 'T', artist: 'A' }), 'Paused · T · A');
-  assert.equal(zoneLine({ state: 'unavailable' }), 'Unavailable in Home Assistant');
-  assert.equal(phraseOf({ kind: 'playlist', name: 'Jesus jam' }), 'Jesus jam playlist');
-  assert.equal(phraseOf({ kind: 'track', name: 'Song', subtitle: 'ABBA · Gold' }), 'Song by ABBA');
-  assert.equal(phraseOf({ kind: 'artist', name: 'ABBA', subtitle: 'Artist' }), 'ABBA');
-  assert.match(zoneRow({ id: 'x', kind: 'room', name: '<b>', state: 'playing', volume: 10, spotify_id: 's' }, null, null), /&lt;b&gt;/);
-});
-
-test('wiring: the server mounts /api/v1/music behind media; the page asks /zones and plays through it; no speaker picker left', () => {
+test('wiring: the server mounts /api/v1/music (rooms + zones) behind media; the page asks /state and plays through /play; no speaker picker left', () => {
   const server = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
-  assert.match(server, /registerMusicRoutes\(app, \{\s*zones: new MusicZones\(\{ ha, spotify, prefs: new MusicPrefs\(env\.dataDir\) \}\),\s*audit,\s*gate: \(req, reply\) => surfaceGate\(policy, audit, req, reply, 'media'\)/);
+  assert.match(server, /new MusicRooms\(\{ zones: musicZones, spotify, holds: new MusicHolds\(env\.dataDir\), prefs: musicPrefs \}\)/);
+  assert.match(server, /setInterval\(\(\) => \{ void musicRooms\.reconcile\(\); \}, 60_000\)\.unref\(\)/);
+  assert.match(server, /registerMusicRoutes\(app, \{\s*zones: musicZones,\s*rooms: musicRooms,\s*audit,\s*gate: \(req, reply\) => surfaceGate\(policy, audit, req, reply, 'media'\)/);
   const view = readFileSync(new URL('../web/assets/music-view.js', import.meta.url), 'utf8');
-  assert.match(view, /\/api\/v1\/music\/zones/);
-  assert.match(view, /zp\(z\.id, 'play'\)/);
-  assert.doesNotMatch(view, /\/api\/v1\/spotify\/transfer|data-dev=/, 'the single-speaker picker is gone');
+  assert.match(view, /\$\{M\}\/state/);
+  assert.match(view, /send\('PUT', `\$\{M\}\/play`/);
+  assert.doesNotMatch(view, /\/api\/v1\/music\/zones|\/api\/v1\/spotify\/transfer|data-dev=|data-zone=/, 'no speaker or group picker left');
   const ha = readFileSync(new URL('../src/ha.ts', import.meta.url), 'utf8');
   assert.match(ha, /async getJson\(path: string\)/);
 });
@@ -530,19 +475,6 @@ test('wake: default volumes are set before the wake, so the wake is not loud', a
   const r = await a.call('PUT', `${MZ}/office_echo_dot/play`, { context_uri: 'spotify:playlist:abc' });
   assert.equal(r.status, 200);
   assert.deepEqual(a.ha.calls.map((c) => c.service), ['volume_set', 'play_media']);
-});
-
-test('web: a zone casa can wake says so calmly and plays exactly; one it cannot stays an alert', async () => {
-  const Z = indexZones(await make().zones.zones('devon'));
-  const off = Z.byId.get('office_echo_dot');
-  assert.match(zoneRow(off, null, Z), /Wakes when played/);
-  assert.match(zoneCardHtml(off, Z), /role="status"[^>]*>Office Echo Dot is not on Spotify.*casa wakes it through Alexa/);
-  const Z2 = indexZones(await make({ ha: { states: { office_echo_dot: { state: 'unavailable' } } } }).zones.zones('devon'));
-  assert.match(zoneRow(Z2.byId.get('office_echo_dot'), null, Z2), /Not on Spotify/);
-  assert.match(zoneCardHtml(Z2.byId.get('everywhere'), Z2), /role="alert"/);
-  const view = readFileSync(new URL('../web/assets/music-view.js', import.meta.url), 'utf8');
-  assert.match(view, /if \(!z\.can_wake\) return say\(/);
-  assert.match(view, /Waking \$\{z\.name\} through Alexa/);
 });
 
 test('wake: a member Spotify lists as restricted is not woken; the group says why', async () => {
