@@ -95,7 +95,7 @@ test('panelHtml: closed is empty; rows show title, progress, error with Retry, d
 
 test('wiring: the picker is a real input under the finger (CasaHub), change is handled, drop and paste; assets are v=98', () => {
   const v = readFileSync(new URL('../web/assets/library-view.js', import.meta.url), 'utf8');
-  for (const s of ["pickerHtml('Upload'", "'change'", '[data-upinput]', "'drop'", "'paste'", 'library-upload.js?v=118']) assert.ok(v.includes(s), s);
+  for (const s of ["pickerHtml('Upload'", "'change'", '[data-upinput]', "'drop'", "'paste'", 'library-upload.js?v=119']) assert.ok(v.includes(s), s);
   assert.ok(!/createElement\('input'\)/.test(v), 'no detached input clicked from script: CasaHub ignores it');
   const h = U.pickerHtml('Upload', 'libupbtn');
   assert.match(h, /^<label class="libbtn libpick libupbtn">Upload<input type="file" multiple data-upinput/);
