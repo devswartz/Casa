@@ -35,8 +35,53 @@ answers with the new state. Code:
 - `src/music-routes.ts`: the API.
 - `web/assets/music-view.js` and `web/assets/music.css`: the page.
 
-Tests: `test/music-rooms.test.mjs`, `test/music-view.test.mjs` and
-`test/music-zones.test.mjs`.
+Tests: `test/music-rooms.test.mjs`, `test/music-view.test.mjs`,
+`test/music-zones.test.mjs` and `test/music-slider-browser.test.mjs` (a real
+browser dragging the sliders against a fake casa whose speakers lag and whose
+polls are stale).
+
+## Volume
+
+**The sliders (page).** While a finger (or mouse) is down on a volume slider:
+- no poll or answer repaints the page; a repaint that comes due waits until
+  the finger lifts, so the dragged slider is never replaced;
+- the value is sent at most every 200 ms, with a trailing send, and the final
+  value is always sent on release;
+- every send is numbered; an answer to an older send never overwrites a newer
+  one.
+
+After release the slider keeps the value let go at until the speaker reports
+the same level (within 10, the Echo's step) or 6 s pass, whichever comes
+first. A refused change shows the reason and the slider goes back to what the
+speaker has. A drag the browser never ends (a lost pointerup) is let go after
+5 s without movement.
+
+**The server hold.** For 5 s after casa sets a speaker's volume, `/state`
+answers with the level casa set, not HA's reading (HA and the Echo lag). After
+that, an HA reading within 10 of it is taken as the speaker agreeing (the Echo
+rounds to 10 %), and casa keeps answering with its own level until the reading
+changes; then HA wins (someone used the speaker or Alexa). A refused set
+drops the hold.
+
+**All rooms is proportional.** Each speaker has a **base** level and each
+person a **gain**, both in `casa.db` (`music_volume_base`,
+`music_volume_gain`). A speaker plays at round(base x gain), clamped to 100;
+rounding happens only when casa writes the speaker, so bases keep their
+precision.
+- The All rooms slider shows the loudest room playing. Moving it to `t` sets
+  gain = t / (the loudest room's base): rooms at 25 and 50 go to 12.5 -> 13 and
+  25 at All rooms 25, to 0 and 0 at 0, and back to 25 and 50 at 50.
+- At 0 every room is silent but the bases are kept, so raising it restores the
+  mix. Raising past a room's 100 clamps that room; the others keep climbing.
+- Moving one room's slider sets that room's base to level / gain (or the last
+  non-zero gain, while All rooms is at 0).
+- A room whose level is not what casa last set (a voice change, the Echo's
+  buttons, a room joining) is re-anchored from its real level, so it joins the
+  mix where it is. A room with no base yet starts from its level.
+- If every base is 0, All rooms raises every room to the same level.
+- `rooms[].balance` (0..1, the room's base over the loudest base) is in
+  `/state` for rooms that are on; the page uses it to move the room sliders
+  live while All rooms is dragged.
 
 ## What is possible, and what is not (investigated 2026-12-20)
 
@@ -115,12 +160,12 @@ words.
 
 | Route | Does |
 |---|---|
-| `GET /state[?fresh=1]` | The fields, in order:<br>• `spotify:{configured,linked,reason,account,missing_scopes}`<br>• `now`: `null`, or `{playing,title,artist,album,art,uri,duration_ms,progress_ms,shuffle,repeat,disallows,rooms[],label,elsewhere}`<br>• `idle_reason`<br>• `rooms[]`: `{id,name,floor,status: playing\|paused\|off\|other\|unavailable,on,other,volume,can_play,note,hidden}`<br>• `floors[]`, `chips[]`<br>• `rooms_reason`, `via`, `updated_at`<br>`fresh=1` asks Spotify now and re-reads HA's registries. |
+| `GET /state[?fresh=1]` | The fields, in order:<br>• `spotify:{configured,linked,reason,account,missing_scopes}`<br>• `now`: `null`, or `{playing,title,artist,album,art,uri,duration_ms,progress_ms,shuffle,repeat,disallows,rooms[],label,elsewhere}`<br>• `idle_reason`<br>• `rooms[]`: `{id,name,floor,status: playing\|paused\|off\|other\|unavailable,on,other,volume,balance,can_play,note,hidden}`<br>• `floors[]`, `chips[]`<br>• `rooms_reason`, `via`, `updated_at`<br>`fresh=1` asks Spotify now and re-reads HA's registries. |
 | `PUT /rooms` | `{rooms:[ids]}`: the music plays in exactly these rooms. `[]` is All off. |
 | `PUT /rooms/:id/on`, `/off`, `/only` | Adds the room, takes it out, or sends the music to it alone. |
-| `PUT /rooms/:id/volume` | `{percent}`. A held room only updates the volume it gets back. |
+| `PUT /rooms/:id/volume` | `{percent}`. Sets that room's base (see Volume). A held room only updates the volume it gets back. |
 | `PUT /rooms/:id/prefs` | `{hidden}` |
-| `PUT /volume` | `{percent}`: every room playing moves by the same step, keeping the mix. |
+| `PUT /volume` | `{percent}`: All rooms. Every room playing is scaled by the same factor so the loudest is at `percent` (see Volume); a room that refuses is named in a 502 `ha_refused`. |
 | `PUT /play` | `{context_uri}` or `{uris[, offset_uri]}`, plus optional `rooms`. With no `rooms`, it plays in the rooms on now. With no rooms at all, the answer is 409 `pick_rooms`. |
 | `PUT /player/{pause,resume,next,previous}` | Controls this person's Spotify. Resume after All off puts back the remembered rooms. |
 | `PUT /player/seek` `{position_ms}`, `/player/shuffle` `{on}`, `/player/repeat` `{mode: off\|context\|track}` | Spotify |

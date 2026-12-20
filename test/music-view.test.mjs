@@ -2,7 +2,7 @@
 // speaker words; the Now card, the Where panel and the Change music sheet.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { nowHtml, whereHtml, tileHtml, sheetHtml, labelOf, targetOf, itemsHtml, TABS } from '../web/assets/music-view.js';
+import { nowHtml, whereHtml, tileHtml, sheetHtml, labelOf, targetOf, itemsHtml, TABS, volumeView, masterOf, balancesOf, scaled, VOLUME_STEP } from '../web/assets/music-view.js';
 
 const DEVICE_WORDS = /echo|\bdot\b|alexa group|spotify connect|device|speaker group/i;
 const room = (id, name, floor, extra = {}) => ({ id, name, floor, status: 'off', on: false, other: null, volume: 20, can_play: true, note: null, hidden: false, ...extra });
@@ -172,4 +172,49 @@ test('names and ids are escaped', () => {
   const st = base();
   st.rooms[0].name = '<img src=x>';
   assert.doesNotMatch(tileHtml(st.rooms[0], { live: false, pick: new Set(), busy: new Set(), edit: false, onCount: 0 }), /<img src=x>/);
+});
+
+test('volume: the let-go value stays against a stale poll until the speaker agrees (within one Echo step) or time runs out', () => {
+  const st = playing(['office']);
+  st.rooms.find((r) => r.id === 'office').volume = 20;
+  const pend = new Map([['office', { value: 70, until: 10_000, live: false }]]);
+  let v = volumeView(st, pend, 1000);
+  assert.equal(v.st.rooms.find((r) => r.id === 'office').volume, 70, 'stale 20 does not win');
+  assert.deepEqual(v.settled, []);
+  assert.equal(st.rooms.find((r) => r.id === 'office').volume, 20, 'the state itself is not changed');
+  st.rooms.find((r) => r.id === 'office').volume = 70 - VOLUME_STEP + 1;
+  v = volumeView(st, pend, 1000);
+  assert.deepEqual(v.settled, ['office'], 'within a step: settled');
+  assert.equal(v.st.rooms.find((r) => r.id === 'office').volume, 61, 'and the speaker is shown');
+  st.rooms.find((r) => r.id === 'office').volume = 20;
+  assert.deepEqual(volumeView(st, pend, 10_000).settled, ['office'], 'timed out: the speaker wins');
+  const live = new Map([['office', { value: 70, until: Infinity, live: true }]]);
+  st.rooms.find((r) => r.id === 'office').volume = 70;
+  v = volumeView(st, live, 99_999);
+  assert.deepEqual(v.settled, [], 'never settled while the finger is down');
+  assert.equal(v.st.rooms.find((r) => r.id === 'office').volume, 70);
+});
+
+test('volume: All rooms shows the loudest room; while dragged the rooms preview their balance times it', () => {
+  const st = playing(['kitchen', 'office']);
+  st.rooms.find((r) => r.id === 'kitchen').volume = 50;
+  st.rooms.find((r) => r.id === 'office').volume = 25;
+  st.rooms.find((r) => r.id === 'bedroom').volume = 90; // off: not part of the mix
+  assert.equal(masterOf(st), 50);
+  assert.deepEqual(balancesOf(st), { kitchen: 1, office: 0.5 });
+  st.rooms.find((r) => r.id === 'office').balance = 0.4;
+  assert.deepEqual(balancesOf(st), { kitchen: 1, office: 0.4 }, 'the server balance wins over the shown levels');
+  assert.equal(scaled(0.5, 130), 65);
+  assert.equal(scaled(1, 130), 100, 'clamped at 100');
+  assert.equal(scaled(0.5, 25), 13);
+  const pend = new Map([['*', { value: 20, until: Infinity, live: true, base: { kitchen: 1, office: 0.5 } }]]);
+  const v = volumeView(st, pend, 0);
+  assert.equal(v.master, 20, 'the dragged value, not a recomputed one');
+  assert.equal(v.st.rooms.find((r) => r.id === 'kitchen').volume, 20);
+  assert.equal(v.st.rooms.find((r) => r.id === 'office').volume, 10);
+  assert.equal(v.st.rooms.find((r) => r.id === 'bedroom').volume, 90, 'rooms that are off are left alone');
+  assert.match(whereHtml(v.st, { master: v.master }), /data-master[^>]*value="20"|value="20"[^>]*data-master/);
+  const done = new Map([['*', { value: 20, until: 5000, live: false, base: { kitchen: 1, office: 0.5 } }]]);
+  st.rooms.find((r) => r.id === 'kitchen').volume = 20;
+  assert.deepEqual(volumeView(st, done, 100).settled, ['*'], 'the loudest room agrees: settled');
 });
