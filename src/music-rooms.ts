@@ -142,6 +142,16 @@ const NOW_TTL_MS = 2_500;
 const EXPECT_MS = 4_000;
 /** A held speaker reporting a volume within this long after casa set it to 0 is HA catching up, not a person. */
 const HOLD_SETTLE_MS = 15_000;
+/**
+ * How long a volume casa just set wins over HA's reading. An Echo reports a
+ * new level a second or more late (and the reading in between is the old one),
+ * so for this long /state answers with what casa set. After it, a reading
+ * within VOLUME_STEP of it counts as the speaker agreeing (an Echo rounds to its
+ * own steps of 10 %), and casa keeps answering with the set level until the
+ * reading changes again (voice, the Alexa app, another person).
+ */
+const VOLUME_HOLD_MS = 5_000;
+const VOLUME_STEP = 10;
 const norm = (s: string) => s.toLowerCase().replace(/[’']/g, '').replace(/\s+/g, ' ').trim();
 const clamp = (n: number) => Math.round(Math.min(100, Math.max(0, n)));
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
@@ -163,6 +173,10 @@ export class MusicRooms {
   /** Turned off while paused: the rooms it was in, so play resumes there (holds and all). */
   private parked = new Map<string, { device: string | null; rooms: string[] }>();
   private locks = new Map<string, Promise<unknown>>();
+  /** Per speaker: the level casa last set, until HA agrees (VOLUME_HOLD_MS). Household-wide, like the speakers. */
+  private volSet = new Map<string, { volume: number; until: number; seen?: number }>();
+  /** Per speaker: its level in the All rooms mix, which may be past 0 or 100. */
+  private mix = new Map<string, number>();
   private clock: () => number;
   constructor(private deps: MusicRoomsDeps) { this.clock = deps.now ?? Date.now; }
 
@@ -229,12 +243,26 @@ export class MusicRooms {
     return { Z, zoneErr: zr.err, rooms, speakerRoom, zones, now, nowErr: np.err, carrier, carrierSpeakers, holds: this.deps.holds.of(user) };
   }
 
-  private speakerVolume(c: Ctx, id: string): number | null { return c.zones.get(id)?.volume ?? null; }
+  /** A speaker's volume: what casa just set (while HA catches up, or once it agrees), else HA's reading. */
+  private speakerVolume(c: Ctx, id: string): number | null {
+    const ha = c.zones.get(id)?.volume ?? null;
+    const x = this.volSet.get(id);
+    if (!x) return ha;
+    if (this.clock() < x.until) return x.volume;
+    if (ha === null) { this.volSet.delete(id); return null; }
+    if (x.seen === undefined && Math.abs(ha - x.volume) < VOLUME_STEP) x.seen = ha;
+    if (x.seen === ha) return x.volume;
+    this.volSet.delete(id); // something else changed it, or it never took: HA's reading is the truth
+    return ha;
+  }
 
   private async setSpeakerVolume(c: Ctx, id: string, v: number, what: string): Promise<void> {
     const z = c.zones.get(id);
     if (!z) throw new MusicError(409, 'no_such_room', `casa no longer sees a speaker in ${what}. Refresh.`);
-    await this.deps.zones.service('volume_set', { entity_id: z.entity_id, volume_level: clamp(v) / 100 }, `set the volume in ${what}`);
+    try {
+      await this.deps.zones.service('volume_set', { entity_id: z.entity_id, volume_level: clamp(v) / 100 }, `set the volume in ${what}`);
+    } catch (e) { this.volSet.delete(id); throw e; } // refused: the page goes back to what the speaker really says
+    this.volSet.set(id, { volume: clamp(v), until: this.clock() + VOLUME_HOLD_MS });
   }
 
   /** Put a held speaker back to its own volume and forget the hold. */
@@ -313,7 +341,7 @@ export class MusicRooms {
     const rooms: RoomView[] = c.rooms.map((r) => {
       const sz = r.speakers.map((s) => c.zones.get(s)!).filter(Boolean);
       const held = r.speakers.filter((s) => c.holds.has(s));
-      const vols = r.speakers.map((s) => c.holds.get(s)?.volume ?? c.zones.get(s)?.volume ?? null).filter((v): v is number => v !== null);
+      const vols = r.speakers.map((s) => c.holds.get(s)?.volume ?? this.speakerVolume(c, s)).filter((v): v is number => v !== null);
       const unavailable = sz.every((z) => z.state === 'unavailable' || z.online === false);
       const otherZ = !on.has(r.id) ? sz.find((z) => !held.includes(z.id) && (z.state === 'playing') && !(c.carrierSpeakers.includes(z.id) && n?.active)) : null;
       const status: RoomStatus = on.has(r.id) ? (n?.playing ? 'playing' : 'paused') : unavailable ? 'unavailable' : otherZ ? 'other' : 'off';
@@ -579,12 +607,13 @@ export class MusicRooms {
   /** One room's own volume. A room held quiet keeps the new level for when it is turned on. */
   async roomVolume(user: string, id: string, percent: number): Promise<MusicState> {
     return this.serial(user, async () => {
-      const c = await this.ctx(user, true);
+      const c = await this.ctx(user);
       const r = c.rooms.find((x) => x.id === id);
       if (!r) throw new MusicError(404, 'no_such_room', `casa does not know a room "${id}". Refresh.`);
       try {
         for (const s of r.speakers) {
           const h = c.holds.get(s);
+          this.mix.delete(s);
           if (h) { h.volume = clamp(percent); this.deps.holds.set(h); }
           else await this.setSpeakerVolume(c, s, percent, r.name);
         }
@@ -594,19 +623,29 @@ export class MusicRooms {
     });
   }
 
-  /** Every room the music is in moves by the same step, keeping their mix. */
+  /**
+   * Every room the music is in moves by the same step, keeping their mix. The
+   * step is chosen so the rooms' average lands on `percent` even when a room
+   * stops at 0 or 100, so the All rooms slider stays where it was let go.
+   */
   async masterVolume(user: string, percent: number): Promise<MusicState> {
     return this.serial(user, async () => {
-      const c = await this.ctx(user, true);
+      const c = await this.ctx(user);
       const on = this.onRooms(c, user);
-      const speakers = on.flatMap((id) => c.rooms.find((r) => r.id === id)!.speakers).filter((s) => !c.holds.has(s) && this.speakerVolume(c, s) !== null);
-      if (!speakers.length) throw new MusicError(409, 'nothing_playing', 'The music is not playing in any room.');
-      const avg = speakers.reduce((a, s) => a + this.speakerVolume(c, s)!, 0) / speakers.length;
-      const delta = clamp(percent) - avg;
+      const rooms = on.map((id) => c.rooms.find((r) => r.id === id)!.speakers.filter((s) => !c.holds.has(s) && this.speakerVolume(c, s) !== null)).filter((r) => r.length);
+      if (!rooms.length) throw new MusicError(409, 'nothing_playing', 'The music is not playing in any room.');
+      // A speaker the slider pushed past 0 or 100 keeps its place in the mix (while it still reads what casa set).
+      const base = (s: string) => { const v = this.speakerVolume(c, s)!; const m = this.mix.get(s); return m !== undefined && clamp(m) === v ? m : v; };
+      const next = masterLevels(rooms.map((r) => r.map(base)), clamp(percent));
       const failed: string[] = [];
-      for (const s of speakers) {
-        const room = c.speakerRoom.get(s)!.name;
-        try { await this.setSpeakerVolume(c, s, this.speakerVolume(c, s)! + delta, room); } catch { failed.push(room); }
+      for (const [i, r] of rooms.entries()) {
+        for (const [j, s] of r.entries()) {
+          const lvl = next[i]![j]!;
+          this.mix.set(s, lvl);
+          if (clamp(lvl) === this.speakerVolume(c, s)) continue;
+          const room = c.speakerRoom.get(s)!.name;
+          try { await this.setSpeakerVolume(c, s, lvl, room); } catch { failed.push(room); this.mix.delete(s); }
+        }
       }
       if (failed.length) throw new MusicError(502, 'ha_refused', `Home Assistant did not change the volume in ${joinNames([...new Set(failed)])}.`);
       this.deps.zones.touch(user);
@@ -620,6 +659,28 @@ export class MusicRooms {
     this.deps.prefs.set(`room:${id}`, { hidden });
     return this.state(user);
   }
+}
+
+/**
+ * The All rooms slider: every speaker moves by one step, the step chosen so the
+ * average over the ROOMS (a room = the average of its speakers, each held to
+ * 0..100) is `target`, as the page shows it. `rooms` holds each room's speaker
+ * levels. Returns the levels before holding them to 0..100, so a room pushed
+ * past 0 keeps its place in the mix when the slider comes back up. The page's
+ * preview (masterLevels in music-view.js) is the same rule.
+ */
+export function masterLevels(rooms: number[][], target: number): number[][] {
+  const live = rooms.filter((r) => r.length);
+  if (!live.length) return rooms.map(() => []);
+  const held = (v: number) => Math.min(100, Math.max(0, v));
+  const mean = (d: number) => live.reduce((a, r) => a + r.reduce((b, v) => b + held(v + d), 0) / r.length, 0) / live.length;
+  let d = target - mean(0);
+  if (Math.abs(mean(d) - target) > 1e-9) { // a room stops at 0 or 100: the others go further
+    let lo = -200, hi = 200;
+    for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (mean(mid) < target) lo = mid; else hi = mid; }
+    d = (lo + hi) / 2;
+  }
+  return rooms.map((r) => r.map((v) => Math.min(200, Math.max(-100, v + d))));
 }
 
 function speakersOf(z: Zone): string[] { return z.kind === 'room' ? [z.id] : z.members ?? []; }

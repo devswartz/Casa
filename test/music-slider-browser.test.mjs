@@ -1,0 +1,186 @@
+/*
+ * Music volume sliders in a real browser (headless Chromium), against a fake
+ * casa whose speakers lag the way an Echo does: a volume set is answered and
+ * polled with the OLD level for a while, then the new one, rounded to the
+ * Echo's 10 % steps. Devon's report (2026-12-20): the slider jumped back to the
+ * old level, then the speaker changed, then the slider jumped again. Here the
+ * slider must follow the finger, never be re-rendered under it, send the level
+ * throttled (newest answer wins) and always the final one, keep the let-go
+ * value until the speaker agrees, and on a failure say why and go back.
+ * Skipped, visibly, when playwright or a browser is not on this machine.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { extname, join } from 'node:path';
+
+let pw = null;
+try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
+// The browser playwright expects, else any Chromium playwright has installed on this machine.
+const CHROME = (() => {
+  if (!pw) return null;
+  if (existsSync(pw.chromium.executablePath())) return pw.chromium.executablePath();
+  const root = join(homedir(), '.cache/ms-playwright');
+  const dirs = existsSync(root) ? readdirSync(root).filter((d) => /^chromium-\d+$/.test(d)).sort().reverse() : [];
+  return dirs.map((d) => join(root, d, 'chrome-linux64/chrome')).find((f) => existsSync(f)) ?? null;
+})();
+const HAVE = Boolean(CHROME);
+const launch = () => pw.chromium.launch({ executablePath: CHROME });
+const WEB = new URL('../web/', import.meta.url).pathname;
+const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
+
+// The page: the real music-view.js with a fake casa in the page (fetch-like api).
+const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="/assets/music.css"><style>input[type=range]{width:300px}</style></head><body><div id="host"></div>
+<script type="module">
+import { createMusic } from '/assets/music-view.js';
+const room = (id, name, volume, on) => ({ id, name, floor: 'up', status: on ? 'playing' : 'off', on, other: null, volume, can_play: true, note: null, hidden: false });
+const F = window.F = {
+  // What the speakers really are, and what HA reports (lagging behind).
+  real: { office: 20, kitchen: 60, bedroom: 30 }, seen: { office: 20, kitchen: 60, bedroom: 30 },
+  lagMs: 1200, delays: [], fail: null, calls: [], gets: 0,
+  state() {
+    const rooms = [room('office', 'Office', F.seen.office, true), room('kitchen', 'Kitchen', F.seen.kitchen, true), room('bedroom', 'Master Bedroom', F.seen.bedroom, false)];
+    return { spotify: { configured: true, linked: true, reason: null, account: { display_name: 'Devon', premium: true }, missing_scopes: [] },
+      now: { playing: true, title: 'Song', artist: 'A', album: 'B', art: null, uri: 'spotify:track:1', duration_ms: 200000, progress_ms: 1000, shuffle: false, repeat: 'off', disallows: [], rooms: ['office', 'kitchen'], label: 'Office and Kitchen', elsewhere: null },
+      idle_reason: null, rooms, floors: [{ id: 'up', name: 'Upstairs', rooms: ['office', 'kitchen', 'bedroom'] }], chips: [], rooms_reason: null, via: null, updated_at: new Date().toISOString() };
+  },
+  // The Echo takes the level a while later, in its own 10 % steps.
+  setLater(id, v) { F.real[id] = v; setTimeout(() => { if (F.real[id] === v) F.seen[id] = Math.round(v / 10) * 10; }, F.lagMs); },
+};
+const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body });
+async function api(path, opts = {}) {
+  const method = opts.method || 'GET';
+  if (method === 'GET') { F.gets++; return reply(F.state()); }
+  const body = JSON.parse(opts.body || '{}');
+  const call = { path, percent: body.percent, at: performance.now() };
+  F.calls.push(call);
+  await new Promise((r) => setTimeout(r, F.delays.length ? F.delays.shift() : 60));
+  if (F.fail) return reply({ error: 'ha_refused', reason: F.fail }, 502);
+  const m = path.match(/rooms\\/([^/]+)\\/volume$/);
+  if (m) F.setLater(m[1], body.percent);
+  else if (path.endsWith('/volume')) {
+    const on = ['office', 'kitchen'];
+    const avg = on.reduce((a, id) => a + F.real[id], 0) / on.length;
+    for (const id of on) F.setLater(id, Math.max(0, Math.min(100, Math.round(F.real[id] + body.percent - avg))));
+  }
+  call.answered = performance.now();
+  return reply(F.state()); // stale: HA has not caught up yet
+}
+const host = document.getElementById('host');
+window.M = createMusic({ host: () => host, api, timing: { throttle: 150, pending: 2500, poll: 250, again: 300 } });
+window.M.show();
+// Every frame: what each slider shows, and whether it is still the same element.
+window.trace = [];
+requestAnimationFrame(function rec() {
+  const o = host.querySelector('[data-rvol="office"]'), k = host.querySelector('[data-rvol="kitchen"]'), m = host.querySelector('[data-master]');
+  window.trace.push({ t: performance.now(), office: o && Number(o.value), kitchen: k && Number(k.value), master: m && Number(m.value), oMark: o?.__mark, mMark: m?.__mark, note: host.querySelector('.mu-note')?.textContent || '' });
+  requestAnimationFrame(rec);
+});
+</script></body></html>`;
+
+async function boot() {
+  const srv = createServer((q, s) => {
+    const u = q.url.split('?')[0];
+    if (u === '/t.html') { s.writeHead(200, { 'content-type': 'text/html' }); return s.end(PAGE); }
+    const f = join(WEB, u);
+    if (u.includes('..') || !existsSync(f)) { s.writeHead(404); return s.end(); }
+    s.writeHead(200, { 'content-type': mime[extname(f)] || 'text/plain' }); s.end(readFileSync(f));
+  });
+  await new Promise((r) => srv.listen(0, r));
+  return { srv, url: `http://localhost:${srv.address().port}/t.html` };
+}
+
+/** Drag a range input from its value to `to`, in `steps` moves `ms` apart; release unless told not to. */
+async function drag(page, sel, from, to, { steps = 20, ms = 40, up = true } = {}) {
+  const r = await page.locator(sel).boundingBox();
+  // Chromium's thumb: a 16 px thumb travels the width less the thumb.
+  const x = (v) => r.x + 8 + (r.width - 16) * (v / 100);
+  const y = r.y + r.height / 2;
+  await page.mouse.move(x(from), y);
+  await page.mouse.down();
+  // From here on the finger is down: this element must survive until it is lifted.
+  const t0 = await page.evaluate((s) => { document.querySelector(s).__mark = 'drag'; return performance.now(); }, sel);
+  for (let i = 1; i <= steps; i++) { await page.mouse.move(x(from + ((to - from) * i) / steps), y); await page.waitForTimeout(ms); }
+  const tUp = await page.evaluate(() => performance.now()); // the last moment the finger is surely down
+  if (up) await page.mouse.up();
+  return { t0, tUp };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('room slider: follows the finger, never re-rendered while held, throttled sends, newest answer wins, keeps the let-go value through stale reads', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+  const browser = await launch();
+  const t = await boot();
+  try {
+    const page = await browser.newPage({ viewport: { width: 600, height: 900 } });
+    await page.goto(t.url);
+    await page.waitForSelector('[data-rvol="office"]');
+    // The first request is slow: its (older) answer arrives after newer ones and must not count.
+    await page.evaluate(() => { F.delays = [900, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50]; window.trace.length = 0; });
+    const { t0, tUp } = await drag(page, '[data-rvol="office"]', 20, 73, { steps: 24, ms: 45 });
+    await sleep(4500); // past the Echo's lag and the pending window, polls running all along
+    const { trace, calls, seen } = await page.evaluate(() => ({ trace: window.trace, calls: F.calls, seen: F.seen }));
+    const during = trace.filter((f) => f.t >= t0 && f.t <= tUp);
+    const after = trace.filter((f) => f.t > tUp + 50);
+    // While held: the same element the whole time, and the value only ever goes up with the finger.
+    assert.ok(during.length > 10, 'frames were recorded');
+    assert.ok(during.every((f) => f.oMark === "drag"), `the slider under the finger was never re-rendered: ${JSON.stringify(during.filter((f) => f.oMark !== "drag").slice(0, 3))} of ${during.length}`);
+    for (let i = 1; i < during.length; i++) assert.ok(during[i].office >= during[i - 1].office, `jumped back while dragging: ${during[i - 1].office} → ${during[i].office}`);
+    // Throttled: fewer sends than moves, but more than one; the last one is the final value.
+    const offs = calls.filter((c) => /rooms\/office\/volume$/.test(c.path));
+    assert.ok(offs.length >= 3 && offs.length < 24, `throttled sends (${offs.length})`);
+    for (let i = 1; i < offs.length; i++) assert.ok(offs[i].at - offs[i - 1].at >= 120, 'sends are at least ~150 ms apart');
+    const final = offs.at(-1).percent;
+    assert.ok(Math.abs(final - 73) <= 2, `final level sent on release (${final})`);
+    // After release: stays at the let-go value through stale answers and polls, until the speaker agrees.
+    const back = after.find((f) => f.office !== final && f.office !== seen.office);
+    assert.equal(back, undefined, `slider moved off the let-go value: ${JSON.stringify(back)}`);
+    assert.ok(after.slice(0, 20).every((f) => f.office === final), 'kept at the let-go value right after release');
+    assert.ok(after.every((f) => !f.note), 'no error shown');
+    // In the end the page shows what the speaker says (the Echo rounded it to its step).
+    assert.equal(after.at(-1).office, seen.office);
+    assert.ok(Math.abs(seen.office - final) < 10);
+    assert.ok((await page.evaluate(() => F.gets)) > 5, 'the page kept polling');
+  } finally { await browser.close(); t.srv.close(); }
+});
+
+test('All rooms slider: the rooms move with it, the master stays where it was let go; a refused change says why and goes back', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+  const browser = await launch();
+  const t = await boot();
+  try {
+    const page = await browser.newPage({ viewport: { width: 600, height: 900 } });
+    await page.goto(t.url);
+    await page.waitForSelector('[data-master]');
+    assert.equal(await page.locator('[data-master]').inputValue(), '40');
+    await page.evaluate(() => { window.trace.length = 0; });
+    const { t0 } = await drag(page, '[data-master]', 40, 60, { steps: 10, ms: 50, up: false });
+    // Mid-drag: both room sliders follow by the same step, before any repaint.
+    const mid = await page.evaluate(() => ({ m: Number(document.querySelector('[data-master]').value), o: Number(document.querySelector('[data-rvol="office"]').value), k: Number(document.querySelector('[data-rvol="kitchen"]').value) }));
+    assert.equal(mid.k - mid.o, 40, 'the mix is kept');
+    assert.ok(Math.abs((mid.o + mid.k) / 2 - mid.m) <= 1, `rooms average the master (${JSON.stringify(mid)})`);
+    await page.mouse.up();
+    const tUp = await page.evaluate(() => performance.now());
+    await sleep(4000);
+    const { trace, calls } = await page.evaluate(() => ({ trace: window.trace, calls: F.calls }));
+    const during = trace.filter((f) => f.t >= t0 && f.t <= tUp);
+    assert.ok(during.every((f) => f.mMark === 'drag'), 'the master was never re-rendered under the finger');
+    for (let i = 1; i < during.length; i++) assert.ok(during[i].master >= during[i - 1].master, 'master never jumped back');
+    const ms = calls.filter((c) => /\/music\/volume$/.test(c.path));
+    const final = ms.at(-1).percent;
+    assert.ok(Math.abs(final - 60) <= 2, `final master level sent (${final})`);
+    const after = trace.filter((f) => f.t > tUp + 50);
+    assert.ok(after.every((f) => Math.abs(f.master - final) <= 5), `master stayed at ${final}: ${[...new Set(after.map((f) => f.master))]}`);
+    assert.equal(after.at(-1).kitchen - after.at(-1).office, 40, 'mix kept after the speakers report');
+
+    // A refusal: the reason shows, and the slider goes back to what the speaker says.
+    const before = await page.evaluate(() => Number(document.querySelector('[data-rvol="office"]').value));
+    await page.evaluate(() => { F.fail = 'Home Assistant did not change the volume in Office.'; });
+    await drag(page, '[data-rvol="office"]', before, 90, { steps: 8, ms: 40 });
+    await page.waitForFunction(() => /did not change the volume in Office/.test(document.querySelector('.mu-note.bad')?.textContent || ''), null, { timeout: 3000 });
+    await page.waitForFunction((b) => Number(document.querySelector('[data-rvol="office"]').value) === b, before, { timeout: 3000 });
+  } finally { await browser.close(); t.srv.close(); }
+});

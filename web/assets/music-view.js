@@ -42,6 +42,68 @@ export const fmtTime = (ms) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
+/* ------------------------------------------------------------------ volume */
+
+/** An Echo moves in steps of 10 %: a reading closer than this to what was asked is the speaker agreeing. */
+export const VOLUME_STEP = 10;
+
+/**
+ * The All rooms rule (same as masterLevels in src/music-rooms.ts): every level
+ * moves by one step, chosen so the average over the rooms (each held to
+ * 0..100) is `target`. `rooms` is each room's levels; the answer is before
+ * holding to 0..100, so a room pushed past 0 keeps its place in the mix.
+ */
+export function masterLevels(rooms, target) {
+  const live = rooms.filter((r) => r.length);
+  if (!live.length) return rooms.map(() => []);
+  const held = (v) => Math.min(100, Math.max(0, v));
+  const mean = (d) => live.reduce((a, r) => a + r.reduce((b, v) => b + held(v + d), 0) / r.length, 0) / live.length;
+  let d = target - mean(0);
+  if (Math.abs(mean(d) - target) > 1e-9) {
+    let lo = -200, hi = 200;
+    for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (mean(mid) < target) lo = mid; else hi = mid; }
+    d = (lo + hi) / 2;
+  }
+  return rooms.map((r) => r.map((v) => Math.min(200, Math.max(-100, v + d))));
+}
+
+/** The All rooms slider's value: the average of the rooms on. */
+export const masterOf = (st) => {
+  const v = (st?.rooms || []).filter((r) => r.on && typeof r.volume === 'number').map((r) => r.volume);
+  return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : null;
+};
+
+/**
+ * What the sliders show: the state, with each slider the person moved kept at
+ * THEIR value until the speaker agrees (within VOLUME_STEP) or `until` passes.
+ * `pend` maps a room id, or '*' for All rooms, to { value, until, live, base? }:
+ * `live` while the finger is down or the newest request is unanswered (never
+ * settled then); `base` the room levels when an All rooms drag began (its preview).
+ * Pure: answers { st, master, settled: [keys the server now agrees on or that timed out] }.
+ */
+export function volumeView(st, pend, now = Date.now()) {
+  if (!st?.rooms || !pend?.size) return { st, master: masterOf(st), settled: [] };
+  const settled = [];
+  const keep = (k, server) => {
+    const p = pend.get(k);
+    if (!p) return false;
+    if (p.live) return true;
+    if (now >= p.until || (typeof server === 'number' && Math.abs(server - p.value) < VOLUME_STEP)) { settled.push(k); return false; }
+    return true;
+  };
+  const rooms = st.rooms.map((r) => ({ ...r }));
+  const out = { ...st, rooms };
+  const m = pend.get('*');
+  const masterKept = m && keep('*', masterOf(st));
+  if (masterKept && m.base) {
+    const ids = Object.keys(m.base).filter((id) => rooms.some((r) => r.id === id && r.on && !pend.has(id)));
+    const lv = masterLevels(ids.map((id) => [m.base[id]]), m.value);
+    ids.forEach((id, i) => { rooms.find((r) => r.id === id).volume = Math.round(Math.min(100, Math.max(0, lv[i][0]))); });
+  }
+  for (const r of rooms) if (typeof r.volume === 'number' && keep(r.id, r.volume)) r.volume = pend.get(r.id).value;
+  return { st: out, master: masterKept ? m.value : masterOf(out), settled };
+}
+
 const note = (text, bad = true) => `<p class="mu-note${bad ? ' bad' : ''}" role="${bad ? 'alert' : 'status'}">${esc(text)}</p>`;
 const cover = (url, glyph = 'music_note', cls = '') => `<span class="mu-art${cls ? ` ${cls}` : ''}">${url ? `<img loading="lazy" decoding="async" alt="" src="${esc(url)}">` : svg(glyph)}</span>`;
 /** Shuffle and repeat are not in the shared glyph table: drawn here, same currentColor rules. */
@@ -156,7 +218,7 @@ export function tileHtml(r, ctx) {
  * The Where panel: chips, one volume for every room on, then each floor's
  * rooms. `pick` (a Set) is the rooms chosen while nothing plays.
  */
-export function whereHtml(st, { pick = new Set(), busy = new Set(), edit = false } = {}) {
+export function whereHtml(st, { pick = new Set(), busy = new Set(), edit = false, master: mv = null } = {}) {
   if (!st) return '<p class="mu-dim">Finding the rooms…</p>';
   const live = Boolean(st.now);
   const on = new Set((st.rooms || []).filter((r) => r.on).map((r) => r.id));
@@ -167,9 +229,10 @@ export function whereHtml(st, { pick = new Set(), busy = new Set(), edit = false
   const chips = `<div class="mu-chips" role="group" aria-label="Quick rooms">
     ${(st.chips || []).map((c) => `<button type="button" class="mu-chip${sel.size && same(c.rooms) ? ' on' : ''}" data-chip="${esc(c.id)}" aria-pressed="${sel.size > 0 && same(c.rooms)}">${esc(c.name)}</button>`).join('')}
     ${sel.size ? `<button type="button" class="mu-chip off" data-alloff>${live ? 'All off' : 'Clear'}</button>` : ''}</div>`;
-  const onVols = (st.rooms || []).filter((r) => r.on && typeof r.volume === 'number').map((r) => r.volume);
+  const onVols = (st.rooms || []).filter((r) => r.on && typeof r.volume === 'number');
+  const mval = typeof mv === 'number' ? Math.round(mv) : masterOf(st);
   const master = live && onVols.length > 1
-    ? `<label class="mu-master">${GLYPH.volume}<span>All rooms</span><input type="range" min="0" max="100" step="1" value="${Math.round(onVols.reduce((a, b) => a + b, 0) / onVols.length)}" data-master aria-label="Volume in every room playing"><output>${Math.round(onVols.reduce((a, b) => a + b, 0) / onVols.length)}</output></label>` : '';
+    ? `<label class="mu-master">${GLYPH.volume}<span>All rooms</span><input type="range" min="0" max="100" step="1" value="${mval}" data-master aria-label="Volume in every room playing"><output>${mval}</output></label>` : '';
   const ctx = { live, pick, busy, edit, onCount: on.size };
   const byId = new Map(st.rooms.map((r) => [r.id, r]));
   const shown = new Set();
@@ -243,10 +306,21 @@ export function sheetHtml(st, sh) {
 
 /* ------------------------------------------------------------------ the page */
 
-export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.confirm(m) }) {
-  const S = { on: false, st: null, err: null, note: null, pick: new Set(), busy: new Set(), edit: false, sheet: null, at: 0, drag: 0, lists: {} };
+export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.confirm(m), timing = {} }) {
+  const S = { on: false, st: null, err: null, note: null, pick: new Set(), busy: new Set(), edit: false, sheet: null, at: 0, drag: 0, lists: {}, dirty: false };
+  /** Volume sends while sliding (ms apart), how long a let-go value outranks the speaker, a lost release. */
+  const T = { throttle: 200, pending: 6000, stuck: 5000, poll: POLL_MS, again: AGAIN_MS, ...timing };
   let timer = null, ticker = null;
-  const volTimers = new Map();
+  /**
+   * One per volume slider ('*' = All rooms): { drag, value, sent, seq, last, timer, input }.
+   * `pend` (key → volumeView's pending) is what the sliders show until the speaker agrees.
+   */
+  const vol = new Map();
+  const pend = new Map();
+  const ctlOf = (k) => { if (!vol.has(k)) vol.set(k, { drag: false, value: null, sent: null, seq: 0, live: 0, last: 0, timer: null, input: 0 }); return vol.get(k); };
+  /** A finger is on a slider (volume or seek): nothing repaints under it. */
+  const dragging = () => S.seeking || [...vol.values()].some((c) => c.drag);
+  const volBusy = () => dragging() || [...vol.values()].some((c) => c.timer || c.live);
   const el = () => host();
   void go;
   /* Change music: the Spotify-style browse sheet (music-browse.js). */
@@ -280,16 +354,28 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
   function paint() {
     const h = frame();
     if (!h || !S.on) return;
+    if (dragging()) { S.dirty = true; return; } // never re-render the slider under the finger
+    S.dirty = false;
     const main = h.querySelector('[data-mu-main]');
     const sp = S.st?.spotify;
+    const v = volumeView(S.st, pend);
+    for (const k of v.settled) pend.delete(k);
+    const focus = document.activeElement?.matches?.('[data-rvol],[data-master]') ? sliderSel(document.activeElement) : null;
     const linked = sp?.configured && sp?.linked;
     main.innerHTML = `<div class="dhd"><h2>Music</h2><button type="button" class="mu-btn ghost mu-refresh" data-refresh aria-label="Refresh">${svg('replay')}</button></div>
       ${S.note ? note(S.note.text, S.note.bad) : ''}
       ${S.err && !S.st ? `<div class="mu-card">${note(S.err)}</div>` : nowHtml(S.st, S.pick, progress())}
-      ${S.st && (linked || S.st.rooms?.length) ? `<h3>Where</h3>${whereHtml(S.st, { pick: S.pick, busy: S.busy, edit: S.edit })}` : ''}
+      ${S.st && (linked || S.st.rooms?.length) ? `<h3>Where</h3>${whereHtml(v.st, { pick: S.pick, busy: S.busy, edit: S.edit, master: v.master })}` : ''}
       ${linked ? `<div class="mu-foot">${accountHtml(sp)}${sp.missing_scopes?.length ? note('Parts of Change music need more Spotify permission: Unlink, then Link Spotify again.', false) : ''}</div>` : ''}`;
     browse.fresh();
+    if (focus) main.querySelector(focus)?.focus?.({ preventScroll: true });
+    // A kept value expires on its own: look again then, so the slider takes the speaker's word.
+    clearTimeout(S.expire);
+    const next = Math.min(...[...pend.values()].filter((p) => !p.live).map((p) => p.until));
+    if (Number.isFinite(next)) S.expire = setTimeout(paint, Math.max(0, next - Date.now()) + 20);
   }
+  const keyOf = (t) => t?.getAttribute?.('data-rvol') ?? (t?.hasAttribute?.('data-master') ? '*' : null);
+  const sliderSel = (t) => { const k = keyOf(t); return k === '*' ? '[data-master]' : `[data-rvol="${globalThis.CSS?.escape ? CSS.escape(k) : k}"]`; };
 
   function paintSheet() {
     const h = frame();
@@ -327,9 +413,9 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     // Spotify reports a skip or a move a moment late: look again once it has caught up.
     clearTimeout(S.again);
     S.again = setTimeout(async () => {
-      if (!S.on || S.busy.size || volTimers.size) return;
+      if (!S.on || S.busy.size || volBusy()) return;
       try { take(await call(`${M}/state?fresh=1`)); paint(); } catch { /* the poll says what is wrong */ }
-    }, AGAIN_MS);
+    }, T.again);
   }
 
   const roomsOn = () => (S.st?.rooms || []).filter((r) => r.on).map((r) => r.id);
@@ -419,7 +505,14 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     if (S.sheet === sh) { document.activeElement?.blur?.(); paintSheet(); }
   }
 
-  /** Sliders: show the number at once, send after a short pause, take the answer once let go. */
+  /**
+   * Sliders. Seek: the number moves at once, the position is sent on release.
+   * Volume: the number moves at once; the level goes to the speaker at most
+   * every T.throttle ms while sliding and always on release; only the newest
+   * request's answer counts; after release the slider keeps the person's value
+   * (pend) until the speaker agrees or T.pending passes. A failure says why and
+   * the slider goes back to what the speaker really says.
+   */
   function onInput(ev) {
     const t = ev.target;
     const out = t.parentElement?.querySelector('output');
@@ -427,23 +520,103 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       const p = t.parentElement?.querySelector('[data-pos]');
       if (p) p.textContent = fmtTime(Number(t.value));
       if (ev.type !== 'change') { S.drag = Date.now(); return; }
-      S.drag = 0;
+      S.drag = 0; S.seeking = false;
       return void act(() => send('PUT', `${M}/player/seek`, { position_ms: Number(t.value) }));
     }
-    const key = t.getAttribute?.('data-rvol') ?? (t.hasAttribute?.('data-master') ? '*' : null);
+    const key = keyOf(t);
     if (key === null) return;
     const v = Number(t.value);
     if (out) out.textContent = String(v);
-    S.drag = Date.now();
-    clearTimeout(volTimers.get(key));
-    volTimers.set(key, setTimeout(() => {
-      volTimers.delete(key);
-      const path = key === '*' ? `${M}/volume` : `${M}/rooms/${encodeURIComponent(key)}/volume`;
-      send('PUT', path, { percent: v }).then((st) => {
-        if (volTimers.size || Date.now() - S.drag < 700) return; // still sliding: the poll catches up
-        S.drag = 0; take(st); paint();
-      }, (e) => { S.drag = 0; say(e.message); });
-    }, 250));
+    const c = ctlOf(key);
+    c.value = v; c.input = Date.now();
+    const p = pend.get(key);
+    pend.set(key, { value: v, until: Infinity, live: true, base: key === '*' ? (p?.base ?? baseOf()) : undefined });
+    if (key === '*') previewMaster(v);
+    if (ev.type === 'change') return release(key);
+    queue(key);
+  }
+
+  /** The room levels an All rooms drag starts from (what the sliders show now). */
+  function baseOf() {
+    const st = volumeView(S.st, new Map([...pend].filter(([k]) => k !== '*'))).st;
+    return Object.fromEntries((st?.rooms || []).filter((r) => r.on && typeof r.volume === 'number').map((r) => [r.id, r.volume]));
+  }
+  /** While the All rooms slider moves, every room's slider moves with it (no repaint under the finger). */
+  function previewMaster() {
+    const v = volumeView(S.st, pend).st;
+    for (const r of v?.rooms || []) {
+      if (!r.on || typeof r.volume !== 'number' || pend.has(r.id)) continue;
+      const i = el()?.querySelector(`[data-rvol="${globalThis.CSS?.escape ? CSS.escape(r.id) : r.id}"]`);
+      if (!i) continue;
+      i.value = String(r.volume);
+      const o = i.parentElement?.querySelector('output');
+      if (o) o.textContent = String(r.volume);
+    }
+  }
+
+  function queue(key) {
+    const c = ctlOf(key);
+    if (c.timer) return; // the trailing send takes the newest value
+    const wait = c.last + T.throttle - Date.now();
+    if (wait <= 0) return sendVol(key);
+    c.timer = setTimeout(() => { c.timer = null; sendVol(key); }, wait);
+  }
+
+  function sendVol(key) {
+    const c = ctlOf(key);
+    if (c.value === null) return;
+    const seq = ++c.seq;
+    c.live = seq; c.sent = c.value; c.last = Date.now();
+    const v = c.value;
+    const path = key === '*' ? `${M}/volume` : `${M}/rooms/${encodeURIComponent(key)}/volume`;
+    send('PUT', path, { percent: v }).then((st) => {
+      if (seq !== c.seq) return; // a newer level was sent: its answer counts, not this one
+      c.live = 0;
+      if (st?.rooms) take(st);
+      settleLater(key);
+      paint();
+    }, (e) => {
+      if (seq !== c.seq) return;
+      c.live = 0;
+      if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+      pend.delete(key);
+      if (key === '*') for (const k of [...pend.keys()]) if (!ctlOf(k).drag && !ctlOf(k).live) pend.delete(k);
+      S.note = { text: e.message, bad: true };
+      // Back to what the speakers really say.
+      call(`${M}/state`).then((st) => { take(st); paint(); }, () => paint());
+      paint();
+    });
+  }
+
+  /** The finger is up and the newest level is answered: the person's value now waits for the speaker. */
+  function settleLater(key) {
+    const c = ctlOf(key);
+    const p = pend.get(key);
+    if (!p || c.drag || c.timer || c.live) return;
+    pend.set(key, { ...p, live: false, until: Math.max((c.released || 0) + T.pending, Date.now() + 1500) });
+  }
+
+  function grab(ev) {
+    const t = ev.target;
+    if (t?.hasAttribute?.('data-seek')) { S.seeking = true; S.drag = Date.now(); return; }
+    const key = keyOf(t);
+    if (key === null || t.disabled) return;
+    const c = ctlOf(key);
+    c.drag = true; c.input = Date.now();
+  }
+  function release(key) {
+    const c = ctlOf(key);
+    c.drag = false; c.released = Date.now();
+    if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+    if (c.value !== null && (c.value !== c.sent || !c.seq)) sendVol(key); // the final level, always
+    else settleLater(key);
+    if (S.dirty && !dragging()) paint();
+  }
+  /** Finger up anywhere (it may have slid off the slider), or the browser took the touch. */
+  function letGo() {
+    if (S.seeking) { S.seeking = false; }
+    for (const [k, c] of vol) if (c.drag) release(k);
+    if (S.dirty && !dragging()) paint();
   }
 
   function tick() {
@@ -463,6 +636,8 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     h.addEventListener('submit', onSubmit);
     h.addEventListener('input', onInput);
     h.addEventListener('change', onInput);
+    for (const e of ['pointerdown', 'touchstart', 'mousedown']) h.addEventListener(e, grab, { passive: true });
+    for (const e of ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'mouseup', 'blur']) globalThis.addEventListener?.(e, letGo, { passive: true });
     globalThis.addEventListener?.('keydown', (e) => { if (e.key === 'Escape' && S.sheet && S.on) closeSheet(); });
   }
 
@@ -474,13 +649,16 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       clearInterval(timer); clearInterval(ticker);
       // What plays and where changes on its own (phones, voice, other people): poll while open.
       timer = setInterval(async () => {
-        if (!S.on || document.hidden || S.busy.size || Date.now() - S.drag < 2000 || volTimers.size) return;
-        if (document.activeElement?.matches?.('input[type=range]')) return;
+        // A release the page never heard (finger lifted outside the window): let go after T.stuck still.
+        for (const [k, c] of vol) if (c.drag && Date.now() - c.input > T.stuck) release(k);
+        if (S.seeking && Date.now() - S.drag > T.stuck) { S.seeking = false; if (S.dirty) paint(); }
+        if (!S.on || document.hidden || S.busy.size || dragging() || Date.now() - S.drag < 2000) return;
+        // A poll answer may be older than a level just set: the pending values (volumeView) outrank it.
         try { take(await call(`${M}/state`)); if (S.note?.bad === false) S.note = null; } catch (e) { S.note = { text: e.message, bad: true }; }
         paint();
-      }, POLL_MS);
+      }, T.poll);
       ticker = setInterval(tick, 1000);
     },
-    hide() { S.on = false; S.sheet = null; browse.close(); clearTimeout(S.again); clearInterval(timer); clearInterval(ticker); timer = ticker = null; paintSheet(); },
+    hide() { S.on = false; S.sheet = null; browse.close(); clearTimeout(S.again); clearTimeout(S.expire); clearInterval(timer); clearInterval(ticker); timer = ticker = null; paintSheet(); },
   };
 }
