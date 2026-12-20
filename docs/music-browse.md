@@ -5,6 +5,50 @@ the Spotify app: **Home**, **Search** and **Your Library** tabs; album,
 playlist and artist pages; Liked Songs; a Queue view; Back navigation;
 skeletons while loading; and a plain, visible error when something fails.
 
+## Search bar (every page)
+
+A big rounded search bar sits at the very top of the sheet on every page
+(Home, Library, album/playlist/artist pages, Queue), between Close/Back and
+Queue. It is 50 px tall with 16.5 px text (iOS does not zoom) and a clear
+button while there is text. The bar is built once per opening and never
+repainted, so typing, the caret and the keyboard are never disturbed.
+
+- Tapping it on any page opens **Search over that page** (Back returns there);
+  on the Search tab it just focuses.
+- Results come **live as you type** (280 ms after typing pauses; an older
+  answer arriving late is dropped). Enter searches at once and closes the
+  keyboard.
+- Empty and focused, it shows **Recent searches**: newest first, each once
+  (case-insensitive), at most 8, each removable (×), plus **Clear**. A query
+  is kept when it is submitted, or when a result from it is opened or played
+  (not every half-typed letter).
+- Recent searches are **per person, on this device**: `localStorage`
+  `casa.music.searches.<user>`, the user from `GET /api/v1/me`. If the person
+  is not known, nothing is kept. They are only query text, never a token.
+- Leaving Search (Back to Home, another tab, closing the sheet) empties the bar.
+
+## Home: Recently played first
+
+Home leads with **Recently played** in large type right under the search bar:
+
+1. A 3-column grid of big art tiles (at most 6): the playlists, albums,
+   artists and Liked Songs the person played from, newest first, **each
+   once**. Playlist/album/artist contexts come first; songs played without a
+   context (a list of songs, which is how casa plays Liked Songs) fold into
+   their album after them. A playlist the person does not follow is looked up
+   by id (at most 6 per load); if Spotify will not describe it (Spotify-made
+   ones may 404 in development mode) the song's album stands in.
+2. **Songs**: a sideways row of the recently played songs themselves (each
+   once, up to 20) with big art. **A tap plays the song now** in the rooms
+   picked, inside the playlist or album it was played from, so the rest
+   follows (an artist or Liked Songs context plays in the song's album, since
+   Spotify cannot start those at a given song).
+
+Then **Your playlists** with **Liked Songs first**, then Your albums and Your
+artists. Without the recently-played permission the Re-link prompt stands
+under "Recently played" and Your playlists + Liked Songs take the big grid
+instead of a row; a refused recently-played says why once.
+
 Everything plays on **rooms**, never devices: the room picker at the top of
 the sheet ("Playing in Office", "Upstairs", "Everywhere") is the same room
 model as the Music page (`docs/music-rooms.md`). Dot, Echo, group and phone
@@ -18,7 +62,7 @@ token ever reaches the browser.
 
 | Route | Answer |
 |---|---|
-| `GET /home` | shelves: recently played, your playlists, your top/recent artists, liked count |
+| `GET /home` | shelves (recent, playlists, albums, artists), `recent_tracks` (songs, each with the `context` a tap plays it in), liked count |
 | `GET /library` | playlists, saved albums, followed artists, Liked Songs entry |
 | `GET /liked` | Liked Songs (first page) |
 | `GET /search?q=&type=` | top result plus songs, artists, albums, playlists; `type` narrows to one kind |
@@ -66,8 +110,9 @@ Vida's) step**: Unlink, then Link Spotify on the Music page.
   `web/assets/music-browse.css`; hooked into `music-view.js` by
   `createBrowse(...)` and the Change music button.
 - Tests: `test/music-browse.test.mjs` (routes, per-person separation,
-  relink, not_shared, escaping, no device words) and
-  `test/music-browse-browser.test.mjs` (Playwright walk, screenshots to
-  `/tmp/mb-*.png`; set `PLAYWRIGHT_FROM` to a directory whose Playwright has
+  relink, not_shared, escaping, no device words, Home order, recently played
+  dedupe/lookups/contexts, recent-search helpers) and
+  `test/music-browse-browser.test.mjs` (Playwright walks incl. the search bar,
+  recents and the Re-link Home, screenshots to `/tmp/ms-*.png`; set `PLAYWRIGHT_FROM` to a directory whose Playwright has
   its browser installed). Fixtures: `fakeBrowseSpotify` in
   `test/music-fixtures.mjs`.
