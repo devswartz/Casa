@@ -295,7 +295,7 @@ export class MusicRooms {
     const st = this.deps.spotify.status(user);
     const on = new Set(this.onRooms(c, user));
     const n = c.now;
-    const elsewhere = n?.active && n.item && !c.carrier ? (n.device?.type === 'Smartphone' ? 'on a phone' : n.device?.type === 'Computer' ? 'on a computer' : n.device?.type === 'Tablet' ? 'on a tablet' : 'outside the rooms casa knows') : null;
+    const elsewhere = n?.active && n.item && !c.carrier ? (n.device?.type === 'Smartphone' ? 'on a phone' : n.device?.type === 'Computer' ? 'on a computer' : n.device?.type === 'Tablet' ? 'on a tablet' : c.zoneErr ? 'somewhere casa can\'t see right now' : 'outside the rooms casa knows') : null;
     const rooms: RoomView[] = c.rooms.map((r) => {
       const sz = r.speakers.map((s) => c.zones.get(s)!).filter(Boolean);
       const held = r.speakers.filter((s) => c.holds.has(s));

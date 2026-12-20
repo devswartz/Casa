@@ -5,10 +5,14 @@ Media → **Music** (`#music`) plays Spotify on the house's Echo Dots through
 Spotify account (Devon and Vida separately); casa never shares one person's
 Spotify with the other.
 
-What it does: link / unlink your Spotify, search (songs, albums, artists,
-playlists) and your playlists. WHERE it plays is a room, floor or Alexa group
-(docs/music-rooms.md): the Rooms list on the same page, built from Home
-Assistant. The `/api/v1/spotify` device, transfer and player routes below are
+What it does:
+- link and unlink your Spotify;
+- search (songs, albums, artists, playlists);
+- your playlists, recently played songs and Liked Songs;
+- seek, shuffle and repeat.
+
+WHERE it plays is a set of **rooms** (docs/music-rooms.md): the page names
+rooms and floors, never a speaker or device. The `/api/v1/spotify` device, transfer and player routes below are
 still there for single-device use.
 
 ## What it cannot do (honestly)
@@ -155,12 +159,20 @@ access).
 | `GET /callback` | Spotify's redirect (HTML page) |
 | `GET /search?q=&type=track,album,artist,playlist` | slimmed results; `reason` when nothing found |
 | `GET /playlists` | this person's playlists |
+| `GET /recent` | recently played tracks `{items, reason}` (scope `user-read-recently-played`) |
+| `GET /liked` | Liked Songs `{items, reason}` (scope `user-library-read`) |
 | `GET /devices` | Connect devices (Echo Dots), `group_note`, `reason` when none |
 | `PUT /transfer {device_id, play?}` | move playback to that speaker |
 | `PUT /play {device_id?, context_uri?, uris?, offset_uri?}` | play an album/artist/playlist, tracks, or resume |
 | `PUT /pause`, `POST /next`, `POST /previous` `{device_id?}` | controls |
 | `PUT /volume {percent, device_id?}` | 0–100 |
 | `GET /now` | what plays, where, progress; `reason` when nothing |
+
+Recent and Liked need two scopes that links made before 2026-12-20 do not
+have. Status lists them in `missing_scopes`. `/recent` and `/liked` answer
+409 `relink_needed` ("link Spotify again (Unlink, then Link Spotify)"), and
+the Music page shows a plain note. Unlinking and linking again grants them.
+Nothing else needs them.
 
 Errors are `{ error, service: "spotify", reason }` with a plain reason:
 `not_configured` 503, `not_linked` 401, `premium_required` 403,

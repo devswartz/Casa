@@ -1,17 +1,125 @@
-# Music by room, floor and group
+# Music by room
 
-Media → **Music** (`#music`) is room-centric, like Sonos: pick a **room**, a
-**floor** or an **Alexa group** (Upstairs, Downstairs, Cooking, Everywhere, ...),
-then a playlist or song, and it plays there. Each zone shows what is playing,
-play/pause and its own volume; a group shows each member with its own slider.
-Design and the live findings behind it:
-`docs/investigations/music-rooms-2026-12-19.md`. Spotify linking, search and
-playlists: `docs/spotify.md`.
+Media → **Music** (`#music`) is about **rooms**, never speakers. The page never
+names an Echo, a Dot, an Alexa group or a Spotify Connect device, and casa's
+errors don't either. It has two parts:
 
-Code: `src/music-zones.ts` (the join), `src/music-routes.ts` (API),
-`web/assets/music-view.js` (page), tests `test/music-zones.test.mjs`.
+- **Now playing** (top): the signed-in person's own Spotify, wherever it plays
+  (started here, on a phone, or by voice). It shows art, title, artist and
+  where it plays ("Office", "Upstairs", "Everywhere", "Playing on a phone").
+  Controls: a seek bar, shuffle, previous, play/pause, next and repeat.
+  **Change music** opens a sheet with Search, Playlists, Recent and Liked. It
+  plays on the rooms chosen at the top of the sheet: the rooms on now, or
+  those picked while nothing plays. When nothing plays, the card says
+  "Nothing playing" and offers *Pick music*.
+- **Where**:
+  - Chips: **Everywhere**, one per floor (**Upstairs**, **Basement**), and
+    **All off**.
+  - One **All rooms** volume when more than one room plays.
+  - Then each floor's rooms as big toggles. Tapping a room adds it to the
+    music or takes it out.
+  - Each room has its own volume, and **Only** (or **Move**) sends the music
+    to that room alone in one tap.
+  - A room playing something else (a timer, the radio by voice) says
+    "Also playing: …".
+  - An offline room is greyed out with the reason.
+  - **Edit rooms** hides and shows rooms.
+  - While nothing plays, tapping rooms picks where the next music goes.
 
-## Where everything comes from
+The page polls `GET /api/v1/music/state` every 3 s while open. It skips a poll
+while a slider is being dragged or an action is running, and every action
+answers with the new state. Code:
+- `src/music-rooms.ts`: the room model, the plan, quiet holds and state.
+- `src/music-zones.ts`: the HA and Spotify join, and the wake.
+- `src/music-routes.ts`: the API.
+- `web/assets/music-view.js` and `web/assets/music.css`: the page.
+
+Tests: `test/music-rooms.test.mjs`, `test/music-view.test.mjs` and
+`test/music-zones.test.mjs`.
+
+## What is possible, and what is not (investigated 2026-12-20)
+
+- **One stream per Spotify account.** Spotify Connect plays on ONE device at a
+  time per account. "Kitchen and Office" is therefore only possible when one
+  Connect device covers both rooms: an **Alexa multi-room group**, which
+  Spotify lists as a device under the group's name.
+- **casa cannot create Alexa groups.**
+  - HA's `alexa_devices` integration has no service to create or edit groups,
+    and no `media_player.join`.
+  - Amazon's group API needs the Amazon account login (a credential step for
+    Devon, not for casa), and it is not public.
+  - So the groups are whatever exists in the Alexa app. casa reads their
+    members from the integration's diagnostics, which need an admin HA token.
+- **Any set of rooms still works**, through a *carrier* and *quiet holds*:
+  1. casa picks the Connect device whose speakers cover the requested rooms
+     with the fewest extra speakers. Ties go to a device Spotify already
+     lists (no wake needed), then to the one already playing.
+  2. Every extra speaker in that group is **held quiet**: its volume is set to
+     0, and its own volume is kept in `casa.db` table `music_room_holds`.
+  3. Holds are released (volume restored) as soon as they are not needed: a
+     different set of rooms, All off, the music stopping, or Spotify moving
+     elsewhere.
+  4. A minute-long reconcile in the server also restores them with no page
+     open.
+  - Example: Kitchen + Office has no exact group, so it plays on *Main floor*
+    with Living Room and Master Bedroom held quiet.
+  - The state's `via` says `room`, `group` or `group_quiet`, plus the quiet
+    room ids. The page says "Master Bedroom is kept silent so the music stays
+    in sync".
+- **Side effect of a hold:** a held Echo also answers Alexa voice requests at
+  volume 0 until it is released. If someone raises a held room's volume (by
+  voice or in the Alexa app) more than 15 s after the hold, casa treats that
+  as the room wanting the music: it drops the hold and lets the room play.
+- **Order of operations when the rooms change** (no blast of sound in a room
+  that should be silent):
+  1. quiet the extras;
+  2. release the holds on rooms that are joining;
+  3. wake the carrier if Spotify doesn't list it;
+  4. play, transfer or resume;
+  5. release the rest.
+- **All off** pauses Spotify and remembers the rooms. Play/resume afterwards
+  puts the music back in the same rooms.
+- **Turning off a room that plays something else** (not this person's
+  Spotify) pauses that speaker through HA.
+- **casa never acts on what it cannot read.** If Spotify or HA cannot be read,
+  state says why (`idle_reason`, `rooms_reason`), and the reconcile does
+  nothing.
+
+## The rooms in this house (live, 2026-12-20)
+
+Rooms are HA **areas** that hold an Alexa speaker, grouped by HA **floor**:
+
+| Floor | Rooms |
+|---|---|
+| Upstairs | Kitchen, Living Room, Master Bedroom, Office |
+| Basement | Basement (both basement Dots are in HA area `tv_area`) |
+
+Alexa groups: Everywhere, Main floor (exactly Upstairs), Upstairs (Living
+Room, Kitchen, Master Bedroom), Downstairs (both basement Dots) and Cooking
+(Kitchen, Living Room). A speaker with no HA area shows as a room named after
+the speaker's place, with id `x_<entity>`.
+
+## API (`/api/v1/music`, `media` surface)
+
+Every change answers with the new state, or a plain `{error, reason}` in room
+words.
+
+| Route | Does |
+|---|---|
+| `GET /state[?fresh=1]` | The fields, in order:<br>• `spotify:{configured,linked,reason,account,missing_scopes}`<br>• `now`: `null`, or `{playing,title,artist,album,art,uri,duration_ms,progress_ms,shuffle,repeat,disallows,rooms[],label,elsewhere}`<br>• `idle_reason`<br>• `rooms[]`: `{id,name,floor,status: playing\|paused\|off\|other\|unavailable,on,other,volume,can_play,note,hidden}`<br>• `floors[]`, `chips[]`<br>• `rooms_reason`, `via`, `updated_at`<br>`fresh=1` asks Spotify now and re-reads HA's registries. |
+| `PUT /rooms` | `{rooms:[ids]}`: the music plays in exactly these rooms. `[]` is All off. |
+| `PUT /rooms/:id/on`, `/off`, `/only` | Adds the room, takes it out, or sends the music to it alone. |
+| `PUT /rooms/:id/volume` | `{percent}`. A held room only updates the volume it gets back. |
+| `PUT /rooms/:id/prefs` | `{hidden}` |
+| `PUT /volume` | `{percent}`: every room playing moves by the same step, keeping the mix. |
+| `PUT /play` | `{context_uri}` or `{uris[, offset_uri]}`, plus optional `rooms`. With no `rooms`, it plays in the rooms on now. With no rooms at all, the answer is 409 `pick_rooms`. |
+| `PUT /player/{pause,resume,next,previous}` | Controls this person's Spotify. Resume after All off puts back the remembered rooms. |
+| `PUT /player/seek` `{position_ms}`, `/player/shuffle` `{on}`, `/player/repeat` `{mode: off\|context\|track}` | Spotify |
+
+The older `/zones` routes (below) are still served. The page no longer uses
+them.
+
+## Zones layer (used underneath)
 
 | What | Source |
 |---|---|
@@ -27,7 +135,7 @@ Code: `src/music-zones.ts` (the join), `src/music-routes.ts` (API),
 The registries and diagnostics are cached 10 minutes (1 minute while the
 members are unknown); `?fresh=1` (the page's refresh button) reads them again.
 Each person's Spotify devices are cached 10 seconds. State is read from casa's
-live HA cache on every request; the page polls every 5 s while open.
+live HA cache on every request; the Music page polls `/state` every 3 s while open.
 
 casa stores only preferences, in `casa.db` table `music_zone_prefs`: `hidden`,
 `sort` (order) and `default_volume` (applied to a room before a zone that is
@@ -78,8 +186,9 @@ Two plays at once on the same zone share one wake.
 A zone casa cannot wake (`can_wake: false`) keeps the plain 409
 `not_on_spotify`: HA reports the speaker (or a member) unavailable, Alexa
 reports it offline, Spotify lists it as restricted, or Spotify is not linked.
-The page shows a wakeable zone as "Wakes when played" (a calm note, not an
-alert) and says "Waking … through Alexa, then playing…" while it waits.
+The room API wakes the same way before it plays, moves or resumes. A failed
+wake says "<room> didn't wake up for Spotify in time, so nothing was played.
+Try again in a moment.", in room words.
 
 **No keepalive.** The only known way to keep an Echo on Spotify's list is to
 play Spotify on it, which is audible; nothing casa can do silently (reading
@@ -88,18 +197,20 @@ on a timer.
 
 ## Play by search (fallback)
 
-A zone Spotify does not list and casa cannot wake can still play by **search**: tick "Play by search instead" on
-that zone, then tap an item. casa sends Alexa the item's words ("Jesus jam
-playlist", "Song by Artist") through HA; Alexa plays its best match on
-Spotify. It is labelled as not exact every time, and it never happens unless
-ticked.
+API only (`PUT /zones/:id/play {search}`); the Music page no longer offers it.
+casa sends Alexa the item's words ("Jesus jam playlist", "Song by Artist")
+through HA, and Alexa plays its best match on Spotify. The answer always
+labels it as not exact.
 
-## What Devon can do
+## What Devon can do (optional, in the Alexa app)
 
-- Office Echo Dot: casa now wakes it by itself when Office, Main floor or
-  Everywhere is played. If a wake keeps failing, check its music service in
-  the Alexa app.
-- More groups: make them in the Alexa app (Devices > + > Combine speakers >
-  Multi-room music); casa picks them up within 10 minutes (or on refresh).
-- Optional: move the Basement bedroom Dot to HA area `basement_bedroom` (it is
-  in `tv_area`, so it shows as "Basement").
+- **Exact groups for the combinations he uses most** (Devices > + > Combine
+  speakers > Multi-room music). Example: "Kitchen + Office". casa then plays
+  them with no rooms held quiet, so voice keeps working in every room. casa
+  picks a new group up within 10 minutes, or on the page's refresh.
+- **Basement bedroom Dot:** move it to HA area `basement_bedroom`. It is in
+  `tv_area` today, so both basement Dots show as one room, "Basement".
+- **Office Dot:** Spotify often drops it from the list, and with it Main floor
+  and Everywhere. casa wakes it when needed, which plays a short audible
+  "Spotify" blip. If waking keeps failing, check its music service in the
+  Alexa app.

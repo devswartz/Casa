@@ -339,6 +339,10 @@ test('HA unreachable: the card still works, the rooms say why', async () => {
   assert.deepEqual(s.rooms, []);
   assert.match(s.rooms_reason, /not connected to Home Assistant/);
   await assert.rejects(m.rooms.setRooms('devon', ['kitchen']), (e) => e.code === 'rooms_unavailable');
+  // On a speaker casa cannot see without HA: never "outside the rooms casa knows" (seen live 2026-12-20).
+  const m2 = make({ ha: { connected: false } });
+  Object.assign(m2.spotify.player('devon'), { device: 'bed', playing: true, item: ITEM });
+  assert.equal((await m2.rooms.state('devon')).now.label, "Playing somewhere casa can't see right now");
 });
 
 test('hiding a room takes it out of floors and chips, never out of the room list', async () => {
