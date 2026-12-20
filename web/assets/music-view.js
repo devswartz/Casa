@@ -26,6 +26,7 @@ import { svg } from './icons.js?v=117';
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
 const POLL_MS = 3000;
+const AGAIN_MS = 1500;
 
 /** A casa error body → its plain reason. */
 export function reasonOf(data, status) {
@@ -319,6 +320,12 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     finally { ids.forEach((i) => S.busy.delete(i)); }
     paint();
     if (S.sheet) paintSheet();
+    // Spotify reports a skip or a move a moment late: look again once it has caught up.
+    clearTimeout(S.again);
+    S.again = setTimeout(async () => {
+      if (!S.on || S.busy.size || volTimers.size) return;
+      try { take(await call(`${M}/state?fresh=1`)); paint(); } catch { /* the poll says what is wrong */ }
+    }, AGAIN_MS);
   }
 
   const roomsOn = () => (S.st?.rooms || []).filter((r) => r.on).map((r) => r.id);
@@ -470,6 +477,6 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       }, POLL_MS);
       ticker = setInterval(tick, 1000);
     },
-    hide() { S.on = false; S.sheet = null; clearInterval(timer); clearInterval(ticker); timer = ticker = null; paintSheet(); },
+    hide() { S.on = false; S.sheet = null; clearTimeout(S.again); clearInterval(timer); clearInterval(ticker); timer = ticker = null; paintSheet(); },
   };
 }

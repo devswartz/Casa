@@ -33,7 +33,7 @@
  */
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
-import { MusicError, type MusicZones, type Zone, type ZonesResult } from './music-zones.js';
+import { MusicError, WAKE_PHRASE, type MusicZones, type Zone, type ZonesResult } from './music-zones.js';
 import { SpotifyError } from './spotify.js';
 
 export interface RoomsSpotify {
@@ -45,6 +45,8 @@ export interface RoomsSpotify {
   seek(user: string, ms: number): Promise<void>;
   shuffle(user: string, on: boolean): Promise<void>;
   repeat(user: string, mode: 'off' | 'context' | 'track'): Promise<void>;
+  /** Spotify's speaker list, to pick up a carrier's new id after a wake. */
+  devices?(user: string): Promise<Array<{ id: string | null; name: string; restricted?: boolean }>>;
 }
 
 export type RoomStatus = 'playing' | 'paused' | 'off' | 'other' | 'unavailable';
@@ -129,9 +131,15 @@ export interface MusicRoomsDeps {
   /** Room preferences (hidden), stored as `room:<id>` in the zone prefs table. */
   prefs: { all(): Map<string, { hidden: boolean }>; set(id: string, p: { hidden: boolean }): unknown };
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** A carrier Spotify lists but cannot reach: tries after the wake, this far apart. */
+  rewakeTries?: number;
+  rewakeEveryMs?: number;
 }
 
 const NOW_TTL_MS = 2_500;
+/** How long a pause or play casa just made wins over Spotify's lagging answer. */
+const EXPECT_MS = 4_000;
 /** A held speaker reporting a volume within this long after casa set it to 0 is HA catching up, not a person. */
 const HOLD_SETTLE_MS = 15_000;
 const norm = (s: string) => s.toLowerCase().replace(/[’']/g, '').replace(/\s+/g, ' ').trim();
@@ -150,6 +158,8 @@ export function joinNames(names: string[]): string {
 
 export class MusicRooms {
   private nowCache = new Map<string, { at: number; now: any; err: string | null }>();
+  /** What casa just told Spotify to do: Spotify's own answer lags a second or two behind a pause or a play. */
+  private expect = new Map<string, { playing: boolean; until: number }>();
   /** Turned off while paused: the rooms it was in, so play resumes there (holds and all). */
   private parked = new Map<string, { device: string | null; rooms: string[] }>();
   private locks = new Map<string, Promise<unknown>>();
@@ -176,11 +186,15 @@ export class MusicRooms {
       try { out = { at: this.clock(), now: await this.deps.spotify.nowPlaying(user), err: null }; }
       catch (e) { out = { at: this.clock(), now: null, err: e instanceof SpotifyError ? e.message : `Spotify could not be asked (${(e as Error)?.message ?? e}).` }; }
     }
+    const x = this.expect.get(user);
+    if (x && (this.clock() > x.until || !out.now?.active || out.now.playing === x.playing)) this.expect.delete(user);
+    else if (x) out = { ...out, now: { ...out.now, playing: x.playing } };
     this.nowCache.set(user, out);
     return out;
   }
 
   private touch(user: string) { this.nowCache.delete(user); this.deps.zones.touch(user); }
+  private expecting(user: string, playing: boolean) { this.expect.set(user, { playing, until: this.clock() + EXPECT_MS }); }
 
   private async ctx(user: string, fresh = false, topo = false): Promise<Ctx> {
     const [zr, np] = await Promise.all([
@@ -418,7 +432,7 @@ export class MusicRooms {
   private async off(user: string, c: Ctx): Promise<void> {
     const dev = c.now?.active ? c.now.device?.id ?? null : null;
     const onBefore = this.onRooms(c, user);
-    if (c.now?.playing) await this.deps.spotify.command(user, 'pause', dev ?? undefined);
+    if (c.now?.playing) { await this.deps.spotify.command(user, 'pause', dev ?? undefined); this.expecting(user, false); }
     if (onBefore.length) this.parked.set(user, { device: dev, rooms: onBefore });
     const failed: string[] = [];
     for (const h of [...c.holds.values()]) { try { await this.release(c, h); } catch { failed.push(c.speakerRoom.get(h.speaker)?.name ?? 'a room'); } }
@@ -450,15 +464,53 @@ export class MusicRooms {
     if (!device) device = (await this.deps.zones.wakeOnce(user, zone, c.Z!)).id;
     // 4. Play, move, or resume.
     const curDev = c.now?.active ? c.now.device?.id ?? null : null;
-    if (music) await this.deps.spotify.play(user, { device_id: device, ...music });
-    else if (curDev !== device) await this.deps.spotify.transfer(user, device, true);
-    else if (!c.now?.playing) await this.deps.spotify.play(user, { device_id: device });
+    const go = async (id: string) => {
+      if (music) await this.deps.spotify.play(user, { device_id: id, ...music });
+      else if (curDev !== id) await this.deps.spotify.transfer(user, id, true);
+      else if (!c.now?.playing) await this.deps.spotify.play(user, { device_id: id });
+    };
+    try { await go(device); } catch (e) {
+      if (!(e instanceof SpotifyError && e.code === 'spotify_not_found')) throw e;
+      await this.rewake(user, zone, label, device, go);
+    }
+    this.expecting(user, true);
     this.parked.delete(user);
     // 5. Speakers held for another carrier (now silent: Spotify left it) go back.
     const keep = new Set(quiet);
     const failed: string[] = [];
     for (const h of [...c.holds.values()]) if (!keep.has(h.speaker)) { try { await this.release(c, h); } catch { failed.push(c.speakerRoom.get(h.speaker)?.name ?? 'a room'); } }
     if (failed.length) throw new MusicError(502, 'ha_refused', `Playing in ${label}, but casa could not put ${joinNames(failed)} back to its own volume. It will try again.`);
+  }
+
+  /**
+   * Spotify still lists the carrier but cannot reach it (an Echo that went to
+   * sleep stays on the list for a while). Wake it through Alexa, then try again
+   * a few times, picking up a new id if Spotify gives it one. Still unreachable:
+   * the wake is paused again and the reason says which room.
+   */
+  private async rewake(user: string, zone: Zone, label: string, device: string, go: (id: string) => Promise<void>): Promise<void> {
+    const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const tries = this.deps.rewakeTries ?? 4;
+    const every = this.deps.rewakeEveryMs ?? 2_500;
+    await this.deps.zones.service('play_media', { entity_id: zone.entity_id, media_content_id: WAKE_PHRASE, media_content_type: 'SPOTIFY' }, `wake ${label} for Spotify`);
+    let id = device;
+    let last: unknown = null;
+    for (let i = 0; i < tries; i++) {
+      await sleep(every);
+      if (this.deps.spotify.devices) {
+        try {
+          const hit = (await this.deps.spotify.devices(user)).find((d) => d.id && !d.restricted && norm(d.name) === norm(zone.name));
+          if (hit?.id) id = hit.id;
+        } catch { /* the play below says what is wrong */ }
+      }
+      try { await go(id); this.nowCache.delete(user); return; } catch (e) {
+        last = e;
+        if (!(e instanceof SpotifyError && e.code === 'spotify_not_found')) break;
+      }
+    }
+    await this.deps.zones.service('media_pause', { entity_id: zone.entity_id }, `pause the wake in ${label}`).catch(() => undefined);
+    if (last instanceof SpotifyError && last.code !== 'spotify_not_found') throw last;
+    throw new MusicError(409, 'wake_failed', `casa woke ${label} through Alexa, but Spotify still could not reach it after ${Math.round((tries * every) / 1000)} seconds, so nothing was played there. Try again, or say "Alexa, play Spotify" in ${label}.`);
   }
 
   async roomOn(user: string, id: string): Promise<MusicState> {
@@ -510,6 +562,7 @@ export class MusicRooms {
       if (what === 'resume') await this.deps.spotify.play(user, { device_id: c.now.device?.id ?? undefined });
       else await this.deps.spotify.command(user, what);
     } catch (e) { this.touch(user); this.roomly(c, e); }
+    if (what === 'pause' || what === 'resume') this.expecting(user, what === 'resume');
     this.touch(user);
     return this.state(user, { fresh: true });
   }

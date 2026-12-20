@@ -75,8 +75,16 @@ Tests: `test/music-rooms.test.mjs`, `test/music-view.test.mjs` and
   1. quiet the extras;
   2. release the holds on rooms that are joining;
   3. wake the carrier if Spotify doesn't list it;
-  4. play, transfer or resume;
+  4. play, transfer or resume. An Echo that has gone to sleep can stay on
+     Spotify's list while Spotify answers "device not found" (seen live on the
+     Office Dot, 2026-12-20). Then casa wakes that room through Alexa
+     ("Spotify"), and tries again 4 times, 2.5 s apart, taking a new id if
+     Spotify lists one. If it still fails, casa pauses the wake and answers
+     **409 `wake_failed`** naming the room;
   5. release the rest.
+- **Pause and play answer at once.** Spotify reports a pause or a play a
+  second or two late. For 4 s casa's answer shows what it just did, and the
+  page looks again 1.5 s after any action to pick up a skip or a move.
 - **All off** pauses Spotify and remembers the rooms. Play/resume afterwards
   puts the music back in the same rooms.
 - **Turning off a room that plays something else** (not this person's

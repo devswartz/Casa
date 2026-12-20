@@ -64,7 +64,7 @@ function make(o = {}) {
   const clock = { t: 1_800_000_000_000 };
   const sleep = async (ms) => { clock.t += ms; await new Promise((r) => setImmediate(r)); };
   const zones = new MusicZones({ ha, spotify, prefs, now: () => clock.t, sleep, wakeWaitMs: 4000, wakePollMs: 1000 });
-  const rooms = new MusicRooms({ zones, spotify, holds, prefs, now: () => clock.t });
+  const rooms = new MusicRooms({ zones, spotify, holds, prefs, now: () => clock.t, sleep, rewakeTries: 2, rewakeEveryMs: 1000 });
   return { ha, spotify, prefs, holds, zones, rooms, clock, dir };
 }
 const vols = (ha) => ha.calls.filter((c) => c.service === 'volume_set').map((c) => [c.data.entity_id.replace('media_player.', ''), Math.round(c.data.volume_level * 100)]);
@@ -323,10 +323,10 @@ test('errors are in room words: a wake that fails, an offline room, no group cov
     assert.doesNotMatch(e.message, DEVICE_WORDS);
     return true;
   });
-  // Spotify losing the device mid-play.
+  // Spotify losing the device mid-play, and the wake not bringing it back.
   const l = make();
   l.spotify.failPlay = new SpotifyError(404, 'spotify_not_found', 'Spotify could not find Kitchen Alexa.');
-  await assert.rejects(l.rooms.play('devon', { context_uri: 'spotify:playlist:p1' }, ['kitchen']), (e) => e.code === 'spotify_not_found' && !DEVICE_WORDS.test(e.message));
+  await assert.rejects(l.rooms.play('devon', { context_uri: 'spotify:playlist:p1' }, ['kitchen']), (e) => e.code === 'wake_failed' && /^Kitchen/.test(e.message) && !DEVICE_WORDS.test(e.message));
   // Unknown room.
   await assert.rejects(l.rooms.setRooms('devon', ['garage']), (e) => e.status === 404 && e.code === 'no_such_room');
 });
@@ -444,4 +444,42 @@ test('routes: state, rooms, play, player and volume through Fastify; bad input i
   assert.equal(r.body.error, 'no_such_room');
   const closed = await app({ closed: true });
   assert.equal((await closed.call('GET', `${M}/state`)).status, 404, 'behind the media surface');
+});
+
+test('play: Spotify lists the room but cannot reach it (asleep): casa wakes it through Alexa and tries again', async () => {
+  const m = make({ spotify: { devices: [...SP_DEVICES, { id: 'off', name: 'Office Echo Dot', type: 'Speaker', is_active: false, restricted: false }] } });
+  const r = new MusicRooms({ zones: m.zones, spotify: m.spotify, holds: m.holds, prefs: m.prefs, now: () => m.clock.t, sleep: async (ms) => { m.clock.t += ms; }, rewakeTries: 3, rewakeEveryMs: 1000 });
+  const play = m.spotify.play;
+  let misses = 2;
+  m.spotify.play = async (u, o) => { if (misses > 0) { misses--; m.spotify.calls.push(['play-miss', u, o]); throw new SpotifyError(404, 'spotify_not_found', 'Device not found'); } return play(u, o); };
+  const s = await r.play('devon', { context_uri: 'spotify:playlist:p' }, ['office']);
+  const wake = m.ha.calls.find((c) => c.service === 'play_media');
+  assert.equal(wake.data.media_content_id, WAKE_PHRASE);
+  assert.equal(wake.data.entity_id, 'media_player.office_echo_dot');
+  assert.deepEqual(s.now.rooms, ['office']);
+  assert.equal(m.spotify.calls.filter((c) => c[0] === 'play-miss').length, 2);
+});
+
+test('play: a room that stays unreachable after the wake: the wake is paused, the reason names the room, nothing else plays', async () => {
+  const m = make({ spotify: { devices: [...SP_DEVICES, { id: 'off', name: 'Office Echo Dot', type: 'Speaker', is_active: false, restricted: false }] } });
+  const r = new MusicRooms({ zones: m.zones, spotify: m.spotify, holds: m.holds, prefs: m.prefs, now: () => m.clock.t, sleep: async (ms) => { m.clock.t += ms; }, rewakeTries: 2, rewakeEveryMs: 1000 });
+  m.spotify.play = async () => { throw new SpotifyError(404, 'spotify_not_found', 'Device not found'); };
+  await assert.rejects(r.play('devon', { context_uri: 'spotify:playlist:p' }, ['office']), (e) => e.code === 'wake_failed' && /^Office/.test(e.message) && !DEVICE_WORDS.test(e.message));
+  assert.ok(m.ha.calls.some((c) => c.service === 'media_pause' && c.data.entity_id === 'media_player.office_echo_dot'));
+});
+
+test('player: pause and play answer with what was asked even while Spotify still reports the old state', async () => {
+  const m = make();
+  Object.assign(m.spotify.player('devon'), { device: 'liv', playing: true, item: ITEM });
+  const command = m.spotify.command;
+  m.spotify.command = async (u, what) => { m.spotify.calls.push([what, u]); }; // Spotify accepts, but its now-playing lags
+  let s = await m.rooms.player('devon', 'pause');
+  assert.equal(s.now.playing, false);
+  m.clock.t += 5_000; // past the window: Spotify's answer wins again
+  m.rooms['nowCache'].clear();
+  s = await m.rooms.state('devon');
+  assert.equal(s.now.playing, true, 'a pause Spotify never made is not hidden for long');
+  m.spotify.command = command;
+  s = await m.rooms.player('devon', 'pause');
+  assert.equal(s.now.playing, false);
 });
