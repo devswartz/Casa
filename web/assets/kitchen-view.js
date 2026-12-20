@@ -31,10 +31,10 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=120';
-import { svg } from './icons.js?v=120';
-import { createReceipts } from './receipts-view.js?v=120';
-import { openLightbox } from './kitchen-lightbox.js?v=120';
+import { esc } from './parts.js?v=121';
+import { svg } from './icons.js?v=121';
+import { createReceipts } from './receipts-view.js?v=121';
+import { openLightbox } from './kitchen-lightbox.js?v=121';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
