@@ -10,6 +10,19 @@
  *   PUT  /zones/:id/volume         {percent, mode?: "balance"|"same"} via HA
  *   PUT  /zones/:id/prefs          {hidden?, order?, default_volume?}
  *
+ * The page uses the ROOM model (src/music-rooms.ts): rooms and floors only, never
+ * a speaker, group or Spotify device name.
+ *
+ *   GET  /state[?fresh=1]          now playing (this person's Spotify), rooms by floor, chips
+ *   PUT  /rooms                    {rooms: [id…]} play in exactly these rooms ([] = off)
+ *   PUT  /rooms/:id/{on|off|only}  add a room, take it out, move the music to just it
+ *   PUT  /rooms/:id/volume         {percent} that room's own volume
+ *   PUT  /rooms/:id/prefs          {hidden}
+ *   PUT  /volume                   {percent} every room the music is in, keeping the mix
+ *   PUT  /play                     {context_uri | uris[, offset_uri], rooms?} new music (default: current rooms)
+ *   PUT  /player/{pause|resume|next|previous}
+ *   PUT  /player/seek {position_ms} · /player/shuffle {on} · /player/repeat {mode}
+ *
  * Errors are `{ error, service, reason }` with a plain reason, never an empty list.
  */
 import type { FastifyInstance, FastifyReply } from 'fastify';
@@ -18,9 +31,11 @@ import type { Audit } from './audit.js';
 import { SpotifyError } from './spotify.js';
 import { URI } from './spotify-routes.js';
 import { MusicError, type MusicZones, type Prefs, type Transport } from './music-zones.js';
+import type { MusicRooms } from './music-rooms.js';
 
 export interface MusicRouteDeps {
   zones: MusicZones;
+  rooms?: MusicRooms;
   audit: Audit;
   gate: (req: any, reply: any) => Principal | null;
 }
@@ -38,7 +53,7 @@ export function registerMusicRoutes(app: FastifyInstance, deps: MusicRouteDeps):
   const route = (fn: (req: any, reply: FastifyReply, p: Principal) => Promise<unknown>) => async (req: any, reply: FastifyReply) => {
     const p = gate(req, reply);
     if (!p) return;
-    if (req.params?.id !== undefined && !ZONE.test(String(req.params.id))) return bad(reply, 'Not a speaker or group id.');
+    if (req.params?.id !== undefined && !ZONE.test(String(req.params.id))) return bad(reply, 'Not a room id.');
     try { return await fn(req, reply, p); }
     catch (e) {
       if (e instanceof MusicError || e instanceof SpotifyError) return reply.code(e.status).send(e.toJSON());
@@ -95,5 +110,76 @@ export function registerMusicRoutes(app: FastifyInstance, deps: MusicRouteDeps):
     const r = await zones.setPrefs(p.user, String(req.params.id), out);
     log(p, `PUT ${P}/zones/:id/prefs`, String(req.params.id), out as Record<string, unknown>);
     return { ok: true, prefs: r };
+  }));
+
+  const rooms = deps.rooms;
+  if (!rooms) return;
+  const music = (b: any, reply: FastifyReply): { context_uri?: string; uris?: string[]; offset_uri?: string } | null => {
+    const ctx = b.context_uri;
+    if (ctx !== undefined && (typeof ctx !== 'string' || !URI.test(ctx) || /^spotify:(track|episode):/.test(ctx))) { bad(reply, 'Not a Spotify album, artist or playlist.'); return null; }
+    const uris = b.uris;
+    if (uris !== undefined && (!Array.isArray(uris) || !uris.length || uris.length > 50 || !uris.every((u: unknown) => typeof u === 'string' && TRACK.test(u)))) { bad(reply, 'Not a list of Spotify tracks.'); return null; }
+    const off = b.offset_uri;
+    if (off !== undefined && (typeof off !== 'string' || !TRACK.test(off))) { bad(reply, 'Not a Spotify track.'); return null; }
+    if (!ctx && !uris) { bad(reply, 'Pick a playlist, album or song to play.'); return null; }
+    return { context_uri: ctx, uris, offset_uri: off };
+  };
+  const roomList = (v: unknown): string[] | null => Array.isArray(v) && v.length <= 50 && v.every((x) => typeof x === 'string' && ZONE.test(x)) ? v as string[] : null;
+  const pct = (v: unknown): number | null => { const n = Number(v); return v === undefined || v === null || v === '' || !Number.isFinite(n) || n < 0 || n > 100 ? null : n; };
+
+  app.get(`${P}/state`, route(async (req, _reply, p) => rooms.state(p.user, { fresh: req.query?.fresh === '1', topo: req.query?.fresh === '1' })));
+
+  app.put(`${P}/rooms`, route(async (req, reply, p) => {
+    const ids = roomList(req.body?.rooms);
+    if (!ids) return bad(reply, 'rooms is a list of room ids.');
+    const r = await rooms.setRooms(p.user, ids);
+    log(p, `PUT ${P}/rooms`, ids.join(',') || 'off');
+    return r;
+  }));
+  app.put(`${P}/rooms/:id/on`, route(async (req, _reply, p) => { const r = await rooms.roomOn(p.user, String(req.params.id)); log(p, `PUT ${P}/rooms/:id/on`, String(req.params.id)); return r; }));
+  app.put(`${P}/rooms/:id/off`, route(async (req, _reply, p) => { const r = await rooms.roomOff(p.user, String(req.params.id)); log(p, `PUT ${P}/rooms/:id/off`, String(req.params.id)); return r; }));
+  app.put(`${P}/rooms/:id/only`, route(async (req, _reply, p) => { const r = await rooms.setRooms(p.user, [String(req.params.id)]); log(p, `PUT ${P}/rooms/:id/only`, String(req.params.id)); return r; }));
+  app.put(`${P}/rooms/:id/volume`, route(async (req, reply, p) => {
+    const n = pct(req.body?.percent);
+    if (n === null) return bad(reply, 'Volume is 0 to 100.');
+    return rooms.roomVolume(p.user, String(req.params.id), n);
+  }));
+  app.put(`${P}/rooms/:id/prefs`, route(async (req, reply, p) => {
+    if (typeof req.body?.hidden !== 'boolean') return bad(reply, 'hidden is true or false.');
+    const r = await rooms.setHidden(p.user, String(req.params.id), req.body.hidden);
+    log(p, `PUT ${P}/rooms/:id/prefs`, String(req.params.id), { hidden: req.body.hidden });
+    return r;
+  }));
+  app.put(`${P}/volume`, route(async (req, reply, p) => {
+    const n = pct(req.body?.percent);
+    if (n === null) return bad(reply, 'Volume is 0 to 100.');
+    return rooms.masterVolume(p.user, n);
+  }));
+  app.put(`${P}/play`, route(async (req, reply, p) => {
+    const b = req.body ?? {};
+    const m = music(b, reply);
+    if (!m) return reply;
+    let ids: string[] | undefined;
+    if (b.rooms !== undefined) { const l = roomList(b.rooms); if (!l) return bad(reply, 'rooms is a list of room ids.'); ids = l; }
+    const r = await rooms.play(p.user, m, ids);
+    log(p, `PUT ${P}/play`, ids?.join(','), { uri: m.context_uri ?? m.uris?.[0] });
+    return r;
+  }));
+  for (const what of ['pause', 'resume', 'next', 'previous'] as const) {
+    app.put(`${P}/player/${what}`, route(async (_req, _reply, p) => rooms.player(p.user, what)));
+  }
+  app.put(`${P}/player/seek`, route(async (req, reply, p) => {
+    const n = Number(req.body?.position_ms);
+    if (!Number.isInteger(n) || n < 0 || n > 24 * 3600_000) return bad(reply, 'position_ms is a whole number of milliseconds.');
+    return rooms.seek(p.user, n);
+  }));
+  app.put(`${P}/player/shuffle`, route(async (req, reply, p) => {
+    if (typeof req.body?.on !== 'boolean') return bad(reply, 'on is true or false.');
+    return rooms.shuffle(p.user, req.body.on);
+  }));
+  app.put(`${P}/player/repeat`, route(async (req, reply, p) => {
+    const m = req.body?.mode;
+    if (m !== 'off' && m !== 'context' && m !== 'track') return bad(reply, 'mode is off, context or track.');
+    return rooms.repeat(p.user, m);
   }));
 }

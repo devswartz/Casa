@@ -109,6 +109,17 @@ export function registerSpotifyRoutes(app: FastifyInstance, deps: SpotifyRouteDe
     return { playlists, reason: playlists.length ? null : 'This Spotify account has no playlists of its own or followed.' };
   }));
 
+  /** Recently played and Liked Songs need two scopes added 2026-12-20: an older link must be renewed first. */
+  for (const [kind, scope] of [['recent', 'user-read-recently-played'], ['liked', 'user-library-read']] as const) {
+    app.get(`${P}/${kind}`, route(async (_req, _reply, p) => {
+      if ((spotify.status(p.user).missing_scopes ?? []).includes(scope)) {
+        throw new SpotifyError(409, 'relink_needed', `To show ${kind === 'recent' ? 'recently played music' : 'Liked Songs'}, link Spotify again (Unlink, then Link Spotify): casa needs one more permission.`);
+      }
+      const items = kind === 'recent' ? await spotify.recent(p.user) : await spotify.liked(p.user);
+      return { items, reason: items.length ? null : kind === 'recent' ? 'Nothing played recently on this Spotify account.' : 'No Liked Songs on this Spotify account.' };
+    }));
+  }
+
   app.get(`${P}/devices`, route(async (_req, _reply, p) => {
     const devices = await spotify.devices(p.user);
     return {

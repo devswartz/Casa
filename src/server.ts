@@ -56,6 +56,7 @@ import { KitchenCatalog } from './kitchen-catalog.js';
 import { Spotify, TokenStore } from './spotify.js';
 import { registerSpotifyRoutes, SPOTIFY_CALLBACK_PATH } from './spotify-routes.js';
 import { MusicPrefs, MusicZones } from './music-zones.js';
+import { MusicHolds, MusicRooms } from './music-rooms.js';
 import { registerMusicRoutes } from './music-routes.js';
 import { claudeNormalizeLlm, normalizePending } from './kitchen-normalize.js';
 import { AlexaMirror, kitchenMirrorList, readTodo } from './kitchen-alexa.js';
@@ -1016,8 +1017,15 @@ registerSpotifyRoutes(app, {
 });
 /* Music by room, floor and group (docs/music-rooms.md): where and how loud from
    HA's Alexa Devices integration, what plays from the person's Spotify. */
+const musicPrefs = new MusicPrefs(env.dataDir);
+const musicZones = new MusicZones({ ha, spotify, prefs: musicPrefs });
+const musicRooms = new MusicRooms({ zones: musicZones, spotify, holds: new MusicHolds(env.dataDir), prefs: musicPrefs });
+/* Rooms held quiet for someone's music go back to their own volume within a
+   minute of that music stopping, even with no page open. */
+setInterval(() => { void musicRooms.reconcile(); }, 60_000).unref();
 registerMusicRoutes(app, {
-  zones: new MusicZones({ ha, spotify, prefs: new MusicPrefs(env.dataDir) }),
+  zones: musicZones,
+  rooms: musicRooms,
   audit,
   gate: (req, reply) => surfaceGate(policy, audit, req, reply, 'media'),
 });

@@ -303,8 +303,9 @@ export class MusicZones {
   /** Forget cached Spotify state for this person (after a play, so the next read is real). */
   touch(user: string): void { this.spot.delete(user); }
 
-  async zones(user: string, opts: { fresh?: boolean } = {}): Promise<ZonesResult> {
-    const [topo, sp] = await Promise.all([this.topology(opts.fresh), this.spotifyOf(user, opts.fresh)]);
+  /** `fresh` re-reads Spotify and (unless `topo: false`) HA's registries; states are always live. */
+  async zones(user: string, opts: { fresh?: boolean; topo?: boolean } = {}): Promise<ZonesResult> {
+    const [topo, sp] = await Promise.all([this.topology(opts.fresh && opts.topo !== false), this.spotifyOf(user, opts.fresh)]);
     const states = new Map(this.deps.ha.snapshot().map((s) => [s.entity_id, s]));
     const prefs = this.deps.prefs.all();
     const serialToRoom = new Map(topo.entries.filter((e) => !e.is_group).map((e) => [e.serial, zoneIdOf(e.entity_id)]));
@@ -398,7 +399,7 @@ export class MusicZones {
     return { z, all };
   }
 
-  private async service(service: string, data: Record<string, unknown>, what: string): Promise<void> {
+  async service(service: string, data: Record<string, unknown>, what: string): Promise<void> {
     let r: { status: number; body: unknown };
     try { r = await this.deps.ha.callService('media_player', service, data); }
     catch (e) { throw new MusicError(502, 'ha_unreachable', `Home Assistant could not be reached to ${what} (${(e as Error)?.message ?? e}).`); }
@@ -435,7 +436,7 @@ export class MusicZones {
     return { ok: true, by: 'spotify', note, volume_note, ...(note ? { woke: true } : {}) };
   }
 
-  private wakeOnce(user: string, z: Zone, all: ZonesResult): Promise<{ id: string; woke: string[] }> {
+  wakeOnce(user: string, z: Zone, all: ZonesResult): Promise<{ id: string; woke: string[] }> {
     const key = `${user}|${z.id}`;
     let job = this.waking.get(key);
     if (!job) {

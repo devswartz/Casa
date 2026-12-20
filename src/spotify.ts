@@ -37,7 +37,11 @@ export const SCOPES = [
   'user-read-currently-playing',
   'playlist-read-private',
   'playlist-read-collaborative',
+  'user-read-recently-played',    // Music → Change music → Recent
+  'user-library-read',            // Music → Change music → Liked
 ];
+/** Scopes added after the first links (2026-12-20): a link without them must be made again to use them. */
+export const LIBRARY_SCOPES = ['user-read-recently-played', 'user-library-read'];
 /**
  * Said wherever a device is chosen. Alexa multi-room groups ARE Connect devices
  * (checked live 2026-12-19: Upstairs, Downstairs and Cooking are listed, each id the
@@ -313,6 +317,8 @@ export class Spotify {
         : premiumOf(l.product) === false ? `This Spotify account is "${l.product}", not Premium: Spotify only allows Premium accounts to be played from casa. Search and playlists still work.`
         : null,
       group_note: GROUP_NOTE,
+      /** Scopes this link lacks (granted before casa asked for them); empty when unknown. */
+      missing_scopes: l && l.scope ? LIBRARY_SCOPES.filter((x) => !l.scope.split(/\s+/).includes(x)) : [],
     };
   }
 
@@ -424,6 +430,40 @@ export class Spotify {
     await this.call(user, 'PUT', `/me/player/volume?${q}`);
   }
 
+  /** Move within the current item. */
+  async seek(user: string, positionMs: number): Promise<void> {
+    this.premium(user);
+    await this.call(user, 'PUT', `/me/player/seek?${new URLSearchParams({ position_ms: String(Math.max(0, Math.round(positionMs))) })}`);
+  }
+
+  async shuffle(user: string, on: boolean): Promise<void> {
+    this.premium(user);
+    await this.call(user, 'PUT', `/me/player/shuffle?${new URLSearchParams({ state: on ? 'true' : 'false' })}`);
+  }
+
+  async repeat(user: string, mode: 'off' | 'context' | 'track'): Promise<void> {
+    this.premium(user);
+    await this.call(user, 'PUT', `/me/player/repeat?${new URLSearchParams({ state: mode })}`);
+  }
+
+  /** Recently played tracks, newest first, each once. */
+  async recent(user: string): Promise<Item[]> {
+    const d = await this.call(user, 'GET', '/me/player/recently-played?limit=50');
+    const seen = new Set<string>();
+    const out: Item[] = [];
+    for (const x of (d?.items ?? []) as any[]) {
+      const it = slimItem('track', x?.track);
+      if (it && !seen.has(it.uri)) { seen.add(it.uri); out.push(it); }
+    }
+    return out;
+  }
+
+  /** Liked songs, newest first. */
+  async liked(user: string): Promise<Item[]> {
+    const d = await this.call(user, 'GET', '/me/tracks?limit=50');
+    return ((d?.items ?? []) as any[]).map((x) => slimItem('track', x?.track)).filter((x): x is Item => x !== null);
+  }
+
   async nowPlaying(user: string) {
     // Without additional_types Spotify hides a podcast episode (item null, type "episode").
     const d = await this.call(user, 'GET', '/me/player?additional_types=track,episode');
@@ -431,7 +471,7 @@ export class Spotify {
     const it = d.item;
     const item = !it ? null : it.type === 'episode'
       ? { uri: it.uri, name: it.name, subtitle: it.show?.name ?? 'Podcast', image: img(it.images ?? it.show?.images), duration_ms: it.duration_ms }
-      : { uri: it.uri, name: it.name, subtitle: [names(it.artists), it.album?.name].filter(Boolean).join(' · '), image: img(it.album?.images), duration_ms: it.duration_ms };
+      : { uri: it.uri, name: it.name, subtitle: [names(it.artists), it.album?.name].filter(Boolean).join(' · '), image: img(it.album?.images), duration_ms: it.duration_ms, artist: names(it.artists) || null, album: it.album?.name ?? null };
     const device = d.device ? slimDevice(d.device) : null;
     const playing = d.is_playing === true;
     return {
