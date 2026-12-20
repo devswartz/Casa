@@ -61,6 +61,11 @@ export interface RoomView {
   /** What else plays here (another person's Spotify, Alexa by voice). */
   other: { title: string | null; artist: string | null } | null;
   volume: number | null;
+  /**
+   * On rooms only: this room's place in the All rooms mix, 0..1 (1 = the
+   * loudest). The All rooms slider sets every room to balance x its value.
+   */
+  balance: number | null;
   /** Can take music now (or after a wake). False: `note` says why. */
   can_play: boolean;
   note: string | null;
@@ -113,6 +118,24 @@ export class MusicHolds {
       volume  INTEGER NOT NULL,
       at      INTEGER NOT NULL
     )`);
+    // The All rooms mix (docs/music-rooms.md "Volume"): each speaker's base level, and each person's gain.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS music_volume_base (
+      speaker TEXT PRIMARY KEY,
+      base    REAL NOT NULL
+    )`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS music_volume_gain (
+      user    TEXT PRIMARY KEY,
+      gain    REAL NOT NULL,
+      last    REAL NOT NULL
+    )`);
+  }
+  bases(): Map<string, number> { return new Map((this.db.prepare('SELECT speaker, base FROM music_volume_base').all() as Array<{ speaker: string; base: number }>).map((r) => [r.speaker, r.base])); }
+  setBase(speaker: string, base: number): void { this.db.prepare('INSERT INTO music_volume_base (speaker, base) VALUES (?, ?) ON CONFLICT(speaker) DO UPDATE SET base = excluded.base').run(speaker, base); }
+  /** `gain`: the person's All rooms gain now; `last`: the last one above 0 (a room set at gain 0 is placed with it). */
+  gain(user: string): { gain: number; last: number } | null { return (this.db.prepare('SELECT gain, last FROM music_volume_gain WHERE user = ?').get(user) as { gain: number; last: number } | undefined) ?? null; }
+  setGain(user: string, gain: number): void {
+    const last = gain > 0 ? gain : this.gain(user)?.last ?? 1;
+    this.db.prepare('INSERT INTO music_volume_gain (user, gain, last) VALUES (?, ?, ?) ON CONFLICT(user) DO UPDATE SET gain = excluded.gain, last = excluded.last').run(user, gain, last);
   }
   all(): Hold[] { return this.db.prepare('SELECT speaker, user, volume, at FROM music_room_holds').all() as Hold[]; }
   of(user: string): Map<string, Hold> { return new Map(this.all().filter((h) => h.user === user).map((h) => [h.speaker, h])); }
@@ -175,8 +198,6 @@ export class MusicRooms {
   private locks = new Map<string, Promise<unknown>>();
   /** Per speaker: the level casa last set, until HA agrees (VOLUME_HOLD_MS). Household-wide, like the speakers. */
   private volSet = new Map<string, { volume: number; until: number; seen?: number }>();
-  /** Per speaker: its level in the All rooms mix, which may be past 0 or 100. */
-  private mix = new Map<string, number>();
   private clock: () => number;
   constructor(private deps: MusicRoomsDeps) { this.clock = deps.now ?? Date.now; }
 
@@ -338,6 +359,10 @@ export class MusicRooms {
     const on = new Set(this.onRooms(c, user));
     const n = c.now;
     const elsewhere = n?.active && n.item && !c.carrier ? (n.device?.type === 'Smartphone' ? 'on a phone' : n.device?.type === 'Computer' ? 'on a computer' : n.device?.type === 'Tablet' ? 'on a tablet' : c.zoneErr ? 'somewhere casa can\'t see right now' : 'outside the rooms casa knows') : null;
+    const onDefs = c.rooms.filter((r) => on.has(r.id));
+    const mixed = this.mixRooms(c, onDefs.map((r) => r.id));
+    const live = mixed.map((r, i) => [onDefs[i]!.id, r] as const).filter(([, r]) => r.length);
+    const bal = new Map(live.length ? this.mixOf(c, user, live.map(([, r]) => r)).balance.map((b, i) => [live[i]![0], b]) : []);
     const rooms: RoomView[] = c.rooms.map((r) => {
       const sz = r.speakers.map((s) => c.zones.get(s)!).filter(Boolean);
       const held = r.speakers.filter((s) => c.holds.has(s));
@@ -350,6 +375,7 @@ export class MusicRooms {
         id: r.id, name: r.name, floor: r.floor?.id ?? null, status, on: on.has(r.id),
         other: otherZ ? { title: otherZ.title, artist: otherZ.artist } : null,
         volume: vols.length ? clamp(vols.reduce((a, b) => a + b, 0) / vols.length) : null,
+        balance: bal.has(r.id) ? Math.round(bal.get(r.id)! * 1000) / 1000 : null,
         can_play,
         note: unavailable ? 'Offline' : can_play ? null : `${r.name} can't play Spotify right now.`,
         hidden: r.hidden,
@@ -613,7 +639,7 @@ export class MusicRooms {
       try {
         for (const s of r.speakers) {
           const h = c.holds.get(s);
-          this.mix.delete(s);
+          this.rebase(user, s, percent);
           if (h) { h.volume = clamp(percent); this.deps.holds.set(h); }
           else await this.setSpeakerVolume(c, s, percent, r.name);
         }
@@ -624,29 +650,60 @@ export class MusicRooms {
   }
 
   /**
-   * Every room the music is in moves by the same step, keeping their mix. The
-   * step is chosen so the rooms' average lands on `percent` even when a room
-   * stops at 0 or 100, so the All rooms slider stays where it was let go.
+   * The All rooms mix (docs/music-rooms.md "Volume"). Each speaker has a BASE
+   * level and each person a GAIN; a speaker casa manages plays at base x gain,
+   * rounded only when it is written. A speaker whose level is not base x gain
+   * (someone used voice or the Alexa app, it just joined, it was never mixed)
+   * gets a new base from its level. Pure: nothing is stored.
+   */
+  private mixOf(c: Ctx, user: string, rooms: string[][]): { bases: number[][]; balance: number[] } {
+    const g = this.deps.holds.gain(user) ?? { gain: 1, last: 1 };
+    const known = this.deps.holds.bases();
+    const bases = rooms.map((r) => r.map((s) => {
+      const v = this.speakerVolume(c, s)!;
+      const b = known.get(s);
+      if (b !== undefined && Math.abs(clamp(b * g.gain) - v) < VOLUME_STEP) return b;
+      return v / (g.gain > 0 ? g.gain : g.last);
+    }));
+    return { bases, balance: balanceOf(bases) };
+  }
+
+  /** A room's own slider: its new level is its new place in the mix. */
+  private rebase(user: string, speaker: string, percent: number): void {
+    const g = this.deps.holds.gain(user) ?? { gain: 1, last: 1 };
+    this.deps.holds.setBase(speaker, clamp(percent) / (g.gain > 0 ? g.gain : g.last));
+  }
+
+  /** The speakers of the rooms this person's music is in that casa can set (held ones are not part of the mix). */
+  private mixRooms(c: Ctx, on: string[]): string[][] {
+    return on.map((id) => c.rooms.find((r) => r.id === id)!.speakers.filter((s) => !c.holds.has(s) && this.speakerVolume(c, s) !== null));
+  }
+
+  /**
+   * All rooms: every room the music is in is scaled by the same factor, so
+   * the balance between them stays (25 % and 50 %, halved, are 12 % and 25 %).
+   * `percent` is the loudest room's new level, which is what the slider shows.
+   * At 0 every room is silent and the bases stay, so coming back up restores
+   * the balance exactly; nothing is lost to rounding or an Echo's 10 % steps.
    */
   async masterVolume(user: string, percent: number): Promise<MusicState> {
     return this.serial(user, async () => {
       const c = await this.ctx(user);
-      const on = this.onRooms(c, user);
-      const rooms = on.map((id) => c.rooms.find((r) => r.id === id)!.speakers.filter((s) => !c.holds.has(s) && this.speakerVolume(c, s) !== null)).filter((r) => r.length);
+      const rooms = this.mixRooms(c, this.onRooms(c, user)).filter((r) => r.length);
       if (!rooms.length) throw new MusicError(409, 'nothing_playing', 'The music is not playing in any room.');
-      // A speaker the slider pushed past 0 or 100 keeps its place in the mix (while it still reads what casa set).
-      const base = (s: string) => { const v = this.speakerVolume(c, s)!; const m = this.mix.get(s); return m !== undefined && clamp(m) === v ? m : v; };
-      const next = masterLevels(rooms.map((r) => r.map(base)), clamp(percent));
+      const { bases } = this.mixOf(c, user, rooms);
+      const { gain, levels } = masterScale(bases, clamp(percent));
       const failed: string[] = [];
       for (const [i, r] of rooms.entries()) {
         for (const [j, s] of r.entries()) {
-          const lvl = next[i]![j]!;
-          this.mix.set(s, lvl);
+          this.deps.holds.setBase(s, levels[i]![j]!.base);
+          const lvl = levels[i]![j]!.level;
           if (clamp(lvl) === this.speakerVolume(c, s)) continue;
           const room = c.speakerRoom.get(s)!.name;
-          try { await this.setSpeakerVolume(c, s, lvl, room); } catch { failed.push(room); this.mix.delete(s); }
+          try { await this.setSpeakerVolume(c, s, lvl, room); } catch { failed.push(room); }
         }
       }
+      this.deps.holds.setGain(user, gain);
       if (failed.length) throw new MusicError(502, 'ha_refused', `Home Assistant did not change the volume in ${joinNames([...new Set(failed)])}.`);
       this.deps.zones.touch(user);
       return this.state(user);
@@ -661,26 +718,26 @@ export class MusicRooms {
   }
 }
 
+/** Each room's place in the mix, 0..1: its average base over the loudest room's (all equal when every base is 0). */
+export function balanceOf(bases: number[][]): number[] {
+  const avg = bases.map((r) => (r.length ? r.reduce((a, b) => a + b, 0) / r.length : 0));
+  const top = Math.max(0, ...avg);
+  return avg.map((a) => (top > 0 ? a / top : 1));
+}
+
 /**
- * The All rooms slider: every speaker moves by one step, the step chosen so the
- * average over the ROOMS (a room = the average of its speakers, each held to
- * 0..100) is `target`, as the page shows it. `rooms` holds each room's speaker
- * levels. Returns the levels before holding them to 0..100, so a room pushed
- * past 0 keeps its place in the mix when the slider comes back up. The page's
- * preview (masterLevels in music-view.js) is the same rule.
+ * The All rooms slider at `target` (the loudest room's level): the gain that
+ * puts the loudest room there, and every speaker's level (base x gain, held to
+ * 0..100: a speaker in a room whose other speaker is quieter can stop at 100).
+ * Bases all 0: every speaker gets the same base, so they all go to `target`.
+ * Same rule as the page's preview (music-view.js).
  */
-export function masterLevels(rooms: number[][], target: number): number[][] {
-  const live = rooms.filter((r) => r.length);
-  if (!live.length) return rooms.map(() => []);
-  const held = (v: number) => Math.min(100, Math.max(0, v));
-  const mean = (d: number) => live.reduce((a, r) => a + r.reduce((b, v) => b + held(v + d), 0) / r.length, 0) / live.length;
-  let d = target - mean(0);
-  if (Math.abs(mean(d) - target) > 1e-9) { // a room stops at 0 or 100: the others go further
-    let lo = -200, hi = 200;
-    for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (mean(mid) < target) lo = mid; else hi = mid; }
-    d = (lo + hi) / 2;
-  }
-  return rooms.map((r) => r.map((v) => Math.min(200, Math.max(-100, v + d))));
+export function masterScale(bases: number[][], target: number): { gain: number; levels: Array<Array<{ base: number; level: number }>> } {
+  const avg = bases.map((r) => (r.length ? r.reduce((a, b) => a + b, 0) / r.length : 0));
+  const top = Math.max(0, ...avg);
+  const bs = top > 0 ? bases : bases.map((r) => r.map(() => 100));
+  const gain = target / (top > 0 ? top : 100);
+  return { gain, levels: bs.map((r) => r.map((b) => ({ base: b, level: Math.min(100, Math.max(0, b * gain)) }))) };
 }
 
 function speakersOf(z: Zone): string[] { return z.kind === 'room' ? [z.id] : z.members ?? []; }

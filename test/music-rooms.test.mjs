@@ -288,13 +288,115 @@ test('player: skip, previous, pause, seek, shuffle, repeat act on this person\'s
   await assert.rejects(idle.rooms.player('devon', 'next'), (e) => e.code === 'nothing_playing' && /Pick music and rooms/.test(e.message));
 });
 
-test('master volume moves every room the music is in by the same step; a room slider sets just that room', async () => {
+test('master volume scales every room the music is in by the same factor; a room slider sets just that room', async () => {
   const m = make();
   Object.assign(m.spotify.player('devon'), { device: 'kit_amzn_3', playing: true, item: ITEM });
-  await m.rooms.masterVolume('devon', 50);
-  assert.deepEqual(vols(m.ha).sort(), [['kitchen_alexa', 49], ['living_room_dot', 52]], 'average 61.5 → 50: both down 11.5');
+  let s = await m.rooms.masterVolume('devon', 50);
+  assert.deepEqual(vols(m.ha).sort(), [['kitchen_alexa', 48], ['living_room_dot', 50]], 'the loudest (63) goes to 50, the other keeps its ratio: 60 x 50/63');
+  assert.equal(room(s, 'living_room').balance, 1);
+  assert.equal(room(s, 'kitchen').balance, 0.952);
   await m.rooms.roomVolume('devon', 'tv_area', 10);
   assert.deepEqual(vols(m.ha).slice(-2).sort(), [['basement_bedroom_echo_dot', 10], ['basement_echo_dot', 10]], 'a room with two speakers sets both');
+});
+
+/** Kitchen and Living Room playing (Cooking), at these levels; HA follows each call (live). */
+function cooking(kit, liv) {
+  const m = make({ ha: { states: { kitchen_alexa: { attributes: { volume_level: kit / 100 } }, living_room_dot: { attributes: { volume_level: liv / 100 } } } } });
+  Object.assign(m.spotify.player('devon'), { device: 'kit_amzn_3', playing: true, item: ITEM });
+  const at = async (pct) => { const s = await m.rooms.masterVolume('devon', pct); return [room(s, 'kitchen').volume, room(s, 'living_room').volume]; };
+  return { m, at };
+}
+
+test('All rooms is proportional: 25 % and 50 % keep their balance down to 0 and back up', async () => {
+  const { m, at } = cooking(25, 50);
+  let s = await m.rooms.state('devon');
+  assert.deepEqual([room(s, 'kitchen').balance, room(s, 'living_room').balance], [0.5, 1]);
+  assert.deepEqual(await at(25), [13, 25], 'halved: 12.5 (written 13) and 25');
+  assert.deepEqual(await at(10), [5, 10]);
+  assert.deepEqual(await at(0), [0, 0], 'silent');
+  s = await m.rooms.state('devon');
+  assert.deepEqual([room(s, 'kitchen').balance, room(s, 'living_room').balance], [0.5, 1], 'the balance is kept at 0');
+  assert.deepEqual(await at(50), [25, 50], 'back to exactly where it was');
+  assert.deepEqual(await at(100), [50, 100]);
+  m.clock.t += 60_000; // long after: HA's readings are the truth again, and they agree
+  assert.deepEqual(await at(50), [25, 50]);
+});
+
+test('All rooms: the balance survives an Echo rounding to its 10 % steps', async () => {
+  const { m, at } = cooking(25, 50);
+  await at(17);
+  // The Echoes settle on their own steps: 8.5 → 10, 17 → 20.
+  m.ha.states.kitchen_alexa.attributes.volume_level = 0.1;
+  m.ha.states.living_room_dot.attributes.volume_level = 0.2;
+  m.clock.t += 10_000;
+  const s = await m.rooms.state('devon');
+  assert.deepEqual([room(s, 'kitchen').volume, room(s, 'living_room').volume], [9, 17], 'casa answers with what it set while the Echo agrees');
+  assert.deepEqual(await at(40), [20, 40], 'no drift from the rounding');
+});
+
+test('All rooms: a room moved on its own takes its new place in the mix; voice changes are taken as the new mix', async () => {
+  const { m, at } = cooking(25, 50);
+  await at(40); // gain 0.8: 20 and 40
+  await m.rooms.roomVolume('devon', 'kitchen', 60); // louder than the other now
+  let s = await m.rooms.state('devon');
+  assert.deepEqual([room(s, 'kitchen').volume, room(s, 'living_room').volume], [60, 40]);
+  assert.deepEqual([room(s, 'kitchen').balance, room(s, 'living_room').balance], [1, 0.667]);
+  assert.deepEqual(await at(30), [30, 20], 'the loudest is now the kitchen');
+  // Someone says "Alexa, volume 8" in the living room (long after casa's own set).
+  m.clock.t += 60_000;
+  m.ha.states.living_room_dot.attributes.volume_level = 0.8;
+  s = await m.rooms.state('devon');
+  assert.equal(room(s, 'living_room').volume, 80);
+  assert.deepEqual(await at(40), [15, 40], 'the voice level is the new balance: 30 : 80');
+});
+
+test('All rooms: at 0 a room raised on its own keeps the others\' balance; going up is held at 100 for every speaker', async () => {
+  const { m, at } = cooking(25, 50);
+  await at(0);
+  await m.rooms.roomVolume('devon', 'kitchen', 30);
+  assert.deepEqual(await at(30), [18, 30], 'the kitchen is placed at 30 in the old mix (gain 1), the living room (50) comes back with its base: scaled to 30 they are 18 and 30');
+  const { at: at2 } = cooking(80, 40);
+  assert.deepEqual(await at2(100), [100, 50]);
+  assert.deepEqual(await at2(100), [100, 50], 'nothing goes past 100');
+});
+
+test('All rooms: a room joining takes its own level as its place in the mix; the mix is kept in casa.db', async () => {
+  const { m, at } = cooking(25, 50);
+  await at(20); // 10 and 20
+  const again = new MusicRooms({ zones: m.zones, spotify: m.spotify, holds: new MusicHolds(m.dir), prefs: m.prefs, now: () => m.clock.t });
+  let s = await again.masterVolume('devon', 40);
+  assert.deepEqual([room(s, 'kitchen').volume, room(s, 'living_room').volume], [20, 40], 'a restart keeps the bases and the gain');
+  // Master Bedroom joins (Upstairs) at its own level, 29.
+  s = await again.roomOn('devon', 'bedroom');
+  assert.deepEqual(s.now.rooms.sort(), ['bedroom', 'kitchen', 'living_room']);
+  assert.equal(room(s, 'bedroom').volume, 29);
+  assert.equal(room(s, 'bedroom').balance, 0.725, '29 next to the loudest at 40');
+  s = await again.masterVolume('devon', 0);
+  assert.ok(s.rooms.filter((r) => r.on).every((r) => r.volume === 0), 'all silent');
+  s = await again.masterVolume('devon', 40);
+  assert.deepEqual(['kitchen', 'living_room', 'bedroom'].map((id) => room(s, id).volume), [20, 40, 29], 'all three back in their balance');
+});
+
+test('a volume casa just set is the answer while the Echo catches up; a refused set is not', async () => {
+  const m = make({ ha: { live: false } }); // HA keeps reporting the old level, as an Echo does for a while
+  Object.assign(m.spotify.player('devon'), { device: 'kit', playing: true, item: ITEM });
+  let s = await m.rooms.roomVolume('devon', 'kitchen', 35);
+  assert.equal(room(s, 'kitchen').volume, 35, 'answered with the new level, not the stale 60');
+  m.clock.t += 3_000;
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 35, 'still, while HA lags');
+  m.clock.t += 3_000; // past the window, and HA never took it: HA is the truth
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 60);
+  // The Echo takes it in its own step: 35 → 40. casa keeps answering 35 until the reading changes.
+  s = await m.rooms.roomVolume('devon', 'kitchen', 35);
+  m.ha.states.kitchen_alexa = { attributes: { volume_level: 0.4 } };
+  m.clock.t += 10_000;
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 35);
+  m.ha.states.kitchen_alexa = { attributes: { volume_level: 0.7 } }; // by voice
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 70);
+  // Refused: the error, and the answer afterwards is the real level.
+  m.ha.failOn = (d) => d.entity_id === 'media_player.kitchen_alexa';
+  await assert.rejects(m.rooms.roomVolume('devon', 'kitchen', 10), /Kitchen/);
+  assert.equal(room(await m.rooms.state('devon'), 'kitchen').volume, 70);
 });
 
 test('errors are in room words: a wake that fails, an offline room, no group covering, Spotify losing the room', async () => {

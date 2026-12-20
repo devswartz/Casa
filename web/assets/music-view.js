@@ -48,37 +48,31 @@ export const fmtTime = (ms) => {
 export const VOLUME_STEP = 10;
 
 /**
- * The All rooms rule (same as masterLevels in src/music-rooms.ts): every level
- * moves by one step, chosen so the average over the rooms (each held to
- * 0..100) is `target`. `rooms` is each room's levels; the answer is before
- * holding to 0..100, so a room pushed past 0 keeps its place in the mix.
+ * The All rooms slider shows the LOUDEST room playing; moving it scales every
+ * room by the same factor, so their balance stays (src/music-rooms.ts
+ * masterScale). The server sends each room's `balance` (0..1, 1 = loudest).
  */
-export function masterLevels(rooms, target) {
-  const live = rooms.filter((r) => r.length);
-  if (!live.length) return rooms.map(() => []);
-  const held = (v) => Math.min(100, Math.max(0, v));
-  const mean = (d) => live.reduce((a, r) => a + r.reduce((b, v) => b + held(v + d), 0) / r.length, 0) / live.length;
-  let d = target - mean(0);
-  if (Math.abs(mean(d) - target) > 1e-9) {
-    let lo = -200, hi = 200;
-    for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (mean(mid) < target) lo = mid; else hi = mid; }
-    d = (lo + hi) / 2;
-  }
-  return rooms.map((r) => r.map((v) => Math.min(200, Math.max(-100, v + d))));
-}
-
-/** The All rooms slider's value: the average of the rooms on. */
 export const masterOf = (st) => {
   const v = (st?.rooms || []).filter((r) => r.on && typeof r.volume === 'number').map((r) => r.volume);
-  return v.length ? Math.round(v.reduce((a, b) => a + b, 0) / v.length) : null;
+  return v.length ? Math.round(Math.max(...v)) : null;
 };
+
+/** Each room playing → its balance (from the server, else from the levels shown). */
+export function balancesOf(st) {
+  const on = (st?.rooms || []).filter((r) => r.on && typeof r.volume === 'number');
+  const top = Math.max(0, ...on.map((r) => r.volume));
+  return Object.fromEntries(on.map((r) => [r.id, typeof r.balance === 'number' ? r.balance : top > 0 ? r.volume / top : 1]));
+}
+
+/** Where a room goes when All rooms is at `master`: its balance times it, 0..100. */
+export const scaled = (balance, master) => Math.round(Math.min(100, Math.max(0, balance * master)));
 
 /**
  * What the sliders show: the state, with each slider the person moved kept at
  * THEIR value until the speaker agrees (within VOLUME_STEP) or `until` passes.
  * `pend` maps a room id, or '*' for All rooms, to { value, until, live, base? }:
  * `live` while the finger is down or the newest request is unanswered (never
- * settled then); `base` the room levels when an All rooms drag began (its preview).
+ * settled then); `base` the rooms' balances when an All rooms drag began (its preview).
  * Pure: answers { st, master, settled: [keys the server now agrees on or that timed out] }.
  */
 export function volumeView(st, pend, now = Date.now()) {
@@ -96,9 +90,7 @@ export function volumeView(st, pend, now = Date.now()) {
   const m = pend.get('*');
   const masterKept = m && keep('*', masterOf(st));
   if (masterKept && m.base) {
-    const ids = Object.keys(m.base).filter((id) => rooms.some((r) => r.id === id && r.on && !pend.has(id)));
-    const lv = masterLevels(ids.map((id) => [m.base[id]]), m.value);
-    ids.forEach((id, i) => { rooms.find((r) => r.id === id).volume = Math.round(Math.min(100, Math.max(0, lv[i][0]))); });
+    for (const r of rooms) if (r.on && typeof r.volume === 'number' && !pend.has(r.id) && typeof m.base[r.id] === 'number') r.volume = scaled(m.base[r.id], m.value);
   }
   for (const r of rooms) if (typeof r.volume === 'number' && keep(r.id, r.volume)) r.volume = pend.get(r.id).value;
   return { st: out, master: masterKept ? m.value : masterOf(out), settled };
@@ -530,17 +522,14 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     const c = ctlOf(key);
     c.value = v; c.input = Date.now();
     const p = pend.get(key);
-    pend.set(key, { value: v, until: Infinity, live: true, base: key === '*' ? (p?.base ?? baseOf()) : undefined });
+    pend.set(key, { value: v, until: Infinity, live: true, base: key === '*' ? (c.base ?? p?.base ?? baseOf()) : undefined });
     if (key === '*') previewMaster(v);
     if (ev.type === 'change') return release(key);
     queue(key);
   }
 
-  /** The room levels an All rooms drag starts from (what the sliders show now). */
-  function baseOf() {
-    const st = volumeView(S.st, new Map([...pend].filter(([k]) => k !== '*'))).st;
-    return Object.fromEntries((st?.rooms || []).filter((r) => r.on && typeof r.volume === 'number').map((r) => [r.id, r.volume]));
-  }
+  /** The balance an All rooms drag keeps (what the server says, at the moment the finger went down). */
+  const baseOf = () => balancesOf(S.st);
   /** While the All rooms slider moves, every room's slider moves with it (no repaint under the finger). */
   function previewMaster() {
     const v = volumeView(S.st, pend).st;
@@ -603,10 +592,11 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     if (key === null || t.disabled) return;
     const c = ctlOf(key);
     c.drag = true; c.input = Date.now();
+    if (key === '*') c.base = baseOf(); // the balance this drag keeps
   }
   function release(key) {
     const c = ctlOf(key);
-    c.drag = false; c.released = Date.now();
+    c.drag = false; c.released = Date.now(); c.base = null;
     if (c.timer) { clearTimeout(c.timer); c.timer = null; }
     if (c.value !== null && (c.value !== c.sent || !c.seq)) sendVol(key); // the final level, always
     else settleLater(key);

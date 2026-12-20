@@ -41,9 +41,13 @@ const room = (id, name, volume, on) => ({ id, name, floor: 'up', status: on ? 'p
 const F = window.F = {
   // What the speakers really are, and what HA reports (lagging behind).
   real: { office: 20, kitchen: 60, bedroom: 30 }, seen: { office: 20, kitchen: 60, bedroom: 30 },
+  // The All rooms mix, as casa keeps it: a base per room and a gain (src/music-rooms.ts masterScale).
+  base: { office: 20, kitchen: 60, bedroom: 30 }, gain: 1,
   lagMs: 1200, delays: [], fail: null, calls: [], gets: 0,
   state() {
     const rooms = [room('office', 'Office', F.seen.office, true), room('kitchen', 'Kitchen', F.seen.kitchen, true), room('bedroom', 'Master Bedroom', F.seen.bedroom, false)];
+    const top = Math.max(F.base.office, F.base.kitchen);
+    for (const r of rooms) if (r.on) r.balance = top > 0 ? F.base[r.id] / top : 1;
     return { spotify: { configured: true, linked: true, reason: null, account: { display_name: 'Devon', premium: true }, missing_scopes: [] },
       now: { playing: true, title: 'Song', artist: 'A', album: 'B', art: null, uri: 'spotify:track:1', duration_ms: 200000, progress_ms: 1000, shuffle: false, repeat: 'off', disallows: [], rooms: ['office', 'kitchen'], label: 'Office and Kitchen', elsewhere: null },
       idle_reason: null, rooms, floors: [{ id: 'up', name: 'Upstairs', rooms: ['office', 'kitchen', 'bedroom'] }], chips: [], rooms_reason: null, via: null, updated_at: new Date().toISOString() };
@@ -61,11 +65,11 @@ async function api(path, opts = {}) {
   await new Promise((r) => setTimeout(r, F.delays.length ? F.delays.shift() : 60));
   if (F.fail) return reply({ error: 'ha_refused', reason: F.fail }, 502);
   const m = path.match(/rooms\\/([^/]+)\\/volume$/);
-  if (m) F.setLater(m[1], body.percent);
+  if (m) { F.base[m[1]] = body.percent / (F.gain || 1); F.setLater(m[1], body.percent); }
   else if (path.endsWith('/volume')) {
-    const on = ['office', 'kitchen'];
-    const avg = on.reduce((a, id) => a + F.real[id], 0) / on.length;
-    for (const id of on) F.setLater(id, Math.max(0, Math.min(100, Math.round(F.real[id] + body.percent - avg))));
+    const top = Math.max(F.base.office, F.base.kitchen);
+    F.gain = body.percent / top;
+    for (const id of ['office', 'kitchen']) F.setLater(id, Math.round(F.base[id] * F.gain));
   }
   call.answered = performance.now();
   return reply(F.state()); // stale: HA has not caught up yet
@@ -96,7 +100,8 @@ async function boot() {
 
 /** Drag a range input from its value to `to`, in `steps` moves `ms` apart; release unless told not to. */
 async function drag(page, sel, from, to, { steps = 20, ms = 40, up = true } = {}) {
-  const r = await page.locator(sel).boundingBox();
+  let r = null; // a poll may repaint the page between finding the slider and measuring it: look again
+  for (let i = 0; i < 20 && !r; i++) r = await page.locator(sel).boundingBox().catch(() => null);
   // Chromium's thumb: a 16 px thumb travels the width less the thumb.
   const x = (v) => r.x + 8 + (r.width - 16) * (v / 100);
   const y = r.y + r.height / 2;
@@ -133,7 +138,8 @@ test('room slider: follows the finger, never re-rendered while held, throttled s
     // Throttled: fewer sends than moves, but more than one; the last one is the final value.
     const offs = calls.filter((c) => /rooms\/office\/volume$/.test(c.path));
     assert.ok(offs.length >= 3 && offs.length < 24, `throttled sends (${offs.length})`);
-    for (let i = 1; i < offs.length; i++) assert.ok(offs[i].at - offs[i - 1].at >= 120, 'sends are at least ~150 ms apart');
+    // While sliding, ~150 ms apart (the release sends the final level at once, so it is not counted).
+    for (let i = 1; i < offs.length - 1; i++) assert.ok(offs[i].at - offs[i - 1].at >= 120, `sends are ~150 ms apart: ${offs.map((c) => Math.round(c.at))}`);
     const final = offs.at(-1).percent;
     assert.ok(Math.abs(final - 73) <= 2, `final level sent on release (${final})`);
     // After release: stays at the let-go value through stale answers and polls, until the speaker agrees.
@@ -155,26 +161,27 @@ test('All rooms slider: the rooms move with it, the master stays where it was le
     const page = await browser.newPage({ viewport: { width: 600, height: 900 } });
     await page.goto(t.url);
     await page.waitForSelector('[data-master]');
-    assert.equal(await page.locator('[data-master]').inputValue(), '40');
+    assert.equal(await page.locator('[data-master]').inputValue(), '60', 'All rooms shows the loudest room');
     await page.evaluate(() => { window.trace.length = 0; });
-    const { t0 } = await drag(page, '[data-master]', 40, 60, { steps: 10, ms: 50, up: false });
-    // Mid-drag: both room sliders follow by the same step, before any repaint.
+    const { t0 } = await drag(page, '[data-master]', 60, 30, { steps: 10, ms: 50, up: false });
+    // Mid-drag: both room sliders follow by the same FACTOR (20 : 60 stays 1 : 3), before any repaint.
     const mid = await page.evaluate(() => ({ m: Number(document.querySelector('[data-master]').value), o: Number(document.querySelector('[data-rvol="office"]').value), k: Number(document.querySelector('[data-rvol="kitchen"]').value) }));
-    assert.equal(mid.k - mid.o, 40, 'the mix is kept');
-    assert.ok(Math.abs((mid.o + mid.k) / 2 - mid.m) <= 1, `rooms average the master (${JSON.stringify(mid)})`);
+    assert.equal(mid.k, mid.m, 'the loudest room is the master');
+    assert.ok(Math.abs(mid.o - mid.m / 3) <= 0.5, `the balance is kept (${JSON.stringify(mid)})`);
     await page.mouse.up();
     const tUp = await page.evaluate(() => performance.now());
     await sleep(4000);
     const { trace, calls } = await page.evaluate(() => ({ trace: window.trace, calls: F.calls }));
-    const during = trace.filter((f) => f.t >= t0 && f.t <= tUp);
+    const during = trace.filter((f) => f.t >= t0 && f.t <= tUp - 30);
     assert.ok(during.every((f) => f.mMark === 'drag'), 'the master was never re-rendered under the finger');
-    for (let i = 1; i < during.length; i++) assert.ok(during[i].master >= during[i - 1].master, 'master never jumped back');
+    for (let i = 1; i < during.length; i++) assert.ok(during[i].master <= during[i - 1].master, 'master never jumped back');
     const ms = calls.filter((c) => /\/music\/volume$/.test(c.path));
     const final = ms.at(-1).percent;
-    assert.ok(Math.abs(final - 60) <= 2, `final master level sent (${final})`);
+    assert.ok(Math.abs(final - 30) <= 2, `final master level sent (${final})`);
     const after = trace.filter((f) => f.t > tUp + 50);
-    assert.ok(after.every((f) => Math.abs(f.master - final) <= 5), `master stayed at ${final}: ${[...new Set(after.map((f) => f.master))]}`);
-    assert.equal(after.at(-1).kitchen - after.at(-1).office, 40, 'mix kept after the speakers report');
+    assert.ok(after.every((f) => f.master === final), `master stayed at ${final}: ${[...new Set(after.map((f) => f.master))]}`);
+    assert.equal(after.at(-1).kitchen, final);
+    assert.equal(after.at(-1).office, Math.round(final / 3), 'the balance is kept after the speakers report');
 
     // A refusal: the reason shows, and the slider goes back to what the speaker says.
     const before = await page.evaluate(() => Number(document.querySelector('[data-rvol="office"]').value));
