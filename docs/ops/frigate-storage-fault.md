@@ -43,3 +43,16 @@ Cached 2 minutes.
 The Cameras page (`web/assets/cameras-view.js`) does not yet render
 `storage.detail`; until it does, the fault is visible in the API and test
 output only.
+
+## Resolved 2026-12-20 08:43 CST
+
+Devon approved `pct reboot 106`. Afterwards `/media/frigate` was bound to
+`/dev/sdg1 rw` and writable, new segments appeared for both cameras within a
+minute, old event snapshots served again (200, ~1.2-1.4 MB), and
+`test/frigate-images` ran its byte assertions for real (0 skipped). The 11.5 h
+of recordings from 04:16 to 08:43 are lost.
+
+The host already has `frigate-das-guard.sh` (CT106 hookscript, checks only at
+container start), `99-das-usb-tune.rules`, and the enclosure on `usb-storage`
+rather than UAS. dmesg held 2869 `reset SuperSpeed USB device` lines. Nothing
+catches a drop **while CT106 runs**: that is what casa's probe now shows.
