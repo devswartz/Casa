@@ -12,7 +12,11 @@ test('unitsOfUsage: tokens x the model weight / 1e6, cache writes split 5m/1h, a
   // opus-5-5: 1000x4 + 1000x20 + 1e6x0.2 + (600x2 + 400x1.25)x4 = 4000 + 20000 + 200000 + 6800 -> 0.2308
   assert.ok(Math.abs(unitsOfUsage(u, 'claude-opus-5-5') - 0.2308) < 1e-9);
   assert.ok(Math.abs(unitsOfUsage(u, 'claude-sonnet-5-5') - (2000 + 10000 + 100000 + 3400) / 1e6) < 1e-9);
-  assert.equal(unitsOfUsage(u, 'mystery-model'), unitsOfUsage(u, 'claude-opus-5-5'));
+  assert.equal(unitsOfUsage(u, 'mystery-model'), unitsOfUsage(u, 'claude-opus-5-6'));
+  // 5.6 has its own rows (same list price as 5.5), so it never falls through to the dearer claude-opus-5 row.
+  assert.equal(unitsOfUsage(u, 'claude-opus-5-6'), unitsOfUsage(u, 'claude-opus-5-5'));
+  assert.equal(unitsOfUsage(u, 'claude-sonnet-5-6'), unitsOfUsage(u, 'claude-sonnet-5-5'));
+  assert.notEqual(unitsOfUsage(u, 'claude-opus-5-6'), unitsOfUsage(u, 'claude-opus-5'));
   assert.equal(unitsOfUsage(null, 'x'), 0);
 });
 

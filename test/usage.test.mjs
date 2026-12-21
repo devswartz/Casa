@@ -421,3 +421,12 @@ test('BY PROJECT: one row per project, an Other row for the rest, shares sum to 
   close(o.projects.reduce((a, p) => a + p.share, 0), 1, 1e-9);
   assert.ok(other.score > 0 && other.score <= 1);
 });
+
+test('default weights know Opus/Sonnet 5.6 (same list price as 5.5) and match the runner\'s copy', async () => {
+  const { DEFAULT_WEIGHTS } = await import('../dist/usage.js');
+  const { WEIGHTS } = await import('../runner/src/allowance.mjs');
+  assert.equal(weightFor('claude-opus-5-6', DEFAULT_WEIGHTS).model, 'claude-opus-5-6');   // not the dearer claude-opus-5 row
+  assert.deepEqual({ ...weightFor('claude-opus-5-6', DEFAULT_WEIGHTS), model: '' }, { ...weightFor('claude-opus-5-5', DEFAULT_WEIGHTS), model: '' });
+  assert.deepEqual({ ...weightFor('claude-sonnet-5-6', DEFAULT_WEIGHTS), model: '' }, { ...weightFor('claude-sonnet-5-5', DEFAULT_WEIGHTS), model: '' });
+  for (const w of DEFAULT_WEIGHTS) assert.deepEqual(WEIGHTS.find((r) => r.model === w.model), w, w.model);
+});

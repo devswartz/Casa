@@ -274,7 +274,7 @@ export const env = {
 
   // Assistant
   anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',
-  chatModel: process.env.CASA_CHAT_MODEL ?? 'claude-opus-5',
+  chatModel: process.env.CASA_CHAT_MODEL ?? 'claude-opus-5-6',
   chatDailyTokenCap: num(process.env.CASA_CHAT_DAILY_TOKEN_CAP, 2_000_000),
 
   // Kitchen (docs/kitchen.md): the model that reads recipe pages and photos

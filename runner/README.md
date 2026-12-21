@@ -299,7 +299,8 @@ docs/ops/token-economy.md has the findings and the working habits.
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in its env, by kind. Claude Code then
 compacts at `window - min(max output, 20000) - 13000`, i.e. window - 33K for
 every current model, so the runner sets `threshold + 33000` (150K -> 183000).
-Verified on Claude Code 2.1.332/2.1.333 (the SDK's bundled CLI) with
+Verified on Claude Code 2.1.332/2.1.333 (the SDK's bundled CLI), and again on
+2.1.354 with Opus 5.6, with
 `getContextUsage()`: 183000 gives `autoCompactThreshold` 150000, the
 `autoCompactWindow` setting gives the same, and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
 does NOT lower it (967000 unchanged), so it is not used. The CLI floor is a

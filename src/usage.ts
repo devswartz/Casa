@@ -43,10 +43,13 @@ export interface Weight {
 }
 
 export const DEFAULT_WEIGHTS: readonly Weight[] = Object.freeze([
+  // 5.6 prices checked 2026-12-21 against Claude Code 2.1.354's own cost figures (list basis): same as 5.5.
+  { model: 'claude-opus-5-6', input: 4, output: 20, cache_read: 0.2, write_5m: 1.25, write_1h: 2 },
   { model: 'claude-opus-5-5', input: 4, output: 20, cache_read: 0.2, write_5m: 1.25, write_1h: 2 },
   { model: 'claude-opus-5', input: 5, output: 25, cache_read: 0.5, write_5m: 1.25, write_1h: 2 },
   { model: 'claude-fable-5-2', input: 8, output: 40, cache_read: 0.2, write_5m: 1.25, write_1h: 2 },
   { model: 'claude-fable-5-1', input: 10, output: 50, cache_read: 1.0, write_5m: 1.25, write_1h: 2 },
+  { model: 'claude-sonnet-5-6', input: 2, output: 10, cache_read: 0.1, write_5m: 1.25, write_1h: 2 },
   { model: 'claude-sonnet-5-5', input: 2, output: 10, cache_read: 0.1, write_5m: 1.25, write_1h: 2 },
   { model: 'claude-sonnet-5', input: 2, output: 10, cache_read: 0.2, write_5m: 1.25, write_1h: 2 },
   { model: 'claude-haiku-5-5', input: 0.1, output: 0.5, cache_read: 0.01, write_5m: 1.25, write_1h: 2 },

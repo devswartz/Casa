@@ -49,3 +49,23 @@ test('an older current model stays as an extra pill marked current; aliases pass
   const al = modelPills([{ value: 'sonnet', label: 'Sonnet' }, { value: 'opus', label: 'Opus' }], 'sonnet');
   assert.deepEqual(al.pills, [['sonnet', 'Sonnet'], ['opus', 'Opus']]);
 });
+
+// supportedModels() from the agent SDK 0.3.354 (bundled Claude Code 2.1.354), read 2026-12-21:
+// the aliases now resolve to Opus 5.6 / Sonnet 5.6 and the previous versions stay as explicit ids.
+const SDK_354 = [
+  ['default', 'Default (recommended)'], ['opus', 'Opus 5.6'], ['claude-opus-5-5', 'Opus 5.5'], ['fable', 'Fable 5.2'],
+  ['sonnet', 'Sonnet 5.6'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['haiku', 'Haiku 5.5'], ['claude-fable-5-1', 'Fable 5.1'],
+  ['claude-haiku-4-5-20251001', 'Haiku 4.5'], ['claude-sonnet-5', 'Sonnet 5'], ['claude-opus-5', 'Opus 5'],
+].map(([value, label]) => ({ value, label }));
+
+test('5.6: ids read as "Opus 5.6", a 5.6 session selects the alias, and the alias (labelled 5.6) beats the 5.5 id', () => {
+  assert.equal(prettyModel('claude-opus-5-6'), 'Opus 5.6');
+  assert.equal(prettyModel('claude-sonnet-5-6'), 'Sonnet 5.6');
+  assert.equal(modelOption(SDK_354, 'claude-opus-5-6'), 'opus');
+  assert.equal(modelOption(SDK_354, 'claude-sonnet-5-6'), 'sonnet');
+  const { pills, cur } = modelPills(SDK_354.filter((m) => m.value !== 'default'), 'claude-opus-5-6');
+  assert.equal(cur, 'opus');
+  assert.deepEqual(pills, [['opus', 'Opus 5.6'], ['fable', 'Fable 5.2'], ['sonnet', 'Sonnet 5.6'], ['haiku', 'Haiku 5.5']]);
+  // A session still on 5.5 keeps an extra pill rather than silently showing 5.6.
+  assert.deepEqual(modelPills(SDK_354, 'claude-opus-5-5').pills.at(-1), ['claude-opus-5-5', 'Opus 5.5 (current)']);
+});

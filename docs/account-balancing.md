@@ -77,6 +77,11 @@ Honest caveats:
   (0.5 vs 0.2) makes the same work look 1.5-2x bigger; with those weights
   personal's week would look like ~1,600 wu. The profile below re-weights
   opus-5 rows at opus-5-5 weights. Plan sizes are known only to ±25%.
+- **Opus / Sonnet 5.6** (agents' default from 2026-12-21) have their own weight rows,
+  the same list prices as 5.5 (Opus 4/20, cache read 0.2; Sonnet 2/10, cache read 0.1;
+  checked against Claude Code 2.1.354's own cost figures). Without them `claude-opus-5-6`
+  would fall to the dearer `claude-opus-5` row by prefix. casa seeds new rows into
+  `claude_usage_weights` on start (existing rows are left alone).
 - **Usage outside casa runners** (claude.ai, phone app) counts against the
   limits but not in `claude_usage`; it is absorbed into the ratios above.
 - **Demand history is censored**: while an account was limited, demand did not

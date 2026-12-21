@@ -145,6 +145,12 @@ export const WORKER_DISALLOWED = Object.freeze([
   'CronCreate', 'CronDelete', 'ScheduleWakeup', 'EnterWorktree', 'ExitWorktree',
 ]);
 
+/*
+ * Aliases on purpose: the SDK's bundled Claude Code maps them to the newest model of each family,
+ * so a new model arrives with an SDK bump (package.json), not a code change. SDK 0.3.354
+ * (Claude Code 2.1.354): opus -> claude-opus-5-6, sonnet -> claude-sonnet-5-6, haiku -> claude-haiku-5-5
+ * (probed 2026-12-21; 0.3.333 still gave the 5.5 ids).
+ */
 export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet', heavy: 'opus' });
 
 /**
