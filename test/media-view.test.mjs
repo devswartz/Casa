@@ -178,3 +178,16 @@ test('editions: switching keeps the title and cover, takes the edition\'s id, le
   assert.equal(sw.duration_sec, 2000); assert.equal(sw.progress.current_sec, 500);
   assert.deepEqual(sw.chapters, []);
 });
+
+test('the book page and player offer Mark finished; undo, busy and failure are drawn', () => {
+  const d = normDetail({ ...wire(), chapters: [], tracks: [] });
+  assert.match(detailHtml(d), /data-finished="1"[^>]*>.*Mark finished/);
+  const done = normDetail({ ...wire({ progress: { position_sec: 1, finished: true, fraction: 1 } }), chapters: [], tracks: [] });
+  assert.match(detailHtml(done), /data-finished="0"[^>]*>.*Mark unfinished/);
+  const busy = detailHtml(d, null, { id: d.id, busy: true });
+  assert.match(busy, /data-finished="1" disabled/); assert.match(busy, /data-playbook="li_1" disabled/);
+  const failed = detailHtml(d, null, { id: d.id, error: { service: 'audiobookshelf', reason: 'Audiobookshelf is unreachable (x)' } });
+  assert.match(failed, /role="alert"/); assert.match(failed, /unreachable/);
+  assert.doesNotMatch(detailHtml(d, null, { id: 'other', error: { reason: 'nope' } }), /role="alert"/);
+  assert.match(playerHtml(normBook(wire()), [], 10), /data-p="finish"/);
+});

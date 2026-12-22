@@ -182,6 +182,34 @@ saved: the web player then opens a fresh session for the same item (`play`)
 and sends the same position into it, so a stale session is replaced once
 instead of failing every 15 s.
 
+## Mark finished
+
+### `POST /api/v1/books/items/:id/finished`
+
+```json
+{ "finished": true }
+```
+
+The person says a book is finished (credits still running, say) or takes that
+back (`false`). It changes their own ABS progress on that one item (edition),
+with their own key (`PATCH /api/me/progress/:id`). Audited. Response:
+`{ ok: true, progress: Progress }`, read back from ABS; if ABS does not show
+the change it is `502 upstream_error`, never success. A finished book leaves
+`continue_listening`.
+
+- ABS keeps the position when marking finished and zeroes it when un-finishing,
+  so `false` writes the old position back: an undo lands where the person was.
+  A position within 10 s of the end is not restored (ABS would finish it again).
+  If only that write-back fails, the error says the book is unfinished but the
+  place was not restored.
+- A later save of a **different** position marks the book unfinished again (ABS
+  behaviour: it is being listened to). The web UI therefore stops a loaded book
+  (final save, session closed) before marking it. Another device still playing
+  it will un-finish it.
+
+The web UI has the button on the book page (Mark finished / Mark unfinished)
+and Mark finished in the full player; a failure is shown on the book page.
+
 ## Configuration (casa `.env`)
 
 ```

@@ -11,14 +11,14 @@
  * Every screen is one go(). A failed fetch is errorHtml with the server's
  * reason; only a successful empty answer is emptyHtml.
  */
-import { esc } from './parts.js?v=122';
-import { wireArt } from './media-view.js?v=122';
-import { wirePhotos } from './photo-viewer.js?v=122';
+import { esc } from './parts.js?v=123';
+import { wireArt } from './media-view.js?v=123';
+import { wirePhotos } from './photo-viewer.js?v=123';
 import {
   backBar, countText, detailHtml, emptyHtml, errorHtml, filterSort, gridHtml, homeHtml, libraryHeadHtml,
-  loadingHtml, normBook, normDetail, serverSort,
-} from './books-view.js?v=122';
-import { normError } from './movies-view.js?v=122';
+  loadingHtml, normBook, normDetail, normProgress, serverSort,
+} from './books-view.js?v=123';
+import { normError } from './movies-view.js?v=123';
 
 const P = '/api/v1/books';
 const SORT_KEY = 'casa.books.sort';
@@ -34,11 +34,12 @@ export function createBooksTab({ $, api, player }) {
     byId: new Map(),                              // any Book seen, for the play buttons
     detail: null, shownChapter: -2, shownPlaying: null,
     playingId: null,                              // the book the player last had loaded
+    mark: null,                                   // { id, busy, error }: Mark (un)finished
   };
 
-  async function call(path) {
+  async function call(path, opts) {
     let r;
-    try { r = await api(path); } catch (e) {
+    try { r = await api(path, opts); } catch (e) {
       if (e.message === 'signed out') throw e;
       throw { error: 'unreachable', service: 'casa', reason: `Could not reach casa (${e.message}).` };
     }
@@ -120,7 +121,7 @@ export function createBooksTab({ $, api, player }) {
     B.shownPlaying = now?.id === B.detail.id;
     B.shownChapter = now?.id === B.detail.id ? chapterIdx(now.sec) : -2;
     const y = window.scrollY;
-    paint(at, backBar() + detailHtml(B.detail, now));
+    paint(at, backBar() + detailHtml(B.detail, now, B.mark));
     window.scrollTo(0, y);
   }
   /** Refetch the book page quietly (no loading screen) when it shows one of `ids`' editions. */
@@ -134,10 +135,41 @@ export function createBooksTab({ $, api, player }) {
       drawDetail(at);
     }, () => { /* the page keeps what it showed; the next visit fetches again and shows any error */ });
   }
+  /* ------------------------------------------------------- mark finished -- */
+  const onBookPage = (id) => route === `books/item/${id}` && B.detail?.id === id && el()?.classList.contains('on');
+  /**
+   * Mark this book (edition) finished, or take it back. A loaded book is
+   * stopped first: its position is saved and its session closed, so no later
+   * save from the player can undo the mark. A failure stays on the book page.
+   */
+  async function setFinished(id, finished) {
+    if (B.mark?.busy) return;
+    B.mark = { id, busy: true, error: null };
+    if (onBookPage(id)) drawDetail();
+    let unsaved = null;
+    try {
+      if (player.now()?.id === id) unsaved = await player.stop();
+      const r = await call(`${P}/items/${encodeURIComponent(id)}/finished`, { method: 'POST', body: JSON.stringify({ finished }) });
+      B.mark = null;
+      const progress = normProgress(r.progress, B.byId.get(id)?.duration_sec);
+      if (B.byId.has(id)) B.byId.set(id, { ...B.byId.get(id), progress });
+      if (B.detail?.id === id) B.detail = { ...B.detail, progress, editions: B.detail.editions.map((e) => (e.id === id ? { ...e, progress } : e)) };
+      B.all = null; B.allSort = null; B.home = null;
+    } catch (e) {
+      if (e.message === 'signed out') { B.mark = null; throw e; }
+      B.mark = { id, busy: false, error: unsaved ? { ...e, reason: `${e.reason} Your last position was not saved either.` } : e };
+    }
+    // nav++: a fetch that started before the change must not draw over it.
+    if (onBookPage(id)) { nav++; drawDetail(); if (!B.mark) refreshDetail([id]); }
+    // Still loading, or elsewhere in Audiobooks: draw that screen again from the server.
+    else if (el()?.classList.contains('on')) go(route);
+  }
   const chapterIdx = (sec) => { const c = B.detail?.chapters || []; let i = -1; for (let k = 0; k < c.length; k++) if (sec >= c[k].start_sec) i = k; return i; };
 
   /* --------------------------------------------------------------- router -- */
   function go(r) {
+    // A failure already seen on a book page is not carried to the next visit.
+    if (r !== route && B.mark && !B.mark.busy && route === `books/item/${B.mark.id}`) B.mark = null;
     route = r;
     const at = ++nav;
     const [, a, b] = String(r).split('/');
@@ -176,6 +208,8 @@ export function createBooksTab({ $, api, player }) {
       if (t.closest('[data-back]')) { ev.preventDefault(); return history.length > 1 ? history.back() : (location.hash = 'books'); }
       if (t.closest('[data-retry]')) return go(route);
       if (t.closest('[data-openplayer]')) return player.expand();
+      const fin = t.closest('[data-finished]');
+      if (fin && B.detail) return setFinished(B.detail.id, fin.dataset.finished === '1');
       const pb = t.closest('[data-playbook]');
       if (pb) {
         ev.preventDefault();
@@ -213,6 +247,7 @@ export function createBooksTab({ $, api, player }) {
     show(r) { wire(); go(r); },
     hide() { nav++; },
     playerChanged,
+    setFinished,
     /** Progress moved on another screen: refetch home/library next time. */
     stale() { B.all = null; B.allSort = null; },
   };

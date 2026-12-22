@@ -512,3 +512,88 @@ test('CASA_ABS_LIBRARY restricts to a comma-separated list', async () => {
   const r = await b.items('devon', { start: 0, limit: 50 });
   assert.equal(r.items.find((x) => x.series?.sequence === '1').editions.length, 2);
 });
+
+// ---------------------------------------------------------- mark finished ---
+
+/** ABS's progress for one item, per key, behaving like MediaProgress.applyProgressUpdate (2.36). */
+function progressAbs(start = { currentTime: 150, progress: 0.5, isFinished: false }, o = {}) {
+  const state = { 'key-devon': { libraryItemId: MP3, ...start }, 'key-vida': { libraryItemId: MP3, currentTime: 20, progress: 0.07, isFinished: false } };
+  const key = (init) => init.headers.authorization.replace('Bearer ', '');
+  return { state, routes: [
+    ['GET', /\/api\/me$/, (u, init) => ({ ...meFor(key(init)), mediaProgress: [{ ...state[key(init)] }] })],
+    ['PATCH', new RegExp(`/api/me/progress/${MP3}$`), (u, init) => {
+      const body = JSON.parse(init.body), p = state[key(init)];
+      if (o.fail?.(body)) return new Response('nope', { status: 500 });
+      if (o.ignore) return undefined;
+      if (body.isFinished === true) Object.assign(p, { isFinished: true, progress: 1 });
+      else if (body.isFinished === false && p.isFinished) Object.assign(p, { isFinished: false, progress: 0, currentTime: 0 });
+      else Object.assign(p, body);
+      return undefined;
+    }],
+  ] };
+}
+const mark = (a, finished, headers = {}, id = MP3) => a.inject({ method: 'POST', url: `/api/v1/books/items/${id}/finished`, headers, payload: { finished } });
+
+test('mark finished: the person\'s own progress, audited, gone from continue listening', async () => {
+  const abs = progressAbs();
+  const { a, b, calls, audited } = await app(abs.routes);
+  const r = await mark(a, true);
+  assert.equal(r.statusCode, 200);
+  assert.deepEqual(r.json(), { ok: true, progress: { position_sec: 150, finished: true, fraction: 1 } });
+  const patches = calls.filter((c) => c.method === 'PATCH');
+  assert.deepEqual(patches.map((c) => [c.key, c.body]), [['key-devon', { isFinished: true }]]);
+  assert.equal(abs.state['key-vida'].isFinished, false);
+  assert.deepEqual((await b.home('devon')).continue_listening, []);
+  assert.equal(audited[0].user, 'devon');
+  assert.deepEqual(audited[0].params, { finished: true });
+
+  await mark(a, true, { 'x-user': 'vida' });
+  assert.equal(calls.filter((c) => c.method === 'PATCH').at(-1).key, 'key-vida');
+});
+
+test('mark unfinished: the old place is written back after ABS zeroes it', async () => {
+  const abs = progressAbs({ currentTime: 150, progress: 1, isFinished: true });
+  const { a, calls } = await app(abs.routes);
+  const r = await mark(a, false);
+  assert.deepEqual(r.json().progress, { position_sec: 150, finished: false, fraction: 0.5 });
+  assert.deepEqual(calls.filter((c) => c.method === 'PATCH').map((c) => c.body), [{ isFinished: false }, { currentTime: 150, progress: 0.5 }]);
+});
+
+test('mark unfinished at the very end starts over; on an unfinished book changes nothing', async () => {
+  const end = progressAbs({ currentTime: 298, progress: 1, isFinished: true });
+  const e = await app(end.routes);
+  assert.equal((await mark(e.a, false)).json().progress.position_sec, 0);
+  const same = await app(progressAbs().routes);
+  assert.equal((await mark(same.a, false)).json().progress.position_sec, 150);
+  assert.equal(same.calls.filter((c) => c.method === 'PATCH').length, 0);
+});
+
+test('mark finished fails visibly: refused, ignored, unreachable, no key, bad input', async () => {
+  const refused = await app(progressAbs(undefined, { fail: () => true }).routes);
+  let r = await mark(refused.a, true);
+  assert.equal(r.statusCode, 502);
+  assert.match(r.json().reason, /HTTP 500/);
+  assert.equal(refused.audited.length, 0);
+
+  const ignored = await app(progressAbs(undefined, { ignore: true }).routes);
+  r = await mark(ignored.a, true);
+  assert.equal(r.statusCode, 502);
+  assert.match(r.json().reason, /still shows the book as not finished/);
+
+  const half = await app(progressAbs({ currentTime: 150, progress: 1, isFinished: true }, { fail: (body) => 'currentTime' in body }).routes);
+  r = await mark(half.a, false);
+  assert.match(r.json().reason, /marked unfinished, but your place in the book could not be restored/);
+
+  const down = await app([['GET', /./, () => { throw new TypeError('fetch failed'); }]]);
+  assert.equal((await mark(down.a, true)).json().error, 'upstream_unreachable');
+
+  const nokey = await app([], { CASA_ABS_KEYS: 'devon:key-devon' });
+  assert.equal((await mark(nokey.a, true, { 'x-user': 'vida' })).statusCode, 403);
+  assert.equal(nokey.calls.length, 0);
+
+  const { a, calls } = await app();
+  assert.equal((await mark(a, 'yes')).statusCode, 400);
+  assert.equal((await mark(a, true, {}, 'a.b')).statusCode, 400);
+  assert.equal((await mark(a, true, { 'x-deny': '1' })).statusCode, 404);
+  assert.equal(calls.length, 0);
+});

@@ -166,7 +166,7 @@ body.bkp-open{overflow:hidden}
 .bkp-main.busy{animation:bkpulse 1s ease-in-out infinite}
 @keyframes bkpulse{50%{opacity:.6}}
 .bkp.loading .bkp-main{opacity:.5}
-.bkp-opts{display:flex;justify-content:center;gap:10px}
+.bkp-opts{display:flex;justify-content:center;flex-wrap:wrap;gap:10px}
 .bkp-opts button{display:inline-flex;align-items:center;gap:7px;min-height:44px;padding:0 16px;border-radius:22px;
   background:rgba(255,255,255,.08);color:var(--ink);font-weight:650;font-size:14px;font-variant-numeric:tabular-nums}
 .bkp-opts button svg{font-size:20px}

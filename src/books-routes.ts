@@ -76,6 +76,23 @@ export function registerBooksRoutes(app: FastifyInstance, deps: BooksDeps): void
     return answer(reply, () => books.detail(p.user, req.params.id));
   });
 
+  app.post<{ Params: { id: string }; Body: { finished?: unknown } }>(`${P}/items/:id/finished`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!ID.test(req.params.id)) return bad(reply, 'not an Audiobookshelf item id');
+    const finished = req.body?.finished;
+    if (typeof finished !== 'boolean') return bad(reply, 'finished must be true or false');
+    return answer(reply, async () => {
+      const r = await books.setFinished(p.user, req.params.id, finished);
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: `POST ${P}/items/:id/finished`, target: req.params.id,
+        params: { finished }, decision: 'allow',
+      });
+      return r;
+    });
+  });
+
   // ------------------------------------------------------------ playback ---
   app.post<{ Params: { id: string }; Body: { device?: string } }>(`${P}/items/:id/play`, async (req, reply) => {
     const p = gate(req, reply, 'media');
