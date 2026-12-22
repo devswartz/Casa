@@ -12,7 +12,7 @@ if (!src || !out) { console.error('usage: extract.mjs <state.osm.pbf> <out.v8>')
 const t0 = Date.now();
 const DRIVE = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'unclassified', 'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link']);
 const LOCAL = new Set(['residential', 'living_street']);
-const KEEP = ['highway', 'name', 'ref', 'oneway', 'junction', 'maxspeed', 'toll', 'operator', 'destination', 'destination:ref', 'nat_name', 'official_name'];
+const KEEP = ['highway', 'name', 'ref', 'oneway', 'junction', 'maxspeed', 'toll', 'operator', 'destination', 'destination:ref', 'nat_name', 'official_name', 'bridge:name', 'tunnel:name', 'hov'];
 const POI = ['amenity', 'shop', 'tourism', 'leisure', 'aeroway', 'office', 'historic', 'railway', 'man_made', 'natural', 'building', 'landuse'];
 const SKIP = { amenity: /^(parking|bench|waste|toilets|bicycle_parking|vending|post_box|shelter|drinking_water|parking_space|atm|telephone|fountain|grave_yard)/, railway: /^(?!station|halt)/, natural: /^(?!beach|peak|bay)/, building: /^(?!hospital|school|university|church|stadium|hotel|civic|train_station)/, landuse: /^(?!retail|cemetery|commercial)/, man_made: /^(?!lighthouse|tower)/, historic: /^(?!museum|monument|memorial|castle|site)/ };
 const poiKind = (t) => { for (const k of POI) if (t[k] && !SKIP[k]?.test(t[k])) return t[k] === 'yes' ? k : t[k]; return null; };
@@ -64,7 +64,7 @@ let ids = Float64Array.from(need).sort(); need.length = 0;
 let m = 0; for (let i = 0; i < ids.length; i++) if (i === 0 || ids[i] !== ids[i - 1]) ids[m++] = ids[i];
 ids = ids.slice(0, m);
 const lat6 = new Int32Array(m).fill(0x7fffffff), lon6 = new Int32Array(m);
-const points = [], places = [], pois = [], ctrl = [];
+const points = [], exits = [], places = [], pois = [], ctrl = [];
 let c = 0;
 f.nodes(0, Math.min(f.firstWay + 1, f.data.length), (id, y, x, t) => {
   while (c < m && ids[c] < id) c++;
@@ -72,10 +72,11 @@ f.nodes(0, Math.min(f.firstWay + 1, f.data.length), (id, y, x, t) => {
   if (onRoad) { lat6[c] = Math.round(y * 1e6); lon6[c] = Math.round(x * 1e6); }
   if (!t) return;
   if (t.barrier === 'toll_booth' || t.highway === 'toll_gantry') points.push({ id, lat: y, lon: x, t });
+  if (onRoad && t.highway === 'motorway_junction') exits.push({ id, lat: y, lon: x, ref: t.ref ?? '', name: t.name ?? '' });
   if (onRoad && (t.highway === 'traffic_signals' || t.highway === 'stop')) ctrl.push(id, t.highway === 'stop' ? 1 : 2);
   if (t.place && t.name && /^(city|town|village|hamlet|suburb|neighbourhood|locality)$/.test(t.place)) places.push({ name: t.name, k: t.place, lat: y, lon: x, pop: Number(t.population) || 0 });
   else if (t.name) { const k = poiKind(t); if (k) pois.push({ name: t.name, k, lat: y, lon: x, city: t['addr:city'], street: t['addr:street'], no: t['addr:housenumber'] }); }
 });
 f.close();
-writeFileSync(out, serialize({ ways, streets, areas, restr, ids, lat6, lon6, points, places, pois, ctrl: Float64Array.from(ctrl) }));
+writeFileSync(out, serialize({ ways, streets, areas, restr, ids, lat6, lon6, points, exits, places, pois, ctrl: Float64Array.from(ctrl) }));
 console.log(`${src}: ${m} road points, ${points.length} toll points, ${places.length} places, ${pois.length} named spots, ${Date.now() - t0} ms`);

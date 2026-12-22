@@ -72,7 +72,7 @@ export class Guider {
       stops.push(next); trees.push(MODELS.map((_, m) => grow(g, m, [[g.to[edges[next!]!]!, 0]], false, left * 1.15)));
       for (const j of this.spots(edges, next + 1, edges.length - 1, 24)) offer([...stops, j], test([...stops, j], trees));
     }
-    return { stops: best.stops.map((i) => { const p = this.place(edges[i]!); return { lat: p[0], lon: p[1], road: g.names[g.name[edges[i]!]!]! }; }), follows: good(best) ? 'likely' : best.base >= 0.9 ? 'unsure' : 'no', share: good(best) ? best.worst : best.base };
+    return { stops: best.stops.map((i) => { const p = this.place(edges[i]!); return { lat: p[0], lon: p[1], road: g.nameOf(edges[i]!) }; }), follows: good(best) ? 'likely' : best.base >= 0.9 ? 'unsure' : 'no', share: good(best) ? best.worst : best.base };
   }
   /** Long stretches of big road make the clearest points; never on a ramp or a toll point. */
   private fitness(e: number): number { const { g } = this; if (g.cls[e] === LINK || g.ev[e]) return 0; return Math.min(g.m[e]!, 3000) * (g.cls[e]! > LINK ? 1.5 : g.cls[e] === TRUNK ? 1.2 : 1) / 4500; }

@@ -6,12 +6,15 @@
 import type { Graph } from './graph.js';
 
 export type Payment = 'tag' | 'cash';
-export interface Price { from: string; to: string; tag: number; cash: number; src: string }
-export interface TicketTable { from: string; to: string; tag: Record<string, number | null>; cash: Record<string, number | null>; src: string }
+export interface Price { from: string; to: string; tag: number; cash: number; src: string; /** What the driver has to know about this price, such as: it is the peak price. */ note?: Partial<Record<Payment, string>> }
+export interface TicketTable { from: string; to: string; tag: Record<string, number | null>; cash: Record<string, number | null>; src: string; note?: Partial<Record<Payment, string>> }
 export interface Rates {
-  version: 1; read: string;
+  version: 2; read: string;
   sources: Record<string, { name: string; url: string }>;
+  /** What the part of a price key before the colon stands for: `il` = Illinois Tollway. */
+  roads: Record<string, string>;
   point: Record<string, { name: string; prices: Price[] }>;
+  /** Roads priced by where you got on and off; `name` as in `roads`. */
   ticket: Record<string, { name: string; tables: TicketTable[] }>;
 }
 export const UNKNOWN = -1;
@@ -40,28 +43,31 @@ export interface Tariff {
   ticket: Int32Array;
   gates: number;
   gateKey: string[];
-  /** The road a gate belongs to, and the bit of a toll point without a price: positions in `bits`. */
+  /** What the search keeps apart when it has no price: one bit each, the last one shared by all beyond 31. */
   bits: string[];
   /** Bit per event if its price is unknown today. */
   evBit: Int32Array;
-  /** Bit per unknown toll road of the graph. */
+  /** Bit per toll road of the graph that has no price at all. */
   unkBit: Int32Array;
-  ticketBit: number;
+  /** Per gate: the bit of its road, for a trip on it without a price. */
+  gateBit: Int32Array;
 }
-const FACILITY: Record<string, string> = { il: 'Illinois Tollway', sky: 'Chicago Skyway', oh: 'Ohio Turnpike' };
-export const facilityOf = (key: string): string => FACILITY[key.split(':')[0]!] ?? key;
+const roadOf = (key: string): string => key.split(':')[0]!;
+export const facilityOf = (r: Rates, key: string): string => r.roads[roadOf(key)] ?? key;
+/** The name of a toll point: its road and, when it adds something, its own. */
+export const pointName = (r: Rates, key: string): string => { const road = facilityOf(r, key), own = r.point[key]?.name ?? (key.includes(':') ? `toll point ${key.split(':')[1]}` : road); return own === road ? road : `${road}: ${own}`; };
 
 export function tariff(g: Graph, r: Rates, day: string, pay: Payment): Tariff {
   const E = g.events.length, bits = g.unknowns.slice(1);
   const bit = (name: string): number => { let i = bits.indexOf(name); if (i < 0) { i = bits.length; bits.push(name); } return 1 << Math.min(i, 30); };
-  const gateKey = ['', ...new Set(g.events.flatMap((e) => (e && e.mode !== 'flat' ? [e.key] : [])))], G = gateKey.length;
-  const t: Tariff = { mode: new Uint8Array(E), flat: new Int32Array(E), gate: new Uint8Array(E), ticket: new Int32Array(G * G).fill(UNKNOWN), gates: G, gateKey, bits, evBit: new Int32Array(E), unkBit: Int32Array.from(g.unknowns, (_, i) => (i ? 1 << (i - 1) : 0)), ticketBit: 0 };
+  const gateKey = ['', ...new Set(g.events.flatMap((e) => (e && e.mode !== 'flat' ? [e.key] : [])))], G = gateKey.length; if (G > 255) throw new Error('more than 254 places to get on or off a ticket road in one trip');
+  const t: Tariff = { mode: new Uint8Array(E), flat: new Int32Array(E), gate: new Uint8Array(E), ticket: new Int32Array(G * G).fill(UNKNOWN), gates: G, gateKey, bits, evBit: new Int32Array(E), unkBit: Int32Array.from(g.unknowns, (_, i) => (i ? 1 << Math.min(i - 1, 30) : 0)), gateBit: new Int32Array(G) };
   g.events.forEach((e, i) => {
     if (!e) return;
     t.mode[i] = e.mode === 'flat' ? 0 : e.mode === 'in' ? 1 : 2;
-    if (e.mode === 'flat') { t.flat[i] = pointCents(r, e.key, day, pay); if (t.flat[i] === UNKNOWN) t.evBit[i] = bit(`${facilityOf(e.key)}: ${r.point[e.key]?.name ?? `toll point ${e.key.split(':')[1]}`}`); } else t.gate[i] = gateKey.indexOf(e.key);
+    if (e.mode === 'flat') { t.flat[i] = pointCents(r, e.key, day, pay); if (t.flat[i] === UNKNOWN) t.evBit[i] = bit(pointName(r, e.key)); } else t.gate[i] = gateKey.indexOf(e.key);
   });
   for (let a = 1; a < G; a++) for (let b = 1; b < G; b++) t.ticket[a * G + b] = a === b ? UNKNOWN : ticketCents(r, gateKey[a]!, gateKey[b]!, day, pay);
-  if (G > 1) t.ticketBit = bit(facilityOf(gateKey[1]!));
+  for (let a = 1; a < G; a++) t.gateBit[a] = bit(facilityOf(r, gateKey[a]!));
   return t;
 }

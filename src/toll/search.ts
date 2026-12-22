@@ -81,8 +81,9 @@ export function pareto(g: Graph, t: Tariff, start: Ends, end: Ends, lim: Limits 
     const v = nodeOf(i), d = ds[i]!, c = ct[i]!, u = un[i]!, k = tk[i]!;
     if (beaten(d + time[v]!, c + toll[v]!, u)) continue;
     const a = access.get(v);
-    if (a !== undefined && !beaten(d + a, c, k ? u | t.ticketBit : u)) {
-      const uu = k ? u | t.ticketBit : u; const r = { ds: d + a, cents: c, un: uu, label: i };
+    const uu = u | t.gateBit[k]!; // a ticket never handed in has no price
+    if (a !== undefined && !beaten(d + a, c, uu)) {
+      const r = { ds: d + a, cents: c, un: uu, label: i };
       if (r.ds <= cap) { for (let j = done.length - 1; j >= 0; j--) { const o = done[j]!; if (r.ds <= o.ds && r.cents <= o.cents && (r.un & ~o.un) === 0) done.splice(j, 1); } done.push(r); }
     }
     const back = via[i]! >= 0 ? g.twin[via[i]!]! : -1;
@@ -92,7 +93,7 @@ export function pareto(g: Graph, t: Tariff, start: Ends, end: Ends, lim: Limits 
       if (w) nu |= t.unkBit[w]!;
       if (x) {
         const m = t.mode[x]!;
-        if (m === 0) { if (t.flat[x] === UNKNOWN) nu |= t.evBit[x]!; else nc += t.flat[x]!; } else if (m === 1) { if (!k) nk = t.gate[x]!; } else { const p = k ? t.ticket[k * G + t.gate[x]!]! : UNKNOWN; if (p === UNKNOWN) nu |= t.ticketBit; else nc += p; nk = 0; }
+        if (m === 0) { if (t.flat[x] === UNKNOWN) nu |= t.evBit[x]!; else nc += t.flat[x]!; } else if (m === 1) { const w = t.gate[x]!; if (!k) nk = w; else if (t.gateBit[k] !== t.gateBit[w]) { nu |= t.gateBit[k]!; nk = w; } } else { const w = t.gate[x]!, p = k ? t.ticket[k * G + w]! : UNKNOWN; if (p === UNKNOWN) nu |= t.gateBit[k]! | t.gateBit[w]!; else nc += p; nk = 0; }
       }
       if (nu && lim.knownOnly) continue;
       offer(g.to[e]!, d + g.ds[e]!, nc, nu, nk, e, i);
@@ -104,13 +105,17 @@ export function pareto(g: Graph, t: Tariff, start: Ends, end: Ends, lim: Limits 
 
 /** Tolls and time of a given path, counted the same way as in the search. */
 export interface Paid { key: string; cents: number | null; entry?: string }
-export function follow(g: Graph, t: Tariff, edges: number[]): { ds: number; m: number; cents: number; unknown: number; paid: Paid[] } {
-  let ds = 0, m = 0, cents = 0, unknown = 0, k = 0; const paid: Paid[] = [];
+export interface Followed { ds: number; m: number; cents: number; unknown: number; paid: Paid[]; /** Toll roads of the map without any price on this path. */ blind: string[] }
+export function follow(g: Graph, t: Tariff, edges: number[]): Followed {
+  let ds = 0, m = 0, cents = 0, unknown = 0, k = 0; const paid: Paid[] = [], blind = new Set<string>();
+  const lost = (key: string): void => { unknown |= t.gateBit[k]!; paid.push({ key, cents: null, entry: t.gateKey[k]! }); };
   for (const e of edges) {
-    ds += g.ds[e]!; m += g.m[e]!; const x = g.ev[e]!, w = g.unk[e]!; if (w) unknown |= t.unkBit[w]!;
-    if (!x) continue; const key = g.events[x]!.key, mode = t.mode[x]!;
-    if (mode === 0) { const c = t.flat[x]!; if (c === UNKNOWN) { unknown |= t.evBit[x]!; paid.push({ key, cents: null }); } else { cents += c; paid.push({ key, cents: c }); } } else if (mode === 1) { if (!k) k = t.gate[x]!; } else { const c = k ? t.ticket[k * t.gates + t.gate[x]!]! : UNKNOWN; if (c === UNKNOWN) { unknown |= t.ticketBit; paid.push({ key, cents: null, ...(k ? { entry: t.gateKey[k]! } : {}) }); } else { cents += c; paid.push({ key, cents: c, entry: t.gateKey[k]! }); } k = 0; }
+    ds += g.ds[e]!; m += g.m[e]!; const x = g.ev[e]!, w = g.unk[e]!; if (w) { unknown |= t.unkBit[w]!; blind.add(g.unknowns[w]!); }
+    if (!x) continue; const key = g.events[x]!.key, mode = t.mode[x]!, gate = t.gate[x]!;
+    if (mode === 0) { const c = t.flat[x]!; if (c === UNKNOWN) { unknown |= t.evBit[x]!; paid.push({ key, cents: null }); } else { cents += c; paid.push({ key, cents: c }); } } else if (mode === 1) {
+      if (k && t.gateBit[k] !== t.gateBit[gate]) { lost(t.gateKey[k]!); k = 0; } if (!k) k = gate;
+    } else { const c = k ? t.ticket[k * t.gates + gate]! : UNKNOWN; if (c === UNKNOWN) { unknown |= t.gateBit[k]! | t.gateBit[gate]!; paid.push({ key, cents: null, entry: t.gateKey[k]! }); } else { cents += c; paid.push({ key, cents: c, entry: t.gateKey[k]! }); } k = 0; }
   }
-  if (k) { unknown |= t.ticketBit; paid.push({ key: t.gateKey[k]!, cents: null, entry: t.gateKey[k]! }); }
-  return { ds, m, cents, unknown, paid };
+  if (k) lost(t.gateKey[k]!);
+  return { ds, m, cents, unknown, paid, blind: [...blind] };
 }
