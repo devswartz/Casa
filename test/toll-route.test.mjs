@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import Fastify from 'fastify';
 import { tmpDir } from './tmp.mjs';
 import { encodeGraph, decodeGraph, Roads } from '../dist/toll/graph.js';
-import { tariff, pointCents } from '../dist/toll/price.js';
+import { tariff, pointCents, pointName } from '../dist/toll/price.js';
 import { pareto, follow } from '../dist/toll/search.js';
 import { rank, shortlist } from '../dist/toll/rank.js';
 import { answer, roadsFor } from '../dist/toll/engine.js';
@@ -70,10 +70,10 @@ test('an unknown price is never free: named, outside every budget, never picked,
   const { g } = world({ s: S, e: E }, [{ way: 's>e', min: 60, unknown: 'Indiana Toll Road' }, { way: 's>e', min: 90, ev: flat('il:3') }, { way: 's>e', min: 70, ev: flat('il:99') }]);
   const { t, routes } = solve(g); const blind = routes.filter((r) => r.unknown);
   assert.ok(routes.some((r) => r.cents === 300 && !r.unknown), 'the known route survives beside faster unknown ones');
-  assert.equal(blind.length, 2); for (const r of blind) assert.ok(follow(g, t, r.edges).unknown);
+  assert.equal(blind.length, 1, 'of two roads without a price only the quicker one is worth showing'); for (const r of blind) assert.ok(follow(g, t, r.edges).unknown);
   const list = routes.map((r) => ({ minutes: r.ds / 600, cents: r.cents, unknown: r.unknown ? ['x'] : [], fuelCents: 0 })), k = rank(list, { ...PREFS, maxToll: 100_000 });
   for (const i of [k.pick, k.fastest, k.cheapest]) assert.equal(list[i].unknown.length, 0);
-  assert.ok(k.fits.filter((f) => f === 'unknown').length === 2);
+  assert.ok(k.fits.filter((f) => f === 'unknown').length === 1);
   const only = world({ s: S, e: E }, [{ way: 's>e', min: 60, unknown: 'Indiana Toll Road' }]).roads; const a = answer(only, RATES, { from: S, to: E, day: DAY, prefs: PREFS });
   assert.equal(a.routes[0].fit, 'unknown'); assert.match(a.notes.join(), /none can be recommended/); assert.equal(a.routes.some((r) => r.tags.length), false);
 });
@@ -148,6 +148,27 @@ test('Pennsylvania Turnpike: the toll points add up to the operator\'s own throu
 test('West Virginia Turnpike, RiverLink, Mackinac and the Michigan bridges: the published car prices', () => {
   assert.deepEqual([sum(['wv:A', 'wv:B', 'wv:C'], DAY, 'cash'), sum(['wv:48'], DAY, 'cash')], [1350, 89]); assert.deepEqual(['riv:lincoln', 'riv:kennedy', 'riv:lewis'].map((k) => [sum([k], DAY, 'tag'), sum([k], DAY, 'cash')]), [[279, 557], [279, 557], [279, 557]]);
   assert.equal(sum(['mackinac'], DAY, 'cash'), 400); assert.equal(pointCents(LIST, 'riv:lewis', '2027-07-01', 'tag'), -1, 'the next RiverLink price is not published');
+});
+test('leaving a ticket road where no gate is known: its price is unknown, and the ticket is not kept for later', () => {
+  const at = { s: S, m: [41, -87.5], e: E }, inn = { key: 'oh:10', mode: 'in' };
+  const { g } = world(at, [{ way: 's>m', min: 60, ev: inn, out: { key: 'oh:?', mode: 'end' }, oneway: true }, { way: 'm>e', min: 60, oneway: true, out: { key: 'oh:20', mode: 'out' } }]);
+  const { t, routes: [r] } = solve(g); assert.ok(r.unknown); assert.equal(follow(g, t, r.edges).cents, 0);
+  const free = world(at, [{ way: 's>m', min: 60, out: { key: 'oh:?', mode: 'end' }, oneway: true }, { way: 'm>e', min: 60, oneway: true }]).g; assert.deepEqual(solve(free).routes.map((x) => [x.cents, x.unknown]), [[0, 0]], 'without a ticket it means nothing');
+});
+test('a slower route has to save $5 an hour to be listed; the cheapest is listed anyway', () => {
+  const RT = structuredClone(RATES); for (const [k, c] of [['a', 1000], ['b', 990], ['c', 400]]) RT.point[`il:${k}`] = { name: k, prices: [price(c)] };
+  const { g } = world({ s: S, e: E }, [{ way: 's>e', min: 60, ev: flat('il:a') }, { way: 's>e', min: 90, ev: flat('il:b') }, { way: 's>e', min: 100, ev: flat('il:c') }, { way: 's>e', min: 400 }]);
+  assert.deepEqual(pareto(g, tariff(g, RT, DAY, 'tag'), ends(g, S), ends(g, E)).routes.map((r) => [Math.round(r.ds / 600), r.cents]), [[60, 1000], [100, 400], [400, 0]]);
+});
+test('a toll point is named once: its own name, or its road and its own', () => {
+  const r = { roads: { gsp: 'Garden State Parkway', va: 'Richmond toll road', 'va:cbbt': 'Chesapeake Bay Bridge-Tunnel' }, point: { 'gsp:x': { name: 'Garden State Parkway, Toms River' }, 'va:cbbt': { name: 'Chesapeake Bay Bridge-Tunnel' }, 'va:p': { name: 'Powhite' } } };
+  assert.deepEqual(['gsp:x', 'va:cbbt', 'va:p'].map((k) => pointName(r, k)), ['Garden State Parkway, Toms River', 'Chesapeake Bay Bridge-Tunnel', 'Richmond toll road: Powhite']);
+});
+test('New York, New Jersey, Maryland, Delaware and Virginia: the published car prices', () => {
+  const both = (k) => ['tag', 'cash'].map((p) => pointCents(LIST, k, DAY, p));
+  assert.deepEqual(Object.fromEntries(['va:cbbt', 'va:powhite', 'dtr:main', 'gw:airport', 'de:newark', 'de:dover', 'drba:memorial', 'md:jfk', 'md:bay', 'gsp:toms-river', 'ny:cuomo', 'panynj:holland', 'nycz'].map((k) => [k, both(k)])), {
+    'va:cbbt': [2100, 2100], 'va:powhite': [100, 200], 'dtr:main': [400, 560], 'gw:airport': [580, 580], 'de:newark': [500, 500], 'de:dover': [600, 600], 'drba:memorial': [500, 600], 'md:jfk': [800, 1200], 'md:bay': [400, 600], 'gsp:toms-river': [113, 120], 'ny:cuomo': [1269, 1269], 'panynj:holland': [2330, 2330], nycz: [900, 1350] });
+  assert.equal(pointCents(LIST, 'gsp:toms-river', '2027-01-01', 'tag'), -1, 'the next Parkway price is not published');
 });
 test('price lists: a second price for a day, an unknown source and a bare $0 stop the build', () => {
   const area = (p) => [{ file: 'x.json', roads: [{ id: 'x', title: 'X' }], sources: { s: { name: 'S', url: 'https://example.org' } }, points: [{ key: 'x:1', name: '1', place: {}, prices: p }] }], into = () => ({ roads: {}, sources: {}, point: {}, ticket: {} });

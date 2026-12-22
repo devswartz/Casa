@@ -22,8 +22,8 @@ export const TRUNK = 4;
 export interface TollEvent {
   /** Price key in rates.json: `il:9`, `sky`, `oh:4`; for a ticket road the interchange, `oh:161`. */
   key: string;
-  /** flat = pay here; in / out = enter or leave a road priced by where you got on and off. */
-  mode: 'flat' | 'in' | 'out';
+  /** flat = pay here; in / out = enter or leave a road priced by where you got on and off; end = too far from that road to hand its ticket in. */
+  mode: 'flat' | 'in' | 'out' | 'end';
 }
 export interface EdgeInput {
   from: number; to: number;

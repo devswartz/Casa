@@ -1,0 +1,140 @@
+{
+ "states": ["new-jersey"],
+ "roads": [
+  {"id": "nj", "title": "New Jersey Turnpike", "name": "New Jersey Turnpike|Newark Bay", "ref": "NJTP"},
+  {"id": "nj", "title": "New Jersey Turnpike", "name": "^", "box": [40.5255, -74.331, 40.528, -74.328]},
+  {"id": "gsp", "title": "Garden State Parkway", "name": "Garden State Parkway", "ref": "GSP"},
+  {"id": "acx", "title": "Atlantic City Expressway", "name": "Atlantic City Expressway|Atlantic City Connector", "ref": "^ACE?X"}
+ ],
+ "unknown": [
+  {"name": "Cape May County bridge", "road": "Grassy Sound|Townsends? Inlet|Corsons? Inlet|Middle Thorofare|Longport"},
+  {"name": "Cape May County bridge", "road": "Ocean Drive", "box": [38.94, -74.89, 38.97, -74.85]}
+ ],
+ "unsure": [
+  {"name": "New Jersey Turnpike exit 19W", "road": "^NO ROAD$", "ways": [11563147, 997417401, 921404280]}
+ ],
+ "sources": {
+  "njta-c1": {"name": "NJ Turnpike 2026 class 1 toll table", "url": "https://www.njta.gov/document/2026-turnpike-class-1-passenger-cars-2-axles/"},
+  "njta-gspez": {"name": "Garden State Parkway 2026 E-ZPass rates", "url": "https://www.njta.gov/document/2026-parkway-nj-e-zpass-rates"},
+  "sjta-aet": {"name": "Atlantic City Expressway all-electronic tolling page and calculator", "url": "https://www.sjta.com/all-electronic-tolling"}
+ },
+ "points": [
+  {"key": "nj:6A", "name": "Turnpike exit 6A, Florence", "place": {"osm": [408584738]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 478, "cash": 485, "src": "njta-c1"}]},
+  {"key": "nj:17", "name": "Turnpike exit 17, Secaucus", "place": {"osm": [295992758, 295993500, 746243101, 9324961203]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 437, "cash": 450, "src": "njta-c1"}]},
+  {"key": "gsp:pascack-valley", "name": "Garden State Parkway, Pascack Valley", "place": {"osm": [1841475108, 1841475144]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:bergen", "name": "Garden State Parkway, Bergen", "place": {"osm": [452358228, 3393329975]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:essex", "name": "Garden State Parkway, Essex", "place": {"osm": [452320346]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:union", "name": "Garden State Parkway, Union", "place": {"osm": [233420846, 748735421]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:raritan", "name": "Garden State Parkway, Raritan", "place": {"osm": [251074259, 596518079]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:asbury-park", "name": "Garden State Parkway, Asbury Park", "place": {"osm": [596731790, 2167084377]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:toms-river", "name": "Garden State Parkway, Toms River", "place": {"osm": [8639129925, 8639129926, 691131954, 3393387035]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 113, "cash": 120, "src": "njta-gspez"}]},
+  {"key": "gsp:barnegat", "name": "Garden State Parkway, Barnegat", "place": {"osm": [105061545, 1817791266]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:new-gretna", "name": "Garden State Parkway, New Gretna", "place": {"osm": [2110853710, 9007275020]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:great-egg", "name": "Garden State Parkway, Great Egg", "place": {"osm": [103166003]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:cape-may", "name": "Garden State Parkway, Cape May", "place": {"osm": [103555830, 691120318]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:paramus", "name": "Garden State Parkway, Paramus ramps", "place": {"osm": [560479400, 572576621]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:saddle-brook", "name": "Garden State Parkway, Saddle Brook ramps", "place": {"osm": [580177021]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:clifton", "name": "Garden State Parkway, Clifton ramps", "place": {"osm": [104985634, 1841475142]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:passaic", "name": "Garden State Parkway, Passaic ramps", "place": {"osm": [1831447059, 1831447069]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:watchung", "name": "Garden State Parkway, Watchung ramps", "place": {"osm": [300760765, 585310763]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 113, "cash": 120, "src": "njta-gspez"}]},
+  {"key": "gsp:bloomfield", "name": "Garden State Parkway, Bloomfield ramps", "place": {"osm": [688198869, 688199179]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:east-orange", "name": "Garden State Parkway, East Orange ramps", "place": {"osm": [688223568]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 157, "cash": 180, "src": "njta-gspez"}]},
+  {"key": "gsp:irvington", "name": "Garden State Parkway, Irvington ramps", "place": {"osm": [1828848517, 1828848519]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:union-ramp", "name": "Garden State Parkway, Union ramps", "place": {"osm": [452306301]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:sayreville", "name": "Garden State Parkway, Sayreville ramps", "place": {"osm": [6185157153]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": null, "src": "njta-gspez"}]},
+  {"key": "gsp:matawan", "name": "Garden State Parkway, Matawan ramps", "place": {"osm": [104327850]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:keyport", "name": "Garden State Parkway, Keyport ramps", "place": {"osm": [104756259, 1827532574]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:holmdel", "name": "Garden State Parkway, Holmdel ramps", "place": {"osm": [104253281, 1831415310]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:red-bank", "name": "Garden State Parkway, Red Bank ramps", "place": {"osm": [104239825, 104278911]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:eatontown", "name": "Garden State Parkway, Eatontown ramps", "place": {"osm": [3393373364]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:belmar-wall", "name": "Garden State Parkway, Belmar Wall ramps", "place": {"osm": [3393377936, 3393377937]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:brick", "name": "Garden State Parkway, Brick ramps", "place": {"osm": [360706962, 3393378909]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:lakewood", "name": "Garden State Parkway, Lakewood ramps", "place": {"osm": [360712640, 360712928]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:berkeley", "name": "Garden State Parkway, Berkeley ramps", "place": {"osm": [420452836, 1410630892]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:forked-river", "name": "Garden State Parkway, Forked River ramps", "place": {"osm": [104921199, 104931875]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]},
+  {"key": "gsp:waretown", "name": "Garden State Parkway, Waretown ramps", "place": {"osm": [1410628989, 1410628991]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 113, "cash": 120, "src": "njta-gspez"}]},
+  {"key": "gsp:somers-point", "name": "Garden State Parkway, Somers Point ramps", "place": {"osm": [103098668]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 225, "cash": 240, "src": "njta-gspez"}]},
+  {"key": "gsp:wildwood", "name": "Garden State Parkway, Wildwood ramps", "place": {"osm": [3393387036, 3393387037]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 79, "cash": 90, "src": "njta-gspez"}]}
+ ],
+ "tickets": {
+  "nj": {"reach": 1700, "barriers": [{"gate": "1", "at": [39.6895, -75.45], "go": "E", "mode": "in", "back": "out", "road": "NJTP", "reach": 3000}, {"gate": "6", "at": [40.0965, -74.7776], "go": "E", "mode": "in", "back": "out", "road": "I 95"}, {"gate": "14C", "osm": [768649156], "mode": "out"}, {"gate": "14C", "osm": [768649169], "mode": "in"}, {"gate": "18E", "way": [224940682, 1010724511], "mode": "out"}, {"gate": "18E", "way": [1010724513, 1151377988], "mode": "in"}, {"gate": "16E", "way": [60030116, 360562406, 11629783], "mode": "out"}, {"gate": "16E", "way": [51722677, 51913121, 27003597], "mode": "in"}, {"gate": "16E", "osm": [746242956], "mode": "out"}, {"gate": "18W", "at": [40.8115, -74.06], "go": "N", "mode": "out", "back": "in", "road": "I 95", "reach": 800}], "gates": [
+    ["14B", "Exit 14B", 40.7021, -74.0672],
+    ["14C", "Exit 14C", 40.712, -74.0542, 1],
+    ["15E", "Exit 15E", 40.7294, -74.1273],
+    ["15W", "Exit 15W", 40.7516, -74.1192],
+    ["15X", "Exit 15X", 40.7604, -74.0795],
+    ["16E", "Exit 16E", 40.7823, -74.0546, 1],
+    ["16W", "Exit 16W", 40.7981, -74.0779],
+    ["1", "Exit 1", 39.6793, -75.48, 1],
+    ["2", "Exit 2", 39.7513, -75.2801],
+    ["3", "Exit 3", 39.8584, -75.0815],
+    ["4", "Exit 4", 39.9294, -74.9551],
+    ["5", "Exit 5", 40.0246, -74.8234],
+    ["6", "Exit 6", 40.0966, -74.7376, 1],
+    ["7", "Exit 7", 40.1266, -74.6966],
+    ["7A", "Exit 7A", 40.1927, -74.6017],
+    ["8", "Exit 8", 40.2639, -74.5108],
+    ["8A", "Exit 8A", 40.3491, -74.4736],
+    ["9", "Exit 9", 40.4786, -74.404],
+    ["10", "Exit 10", 40.524, -74.3448],
+    ["11", "Exit 11", 40.5442, -74.2875],
+    ["12", "Exit 12", 40.5937, -74.2345],
+    ["13", "Exit 13", 40.6398, -74.2065],
+    ["13A", "Exit 13A", 40.6684, -74.1786],
+    ["14", "Exit 14", 40.7066, -74.1512],
+    ["14A", "Exit 14A", 40.687, -74.0989],
+    ["18E", "Exit 18E", 40.8288, -74.0248, 1],
+    ["18W", "Exit 18W", 40.8252, -74.0317, 1]]},
+  "acx": {"reach": 1500, "barriers": [{"gate": "7S", "way": [11566135], "mode": "out"}, {"gate": "0", "at": [39.368, -74.45], "go": "W", "mode": "in", "back": "out", "reach": 1500, "road": "Atlantic City"}, {"gate": "44", "at": [39.77, -75.04], "go": "W", "mode": "out", "back": "in", "reach": 2500, "road": "Atlantic City"}], "gates": [
+    ["0", "Atlantic City / Ventnor / Margate", 39.3612, -74.4392, 1],
+    ["5", "Route 9", 39.3991, -74.5183],
+    ["7", "Garden State Parkway (entry)", 39.4123, -74.5502],
+    ["9", "Airport / Pomona", 39.428, -74.581],
+    ["12", "Mays Landing", 39.4519, -74.6265],
+    ["14", "Leipzig Avenue", 39.4789, -74.6377],
+    ["17", "Route 50", 39.5087, -74.6795],
+    ["28", "Hammonton", 39.6161, -74.8311],
+    ["31", "Route 73", 39.6453, -74.8681],
+    ["33", "Winslow", 39.6688, -74.8925],
+    ["38", "Williamstown", 39.7076, -74.9756],
+    ["41", "Berlin-Cross Keys", 39.7412, -75.0161],
+    ["44", "Route 42", 39.7758, -75.0487, 1],
+    ["7S", "Garden State Parkway south", 39.4123, -74.5502, 1]]}
+ }
+}

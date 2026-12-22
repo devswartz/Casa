@@ -13,7 +13,7 @@ import { pointCents } from '../../dist/toll/price.js';
 
 const dir = process.argv[2]; if (!dir) { console.error('usage: check.mjs <data dir>'); process.exit(2); }
 const roads = Roads.open(join(dir, 'graph.bin'), join(dir, 'geo.bin')), rates = JSON.parse(readFileSync(join(dir, 'rates.json'), 'utf8'));
-const g = roads.load(() => 'all'), events = g.events.filter(Boolean), flat = new Set(events.filter((e) => e.mode === 'flat').map((e) => e.key)), gates = new Set(events.filter((e) => e.mode !== 'flat').map((e) => e.key));
+const g = roads.load(() => 'all'), events = g.events.filter(Boolean), flat = new Set(events.filter((e) => e.mode === 'flat').map((e) => e.key)), gates = new Set(events.filter((e) => e.mode === 'in' || e.mode === 'out').map((e) => e.key));
 const list = (what, l) => { if (l.length) console.log(`${what} (${l.length}): ${l.sort().join(', ')}`); };
 const days = [rates.read, `${Number(rates.read.slice(0, 4)) + 1}-02-01`];
 for (const day of days) {

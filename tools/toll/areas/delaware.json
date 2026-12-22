@@ -1,0 +1,39 @@
+{
+ "states": ["delaware"],
+ "roads": [
+  {"id": "drba", "title": "Delaware Memorial Bridge", "name": "Delaware Memorial Bridge"},
+  {"id": "us301", "title": "US 301 (Delaware)", "ref": "^US 301 Toll"},
+  {"id": "de", "title": "Delaware toll road", "name": "Delaware Turnpike|Korean War Veterans", "ref": "^DE 1 Toll", "box": [38.9, -75.795, 39.8, -75.4]}
+ ],
+ "sources": {
+  "de-2025": {"name": "DelDOT Toll and Fee Schedule, toll and fee increases from August 15, 2025", "url": "https://deldot.gov/Publications/pdfs/DelDOTTollFeeScheduleTollandFeeIncreases.pdf"},
+  "drba": {"name": "Delaware Memorial Bridge toll rates", "url": "https://www.delawarememorialbridge.com/toll-rates"},
+  "drba-2027": {"name": "DRBA press release 24 Nov 2026 (Resolution 26-53)", "url": "https://www.drba.net/press-release/drba-modifies-phase-ii-delaware-memorial-bridge-toll-structure-plan"}
+ },
+ "points": [
+  {"key": "de:newark", "name": "Delaware Turnpike, Newark", "place": {"at": [39.6456, -75.7622], "road": "^I 95", "reach": 300}, "prices": [
+    {"from": "2025-08-15", "to": "2027-12-31", "tag": 500, "cash": 500, "src": "de-2025"}]},
+  {"key": "de:dover", "name": "Delaware Route 1, Dover plaza", "place": {"at": [39.1849, -75.5146], "road": "^DE 1"}, "prices": [
+    {"from": "2025-08-15", "to": "2027-12-31", "tag": 600, "cash": 600, "src": "de-2025", "note": {"tag": "the weekend price (Friday 7 pm to Sunday 11 pm); $2.50 at other times", "cash": "the weekend price (Friday 7 pm to Sunday 11 pm); $2.50 at other times"}}]},
+  {"key": "de:biddles", "name": "Delaware Route 1, Biddles Corner plaza", "place": {"at": [39.5255, -75.6507], "road": "^DE 1"}, "prices": [
+    {"from": "2025-08-15", "to": "2027-12-31", "tag": 600, "cash": 600, "src": "de-2025", "note": {"tag": "the weekend price (Friday 7 pm to Sunday 11 pm); $2.50 at other times", "cash": "the weekend price (Friday 7 pm to Sunday 11 pm); $2.50 at other times"}}]},
+  {"key": "de:x104", "name": "Delaware Route 1, exit 104", "place": {"osm": [178564466, 1849180160]}, "prices": [
+    {"from": "2025-08-15", "to": "2027-12-31", "tag": 75, "cash": 75, "src": "de-2025"}]},
+  {"key": "de:x114", "name": "Delaware Route 1, exit 114", "place": {"osm": [178557586, 178557883]}, "prices": [
+    {"from": "2025-08-15", "to": "2027-12-31", "tag": 50, "cash": 50, "src": "de-2025"}]},
+  {"key": "de:x142", "name": "Delaware Route 1, exit 142", "place": {"osm": [1927339865, 2977564474]}, "prices": [
+    {"from": "2025-08-15", "to": "2027-12-31", "tag": 75, "cash": 75, "src": "de-2025"}]},
+  {"key": "drba:memorial", "name": "Delaware Memorial Bridge", "place": {"way": [17233009]}, "prices": [
+    {"from": "2025-04-01", "to": "2027-01-31", "tag": 500, "cash": 600, "src": "drba"},
+    {"from": "2027-02-01", "to": "2027-12-31", "tag": 600, "cash": 700, "src": "drba-2027"}]}
+ ],
+ "tickets": {
+  "us301": {"reach": 1500, "barriers": [{"gate": "MD", "at": [39.4327, -75.76], "go": "N", "mode": "in", "back": "out", "road": "US 301"}, {"gate": "SR1", "at": [39.5285, -75.665], "go": "E", "mode": "out", "back": "in", "road": "US 301", "reach": 900}], "gates": [
+    ["MD", "Maryland line", 39.4327, -75.76, 1],
+    ["LEV", "Levels Road", 39.4466, -75.7502],
+    ["SUM", "Summit Bridge Road", 39.4853, -75.7212],
+    ["JAM", "Jamison Corner Road", 39.5244, -75.6773],
+    ["SR1", "Delaware Route 1", 39.545, -75.66, 1]]}
+ },
+ "ticket": {"us301": {"name": "US 301 (Delaware)", "tables": [{"from": "2025-08-15", "to": "2027-12-31", "tag": {"MD-LEV": 500, "MD-SUM": 500, "MD-JAM": 500, "MD-SR1": 500, "LEV-SUM": 200, "LEV-JAM": 200, "LEV-SR1": 200, "SUM-JAM": 175, "SUM-SR1": 175, "JAM-SR1": 150, "SR1-JAM": 150, "SR1-SUM": 175, "SR1-LEV": 200, "SR1-MD": 500, "JAM-SUM": 175, "JAM-LEV": 200, "JAM-MD": 500, "SUM-LEV": 200, "SUM-MD": 500, "LEV-MD": 500}, "cash": {"MD-LEV": 700, "MD-SUM": 700, "MD-JAM": 700, "MD-SR1": 700, "LEV-SUM": 280, "LEV-JAM": 280, "LEV-SR1": 280, "SUM-JAM": 245, "SUM-SR1": 245, "JAM-SR1": 210, "SR1-JAM": 210, "SR1-SUM": 245, "SR1-LEV": 280, "SR1-MD": 700, "JAM-SUM": 245, "JAM-LEV": 280, "JAM-MD": 700, "SUM-LEV": 280, "SUM-MD": 700, "LEV-MD": 700}, "src": "de-2025"}]}}
+}

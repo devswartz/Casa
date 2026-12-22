@@ -5,5 +5,16 @@
  {"trip": "West Virginia Turnpike, Charleston to Princeton", "from": [38.3498, -81.6326], "to": [37.3660, -81.1030], "day": "2026-12-22", "tag": 1350, "cash": 1350},
  {"trip": "RiverLink, Jeffersonville to Louisville", "from": [38.2850, -85.7420], "to": [38.2450, -85.7450], "day": "2026-12-22", "tag": 279, "cash": 557},
  {"trip": "Mackinac Bridge", "from": [45.7770, -84.7270], "to": [45.8660, -84.7270], "day": "2026-12-22", "tag": 400, "cash": 400},
- {"trip": "Chicago Skyway, Hyde Park to Whiting", "from": [41.7830, -87.6060], "to": [41.6790, -87.4950], "day": "2027-01-05", "tag": 850, "cash": 850}
+ {"trip": "Chicago Skyway, Hyde Park to Whiting", "from": [41.7830, -87.6060], "to": [41.6790, -87.4950], "day": "2027-01-05", "tag": 850, "cash": 850},
+ {"trip": "New York Thruway, Albany (24) to Buffalo (50)", "from": [42.6950, -73.8480], "to": [42.9560, -78.7560], "day": "2026-12-22", "tag": 2237, "cash": 2237, "states": ["New York"]},
+ {"trip": "New York Thruway, Canandaigua (44) to Albany (24)", "from": [42.9830, -77.3610], "to": [42.7000, -73.8500], "day": "2026-12-22", "tag": 1636, "cash": 1636, "states": ["New York"]},
+ {"trip": "New Jersey Turnpike, Swedesboro (2) to Newark Airport (13A)", "from": [39.7560, -75.2900], "to": [40.6780, -74.1700], "day": "2026-12-22", "tag": 1270, "cash": 1280, "states": ["New Jersey"]},
+ {"trip": "Atlantic City Expressway, Atlantic City to the end", "from": [39.3600, -74.4350], "to": [39.7850, -75.0500], "day": "2026-12-22", "tag": 649, "cash": 1298, "states": ["New Jersey"]},
+ {"trip": "Garden State Parkway, Toms River to Tinton Falls (two barriers)", "from": [39.9500, -74.2100], "to": [40.2900, -74.0900], "day": "2026-12-22", "tag": 338, "cash": 360, "states": ["New Jersey"]},
+ {"trip": "Intercounty Connector, I-370 to US 1", "from": [39.1190, -77.1900], "to": [39.0900, -76.8700], "day": "2026-12-22", "tag": 386, "cash": 579, "states": ["Maryland"]},
+ {"trip": "Chesapeake Bay Bridge (US 50) eastbound", "from": [39.0200, -76.4100], "to": [38.9750, -76.3100], "day": "2026-12-22", "tag": 400, "cash": 600, "states": ["Maryland"]},
+ {"trip": "Delaware Turnpike, Newark", "from": [39.6070, -75.8300], "to": [39.6900, -75.6500], "day": "2026-12-22", "tag": 500, "cash": 500, "states": ["Delaware"]},
+ {"trip": "Chesapeake Bay Bridge-Tunnel", "from": [36.9250, -76.1300], "to": [37.1400, -75.9700], "day": "2026-12-22", "tag": 2100, "cash": 2100, "states": ["Virginia"]},
+ {"trip": "Dulles Toll Road, Centreville Road to Spring Hill Road (two ramps)", "from": [38.9560, -77.4100], "to": [38.9300, -77.2200], "day": "2026-12-22", "tag": 400, "cash": 720, "states": ["Virginia"]},
+ {"trip": "Dulles Toll Road, Centreville Road to Bethesda (ramp and main plaza)", "from": [38.9560, -77.4100], "to": [38.9850, -77.1100], "day": "2026-12-22", "tag": 600, "cash": 920, "states": ["Virginia"]}
 ]

@@ -6,3 +6,9 @@ MI michigan Michigan
 PA pennsylvania Pennsylvania
 WV west-virginia West Virginia
 KY kentucky Kentucky
+NY new-york New York
+NJ new-jersey New Jersey
+MD maryland Maryland
+DE delaware Delaware
+VA virginia Virginia
+DC district-of-columbia District of Columbia

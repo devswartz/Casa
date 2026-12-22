@@ -1,0 +1,153 @@
+{
+ "states": ["new-york"],
+ "roads": [
+  {"id": "panynj", "title": "Port Authority of New York and New Jersey", "name": "Holland Tunnel|Lincoln Tunnel$|George Washington Bridge|Bayonne Bridge|Goethals|Outerbridge|West Shore Expressway"},
+  {"id": "mta", "title": "MTA Bridges and Tunnels", "name": "Verrazz|Kennedy Bridge|Triborough|Whitestone|Throgs|Queens.Midtown|Carey|Brooklyn.Battery|Henry Hudson|Marine Parkway|Cross Bay"},
+  {"id": "nyba", "title": "New York State Bridge Authority", "name": "Bear Mountain|Newburgh|Mid.Hudson|Rhinecliff|Rip Van", "ref": "^(US 6;US 202|NY 199)$"},
+  {"id": "nyba", "title": "New York State Bridge Authority", "name": "^", "box": [41.69, -73.96, 41.715, -73.92]},
+  {"id": "nyba", "title": "New York State Bridge Authority", "name": "^", "box": [41.97, -73.98, 41.985, -73.94]},
+  {"id": "panynj", "title": "Port Authority of New York and New Jersey", "name": "^", "box": [40.845, -73.985, 40.87, -73.96]},
+  {"id": "nycz", "title": "New York City", "name": "^", "box": [40.6995, -74.0175, 40.7735, -73.957]},
+  {"id": "ny-erie", "title": "New York State Thruway", "name": "New York State Thruway", "ref": "^I 90$", "box": [42.2, -79.8, 42.83, -78.76]},
+  {"id": "ny", "title": "New York State Thruway", "name": "New York State Thruway|Berkshire Connector|New England Th|Niagara Thruway|Cuomo|Grand Island", "ref": "^I (87|90|287|190|490|88|690|95)", "box": [40.85, -79.1, 43.2, -73.4128]}
+ ],
+ "unknown": [
+  {"name": "Bridges to Canada", "road": "Peace Bridge|Rainbow Bridge|Lewiston|Whirlpool|Thousand Islands|Ogdensburg|Seaway International"},
+  {"name": "Atlantic Beach Bridge", "road": ".", "box": [40.583, -73.75, 40.601, -73.73]},
+  {"name": "Whiteface or Prospect Mountain road", "road": "Whiteface|Prospect Mountain|Veterans Memorial Highway", "box": [43.3, -74.5, 44.6, -73.6]}
+ ],
+ "sources": {
+  "crz-advocate": {"name": "NYC Public Advocate: congestion pricing amounts", "url": "https://advocate.nyc.gov/blog/congestion-pricing-is-live"},
+  "mta-reg": {"name": "NY State Register 24 Dec 2025, adopted TBTA toll schedule (TBA-28-25-00011-A)", "url": "https://dos.ny.gov/system/files/documents/2025/12/december-24-2025-vol.xlvii-issue-51.pdf"},
+  "nysba": {"name": "NYS Bridge Authority toll rates", "url": "https://www.nysba.ny.gov/toll-rates"},
+  "nyt-2024": {"name": "NYS Thruway toll schedule 2024, Non-NY E-ZPass / Tolls by Mail", "url": "https://thruway.ny.gov/sites/default/files/2025-07/2024-non-ny-tbm-cpm.pdf"},
+  "nyt-2027": {"name": "NYS Thruway toll schedule 2027, Non-NY E-ZPass / Tolls by Mail", "url": "https://thruway.ny.gov/sites/default/files/2026-12/2027-non-ny-tbm-cpm.pdf"},
+  "nyt-gmmcb": {"name": "NYS Thruway Cuomo Bridge toll charts", "url": "https://thruway.ny.gov/sites/default/files/2026-12/gmmcb-toll-charts.pdf"},
+  "pa-2027": {"name": "Port Authority NY/NJ 2027 tolls", "url": "https://www.panynj.gov/content/bridges-tunnels/en/tolls/2027-tolls.model.json"},
+  "pa-tolls": {"name": "Port Authority NY/NJ bridge and tunnel tolls", "url": "https://www.panynj.gov/bridges-tunnels/en/tolls.html"}
+ },
+ "points": [
+  {"key": "ny:grand-island-south", "name": "South Grand Island Bridge", "place": {"osm": [8430172578]}, "prices": [
+    {"from": "2024-01-01", "to": "2026-12-31", "tag": 175, "cash": 175, "src": "nyt-2024"},
+    {"from": "2027-01-01", "to": "2027-12-31", "tag": 184, "cash": 184, "src": "nyt-2027"}]},
+  {"key": "ny:grand-island-north", "name": "North Grand Island Bridge", "place": {"at": [43.065, -78.9909], "go": "S", "road": "I 190"}, "prices": [
+    {"from": "2024-01-01", "to": "2026-12-31", "tag": 175, "cash": 175, "src": "nyt-2024"},
+    {"from": "2027-01-01", "to": "2027-12-31", "tag": 184, "cash": 184, "src": "nyt-2027"}]},
+  {"key": "ny:harriman", "name": "Thruway exit 16, Harriman, to or from the south", "place": {"way": [194466132, 102514302]}, "prices": [
+    {"from": "2024-01-01", "to": "2026-12-31", "tag": 219, "cash": 219, "src": "nyt-2024"},
+    {"from": "2027-01-01", "to": "2027-12-31", "tag": 229, "cash": 229, "src": "nyt-2027"}]},
+  {"key": "ny:yonkers", "name": "Thruway, Yonkers", "place": {"osm": [11949050628, 11949050629]}, "prices": [
+    {"from": "2024-01-01", "to": "2026-12-31", "tag": 219, "cash": 219, "src": "nyt-2024"},
+    {"from": "2027-01-01", "to": "2027-12-31", "tag": 229, "cash": 229, "src": "nyt-2027"}]},
+  {"key": "ny:new-rochelle", "name": "New England Thruway, New Rochelle", "place": {"osm": [9137818476, 9137818477]}, "prices": [
+    {"from": "2024-01-01", "to": "2026-12-31", "tag": 305, "cash": 305, "src": "nyt-2024"},
+    {"from": "2027-01-01", "to": "2027-12-31", "tag": 320, "cash": 320, "src": "nyt-2027"}]},
+  {"key": "ny:cuomo", "name": "Mario Cuomo Bridge", "place": {"osm": [10566817852, 10570066767]}, "prices": [
+    {"from": "2026-01-01", "to": "2026-12-31", "tag": 1269, "cash": 1269, "src": "nyt-gmmcb"},
+    {"from": "2027-01-01", "to": "2027-12-31", "tag": 1356, "cash": 1356, "src": "nyt-gmmcb"}]},
+  {"key": "nyba:bear-mountain", "name": "Bear Mountain Bridge", "place": {"at": [41.3202, -73.983], "go": "E", "road": "US 6|Bear Mountain"}, "prices": [
+    {"from": "2023-05-01", "to": "2027-12-31", "tag": 165, "cash": 215, "src": "nysba"}]},
+  {"key": "nyba:newburgh-beacon", "name": "Newburgh-Beacon Bridge", "place": {"at": [41.5195, -73.995], "go": "E", "road": "I 84"}, "prices": [
+    {"from": "2023-05-01", "to": "2027-12-31", "tag": 165, "cash": 215, "src": "nysba"}]},
+  {"key": "nyba:mid-hudson", "name": "Mid-Hudson Bridge", "place": {"at": [41.7031, -73.9457], "go": "E", "road": "US 44|Mid-Hudson", "reach": 600}, "prices": [
+    {"from": "2023-05-01", "to": "2027-12-31", "tag": 165, "cash": 215, "src": "nysba"}]},
+  {"key": "nyba:kingston", "name": "Kingston-Rhinecliff Bridge", "place": {"at": [41.9781, -73.9503], "go": "E", "road": "NY 199"}, "prices": [
+    {"from": "2023-05-01", "to": "2027-12-31", "tag": 165, "cash": 215, "src": "nysba"}]},
+  {"key": "nyba:rip-van-winkle", "name": "Rip Van Winkle Bridge", "place": {"at": [42.2235, -73.85], "go": "E", "road": "NY 23|Rip"}, "prices": [
+    {"from": "2023-05-01", "to": "2027-12-31", "tag": 165, "cash": 215, "src": "nysba"}]},
+  {"key": "mta:verrazzano", "name": "Verrazzano-Narrows Bridge", "place": {"osm": [10566120938, 10566120939, 10566120940, 1934649422, 5621353068, 5037335662]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 1203, "cash": 1203, "src": "mta-reg"}]},
+  {"key": "mta:rfk", "name": "RFK Bridge", "place": {"osm": [5676585296, 5676585297, 471244278, 5676585293, 13703746579]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 1203, "cash": 1203, "src": "mta-reg"}]},
+  {"key": "mta:whitestone", "name": "Bronx-Whitestone Bridge", "place": {"osm": [5621394552, 5625268284]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 1203, "cash": 1203, "src": "mta-reg"}]},
+  {"key": "mta:throgs-neck", "name": "Throgs Neck Bridge", "place": {"osm": [471826001, 9930617555]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 1203, "cash": 1203, "src": "mta-reg"}]},
+  {"key": "mta:queens-midtown", "name": "Queens-Midtown Tunnel", "place": {"osm": [588166448, 11942111775, 11942111841, 6166413695, 6166413696]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 1203, "cash": 1203, "src": "mta-reg"}]},
+  {"key": "mta:carey", "name": "Hugh L. Carey Tunnel", "place": {"osm": [4149947889, 4916899612]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 1203, "cash": 1203, "src": "mta-reg"}]},
+  {"key": "mta:henry-hudson", "name": "Henry Hudson Bridge", "place": {"osm": [60915162, 6057046159]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 887, "cash": 887, "src": "mta-reg"}]},
+  {"key": "mta:cross-bay", "name": "Cross Bay Bridge", "place": {"osm": [42855699, 278209325]}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 602, "cash": 602, "src": "mta-reg"}]},
+  {"key": "mta:marine-parkway", "name": "Marine Parkway Bridge", "place": {"at": [40.5735, -73.885], "road": "Marine Parkway"}, "prices": [
+    {"from": "2026-12-22", "to": "2027-12-31", "tag": 602, "cash": 602, "src": "mta-reg"}]},
+  {"key": "panynj:holland", "name": "Holland Tunnel", "place": {"at": [40.7275, -74.0213], "go": "E", "road": "I 78|Holland"}, "prices": [
+    {"from": "2026-01-04", "to": "2027-01-02", "tag": 2330, "cash": 2330, "src": "pa-tolls"},
+    {"from": "2027-01-03", "to": "2027-12-31", "tag": 2442, "cash": 2442, "src": "pa-2027"}]},
+  {"key": "panynj:lincoln", "name": "Lincoln Tunnel", "place": {"at": [40.7628, -74.0108], "go": "E", "road": "NY 495|Lincoln|NJ 495"}, "prices": [
+    {"from": "2026-01-04", "to": "2027-01-02", "tag": 2330, "cash": 2330, "src": "pa-tolls"},
+    {"from": "2027-01-03", "to": "2027-12-31", "tag": 2442, "cash": 2442, "src": "pa-2027"}]},
+  {"key": "panynj:gwb", "name": "George Washington Bridge", "place": {"osm": [14119432859, 7921992357, 9928488632]}, "prices": [
+    {"from": "2026-01-04", "to": "2027-01-02", "tag": 2330, "cash": 2330, "src": "pa-tolls"},
+    {"from": "2027-01-03", "to": "2027-12-31", "tag": 2442, "cash": 2442, "src": "pa-2027"}]},
+  {"key": "panynj:bayonne", "name": "Bayonne Bridge", "place": {"osm": [9198067008, 9198067009]}, "prices": [
+    {"from": "2026-01-04", "to": "2027-01-02", "tag": 2330, "cash": 2330, "src": "pa-tolls"},
+    {"from": "2027-01-03", "to": "2027-12-31", "tag": 2442, "cash": 2442, "src": "pa-2027"}]},
+  {"key": "panynj:goethals", "name": "Goethals Bridge", "place": {"osm": [11751864992, 14180288457]}, "prices": [
+    {"from": "2026-01-04", "to": "2027-01-02", "tag": 2330, "cash": 2330, "src": "pa-tolls"},
+    {"from": "2027-01-03", "to": "2027-12-31", "tag": 2442, "cash": 2442, "src": "pa-2027"}]},
+  {"key": "panynj:outerbridge", "name": "Outerbridge Crossing", "place": {"osm": [5621430456, 10675935105]}, "prices": [
+    {"from": "2026-01-04", "to": "2027-01-02", "tag": 2330, "cash": 2330, "src": "pa-tolls"},
+    {"from": "2027-01-03", "to": "2027-12-31", "tag": 2442, "cash": 2442, "src": "pa-2027"}]},
+  {"key": "nycz", "name": "Manhattan congestion zone, below 60th Street", "place": {"into": [[40.75865, -73.95922], [40.76024, -73.9629], [40.76057, -73.96271], [40.76064, -73.96276], [40.76071, -73.96282], [40.76088, -73.96287], [40.76094, -73.96294], [40.76303, -73.96764], [40.76504, -73.97241], [40.76541, -73.97334], [40.76493, -73.97377], [40.76793, -73.98086], [40.76864, -73.98096], [40.77338, -73.99246], [40.77221, -73.99328], [40.77136, -73.99385], [40.7699, -73.99412], [40.76782, -73.99546], [40.76598, -73.99667], [40.76398, -73.99818], [40.76303, -73.99918], [40.7617, -74.00076], [40.76052, -74.00183], [40.75918, -74.00276], [40.75762, -74.00378], [40.75637, -74.00467], [40.75482, -74.00592], [40.75374, -74.00662], [40.75159, -74.00742], [40.75035, -74.00773], [40.74877, -74.00723], [40.74628, -74.00749], [40.74437, -74.00787], [40.74222, -74.00829], [40.74073, -74.00854], [40.7392, -74.00933], [40.7376, -74.00936], [40.73259, -74.00986], [40.73109, -74.01001], [40.72982, -74.01007], [40.72757, -74.01033], [40.72511, -74.01074], [40.72233, -74.01122], [40.71865, -74.01191], [40.71498, -74.01282], [40.71307, -74.01348], [40.71119, -74.01397], [40.71026, -74.01415], [40.70939, -74.0144], [40.7077, -74.01495], [40.70725, -74.01458], [40.70698, -74.01438], [40.70651, -74.01428], [40.70606, -74.01447], [40.70571, -74.01462], [40.7053, -74.01479], [40.70466, -74.01494], [40.70445, -74.01441], [40.70336, -74.01462], [40.70283, -74.01449], [40.7023, -74.01397], [40.70226, -74.0132], [40.70225, -74.01296], [40.70172, -74.01286], [40.70156, -74.01256], [40.70184, -74.01115], [40.70232, -74.00966], [40.70324, -74.00818], [40.70439, -74.00648], [40.70636, -74.00341], [40.70805, -74.00047], [40.70865, -74.00081], [40.70944, -74.00175], [40.71024, -74.00278], [40.71066, -74.00332], [40.71079, -74.00358], [40.71089, -74.00409], [40.71095, -74.00431], [40.71106, -74.00447], [40.71122, -74.00452], [40.71133, -74.00452], [40.71142, -74.00446], [40.7115, -74.00436], [40.71158, -74.0041], [40.71156, -74.00356], [40.71175, -74.00341], [40.7119, -74.00324], [40.71193, -74.00299], [40.71191, -74.00284], [40.71182, -74.00267], [40.71128, -74.00235], [40.71076, -74.00187], [40.71021, -74.00128], [40.70979, -74.00083], [40.70941, -74.00036], [40.70912, -74.00002], [40.70901, -73.99984], [40.70869, -73.9994], [40.70869, -73.99907], [40.70887, -73.99873], [40.70919, -73.99802], [40.70942, -73.99657], [40.70968, -73.99486], [40.70986, -73.99356], [40.71029, -73.99056], [40.7105, -73.9888], [40.71071, -73.98709], [40.71093, -73.98473], [40.71101, -73.98356], [40.71113, -73.98183], [40.71156, -73.97957], [40.712, -73.97866], [40.71291, -73.97809], [40.71498, -73.97697], [40.71675, -73.97607], [40.71777, -73.9757], [40.71892, -73.97546], [40.72161, -73.97503], [40.72237, -73.97485], [40.72301, -73.97448], [40.72424, -73.97372], [40.72555, -73.97279], [40.727, -73.97219], [40.72801, -73.97206], [40.72959, -73.97254], [40.73045, -73.97365], [40.73099, -73.974], [40.73172, -73.97421], [40.73224, -73.97436], [40.73334, -73.97463], [40.73551, -73.9752], [40.73568, -73.97527], [40.73634, -73.97538], [40.73719, -73.97514], [40.73819, -73.97435], [40.7392, -73.97366], [40.74243, -73.97297], [40.74324, -73.97252], [40.74342, -73.97236], [40.74479, -73.97161], [40.74538, -73.97115], [40.74597, -73.97063], [40.74675, -73.96987], [40.7477, -73.96897], [40.74997, -73.96727], [40.75193, -73.96539], [40.75261, -73.9647], [40.75415, -73.96326], [40.75478, -73.96283], [40.75592, -73.96168], [40.75653, -73.96117]], "not": "FDR Drive|West Street|West Side H|Joe DiMaggio|Hugh L|^NY 9A"}, "prices": [
+    {"from": "2025-01-05", "to": "2027-12-31", "tag": 900, "cash": 1350, "src": "crz-advocate", "note": {"tag": "charged once a day: the daytime price; at night (9 pm to 5 am, weekends to 9 am) $2.25 with I-PASS or $3.30 by mail; I-PASS pays up to $3 less by day when it came through a toll tunnel", "cash": "charged once a day: the daytime price; at night (9 pm to 5 am, weekends to 9 am) $2.25 with I-PASS or $3.30 by mail; I-PASS pays up to $3 less by day when it came through a toll tunnel"}}]}
+ ],
+ "tickets": {
+  "ny": {"reach": 1700, "barriers": [{"gate": "15", "osm": [1183917115], "mode": "in"}, {"gate": "15", "osm": [1183917125], "mode": "out"}, {"gate": "44", "way": [20121436], "mode": "in"}, {"gate": "44", "way": [32705347], "mode": "out"}, {"gate": "16", "way": [1374136743], "mode": "in"}, {"gate": "16", "way": [194466134], "mode": "out"}, {"gate": "24", "way": [1419556854], "mode": "in"}, {"gate": "24", "way": [1502764638], "mode": "out"}, {"gate": "25A", "at": [42.7875, -74.0222], "go": "W", "mode": "out", "back": "in", "road": "I 88", "reach": 400}, {"gate": "45", "at": [43.0121, -77.439], "go": "N", "mode": "out", "back": "in", "road": "I 490", "reach": 60}, {"gate": "47", "at": [43.0319, -77.9645], "go": "N", "mode": "out", "back": "in", "road": "I 490", "reach": 60}, {"gate": "50", "at": [42.9508, -78.7209], "go": "E", "mode": "in", "back": "out", "road": "I 90"}, {"gate": "B1", "osm": [3780040890], "mode": "out"}, {"gate": "B1", "osm": [3780040951], "mode": "in"}, {"gate": "B3", "at": [42.3645, -73.437], "go": "E", "mode": "out", "back": "in", "road": "I 90"}], "gates": [
+    ["15", "New Jersey - I-287 - NJ Route 17 South", 41.12133, -74.16283, 1],
+    ["16", "Harriman - US Route 6 - NY Route 17", 41.31065, -74.12265, 1],
+    ["17", "Newburgh - Scranton- I-84 - NY Routes 17K & 300", 41.50947, -74.07446],
+    ["18", "New Paltz - Poughkeepsie - NY Route 299", 41.73551, -74.0657],
+    ["19", "Kingston - NY Route 28 – Kingston-Rhinecliff Bridge", 41.94764, -74.02749],
+    ["20", "Saugerties - Woodstock - NY Route 32", 42.08306, -73.97328],
+    ["21", "Catskill - Cairo - NY Route 23", 42.25013, -73.88444],
+    ["21B", "Coxsackie - Ravena - US Route 9W - NY Route 81", 42.39365, -73.82495],
+    ["B1", "Albany - Hudson - Rensselaer - I-90 - US Route 9", 42.4821, -73.67022, 1],
+    ["B2", "Taconic State Parkway - NY Route 295", 42.42027, -73.54834],
+    ["B3", "Austerlitz - New Lebanon - NY Route 22", 42.35767, -73.42707, 1],
+    ["22", "Selkirk - NY Routes 144 & 396", 42.53415, -73.78411],
+    ["23", "Albany (Downtown) - Troy - Rensselaer - I-787 - US Route 9W", 42.63289, -73.78142],
+    ["24", "Albany - Montreal - I-90 East - I-87 North", 42.69778, -73.84546, 1],
+    ["25", "Schenectady - I-890 - NY Routes 7 & 146", 42.754, -73.93361],
+    ["25A", "Schenectady - Binghamton - I-88 - NY Route 7", 42.79035, -74.01592, 1],
+    ["26", "Schenectady - Scotia - I-890 - NY Routes 5 & 5S", 42.83812, -74.0126],
+    ["27", "Amsterdam - NY Route 30", 42.92295, -74.19648],
+    ["28", "Fultonville - Fonda - NY Route 30A", 42.94476, -74.35976],
+    ["29", "Canajoharie - Sharon Springs - NY Route 10", 42.90697, -74.56224],
+    ["29A", "Little Falls - Dolgeville - NY Route 169", 43.01657, -74.81745],
+    ["30", "Herkimer - Mohawk - NY Route 28", 43.01778, -74.98931],
+    ["31", "Utica - I-790 - NY Routes 8 & 12", 43.11198, -75.20499],
+    ["32", "Westmoreland - Rome - NY Route 233", 43.12388, -75.40102],
+    ["33", "Verona - Rome - Oneida - NY Route 365", 43.12375, -75.5823],
+    ["34", "Canastota - Oneida - Chittenango - NY Route 13", 43.0926, -75.7472],
+    ["34A", "Syracuse - Chittenango - Oswego - I-481", 43.09475, -76.04353],
+    ["35", "Syracuse - East Syracuse - NY Route 298", 43.09278, -76.08985],
+    ["36", "Watertown - Binghamton - I-81", 43.09458, -76.16788],
+    ["37", "Syracuse - Liverpool - Electronics Parkway", 43.10206, -76.18139],
+    ["38", "Syracuse - Liverpool - County Route 57", 43.11717, -76.21867],
+    ["39", "Syracuse - Fulton - I-690 - NY Route 690", 43.1073, -76.2872],
+    ["40", "Weedsport - Auburn - NY Route 34", 43.06112, -76.56474],
+    ["41", "Waterloo - Clyde - NY Route 414", 42.96744, -76.85294],
+    ["42", "Geneva - Lyons - NY Route 14", 42.95489, -76.98206],
+    ["43", "Manchester - Palmyra - NY Route 21", 42.97874, -77.23343],
+    ["44", "Canandaigua - Victor - NY Route 332", 42.9957, -77.3684, 1],
+    ["45", "Rochester - Victor - I-490", 43.00922, -77.43991, 1],
+    ["46", "Rochester - Corning - I-390", 43.04775, -77.65387],
+    ["47", "Rochester - LeRoy - I-490 - NY Route 19", 43.02896, -77.96674, 1],
+    ["48", "Batavia - NY Route 98", 43.01859, -78.18819],
+    ["48A", "Pembroke - Medina - NY Route 77", 43.00281, -78.41385],
+    ["49", "Depew - Lockport - NY Route 78", 42.95065, -78.70493],
+    ["50", "Niagara Falls - I-290", 42.94892, -78.76393, 1]]},
+  "ny-erie": {"reach": 1700, "barriers": [{"gate": "55", "at": [42.8078, -78.8066], "go": "S", "mode": "in", "back": "out", "road": "I 90"}, {"gate": "61", "at": [42.269, -79.73], "go": "W", "mode": "out", "back": "in", "road": "I 90"}], "gates": [
+    ["55", "Springville - Orchard Park - Lackawanna - West Seneca - US Route 219 - Ridge Road", 42.82744, -78.79094, 1],
+    ["56", "Blasdell - Orchard Park - Mile Strip Road (NY Route 179)", 42.79274, -78.81661],
+    ["57", "Hamburg - East Aurora - NY Route 75", 42.74377, -78.84037],
+    ["57A", "Eden - Angola", 42.65908, -78.9609],
+    ["58", "Silver Creek - Irving - NY Routes 5, 20 & 438", 42.55092, -79.10812],
+    ["59", "Dunkirk - Fredonia - NY Route 60", 42.4621, -79.3058],
+    ["60", "Westfield - Mayville - NY Route 394", 42.33869, -79.58345],
+    ["61", "Ripley - Shortman Road", 42.26208, -79.74435, 1]]}
+ }
+}

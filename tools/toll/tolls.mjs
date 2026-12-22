@@ -17,14 +17,17 @@ const say = timer();
 // The areas whose state is part of this build.
 const have = new Set(files.map((f) => f.split('/').at(-1).replace(/\.v8$/, ''))), dir = new URL('./areas/', import.meta.url);
 const AREAS = readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => ({ file: f, ...JSON.parse(readFileSync(new URL(f, dir), 'utf8')) })).filter((a) => a.states.some((s) => have.has(s)));
-const spots = new Set(); for (const a of AREAS) for (const x of a.points) for (const w of [x.place].flat()) for (const p of [w?.at, w?.ramps]) if (p) for (let i = -1; i < 2; i++) for (let j = -1; j < 2; j++) spots.add(`${Math.floor(p[0] * 100) + i} ${Math.floor(p[1] * 100) + j}`);
+const spots = new Set(); for (const a of AREAS) for (const x of a.points) for (const w of [x.place].flat()) for (const p of [w?.at, w?.ramps, ...(w?.into ?? [])]) if (p) for (let i = -1; i < 2; i++) for (let j = -1; j < 2; j++) spots.add(`${Math.floor(p[0] * 100) + i} ${Math.floor(p[1] * 100) + j}`);
 
 // ---- the ways that matter here, from every state; and who builds a way two states have --
 const ways = new Map(), points = new Map(), exits = new Map(), at = new Map(), lat = [], lon = [], owner = new Map(), shared = new Set();
 files.forEach((f, s) => {
   const d = deserialize(readFileSync(f)); const tolled = new Set(d.points.map((p) => p.id)); for (const w of d.ways) { if (w.t.toll === 'yes') for (const n of w.n) tolled.add(n); if (owner.has(w.id)) shared.add(w.id); else owner.set(w.id, s); }
   for (let i = 0; i < d.ids.length; i++) if (spots.has(`${Math.floor(d.lat6[i] / 1e4)} ${Math.floor(d.lon6[i] / 1e4)}`)) tolled.add(d.ids[i]);
-  const need = new Set(); for (const w of d.ways) if (!ways.has(w.id) && w.n.some((n) => tolled.has(n))) { ways.set(w.id, w); for (const n of w.n) need.add(n); }
+  const need = new Set(), take = (w) => { ways.set(w.id, w); for (const n of w.n) need.add(n); };
+  for (const w of d.ways) if (!ways.has(w.id) && w.n.some((n) => tolled.has(n))) take(w);
+  // A toll road can have a free stretch in several pieces: two motorway pieces further out as well.
+  for (let hop = 0; hop < 2; hop++) { const ends = new Set(); for (const w of ways.values()) if (w.t.toll !== 'yes' && /^motorway/.test(w.t.highway)) { ends.add(w.n[0]); ends.add(w.n.at(-1)); } for (const w of d.ways) if (!ways.has(w.id) && /^motorway/.test(w.t.highway) && (ends.has(w.n[0]) || ends.has(w.n.at(-1)))) take(w); }
   for (let i = 0; i < d.ids.length; i++) if (need.has(d.ids[i]) && !at.has(d.ids[i]) && d.lat6[i] !== 0x7fffffff) { at.set(d.ids[i], lat.length); lat.push(d.lat6[i] / 1e6); lon.push(d.lon6[i] / 1e6); }
   for (const p of d.points) points.set(p.id, p); for (const p of d.exits) exits.set(p.id, p);
 });
@@ -62,6 +65,8 @@ let queue = TOLL.filter((r) => r.fac);
 while (queue.length) { const next = []; for (const r of queue) for (const n of [r.n[0], r.n.at(-1), ...r.n]) for (const o of tollAt.get(n)) if (!o.fac) { o.fac = r.fac; next.push(o); } queue = next; }
 // A ramp cut off from its toll road by a short piece the map does not mark as tolled still belongs to it.
 { const known = TOLL.filter((r) => r.fac && r.cls === 6); for (const r of TOLL) if (!r.fac && r.cls === 5 && !r.t.name) { let bd = 300; for (const o of known) for (const n of o.n) for (const m of [r.n[0], r.n.at(-1)]) if (Math.abs(lat[n] - lat[m]) < 0.003) { const d = metres(P(n), P(m)); if (d < bd) { bd = d; r.fac = o.fac; } } } }
+// One that touches no toll road at all is told by the place it is in (roads with a box and any name).
+for (const r of TOLL) if (!r.fac && r.cls === 5) r.fac = facility(r);
 const nameless = new Set(TOLL.filter((r) => !r.fac));
 for (const r of TOLL) r.fac ??= `?${r.t.name || (r.t.ref ? `Toll road ${r.t.ref}` : 'Toll road without a name')}`;
 const IL_HERE = have.has('illinois'), ilWays = IL_HERE ? IL_WAYS : {};
@@ -131,6 +136,12 @@ for (const [mp, la, lo, east, west] of OH_MAIN) for (const r of OHW) for (const 
         let g = null, bd = Infinity; for (const x of t.gates) { const d = metres(P(on ? a : b), [x[2], x[3]]); if (d < bd && d < (x[4] ?? t.reach ?? 1700)) { bd = d; g = x[0]; } } if (g === null) continue;
         if (!ev.has(segKey(a, b))) put(a, b, `${id}:${g}`, on ? 'in' : 'out', 'ramp'); used.add(String(g));
       }
+      // The same for a ramp the map does not mark as tolled: the toll point is on the ramp, the main road goes on.
+      const onMain = new Set(); for (const r of mine) if (r.cls !== 5) for (const n of r.n) onMain.add(n);
+      for (const r of R) if (r.cls === 5 && !r.toll) for (const [a, b] of pieces(r)) for (const [n, mode] of [[a, 'out'], [b, 'in']]) if (onMain.has(n) && !ev.has(segKey(a, b))) {
+        let g = null, bd = Infinity; for (const x of t.gates) { const d = metres(P(n), [x[2], x[3]]); if (d < bd && d < (x[4] ?? t.reach ?? 1700)) { bd = d; g = x[0]; } } if (g === null) continue;
+        put(a, b, `${id}:${g}`, mode, 'free ramp'); used.add(String(g));
+      }
       const missing = t.gates.map((g) => String(g[0])).filter((g) => !used.has(g) && !(t.barriers ?? []).some((b) => String(b.gate) === g)); if (missing.length) wrong.push(`${a.file} ${id}: nothing found at ${missing.join(', ')}`);
     }
   }
@@ -173,6 +184,19 @@ for (const e of [...ev.values()]) {
   if (e.mode !== 'flat' || !ev.has(segKey(e.a, e.b))) continue;
   const seen = new Set([e.b]); let q = [[e.b, 0, e.a]];
   while (q.length) { const nx = []; for (const [n, d, last] of q) for (const b of outP.get(n) ?? []) { if (b === last) continue; const k = segKey(n, b), o = ev.get(k); if (o && o !== e && o.key === e.key) { ev.delete(k); twice++; if (process.env.TOLL_DEBUG) console.log('second', o.key, P(e.a).join(), '->', P(o.a).join()); continue; } const dd = d + metres(P(n), P(b)); if (dd < (e.key === 'il:304' ? 500 : 100) && !seen.has(b)) { seen.add(b); nx.push([b, dd, n]); } } q = nx; }
+}
+// Whoever leaves a ticket road where no gate is known can no longer hand the ticket in: that is an "end".
+// Not on a ramp or a short piece without a toll mark that leads back to the toll road.
+{
+  let ends = 0; const BACK = 1500, next = new Map(), prev = new Map(), add = (m, a, x) => { const l = m.get(a); if (l) l.push(x); else m.set(a, [x]); };
+  for (const r of R) if (!r.toll || r.fac.startsWith('?')) for (const [a, b] of pieces(r)) if (!ev.has(segKey(a, b))) { add(next, a, [b, r.cls]); if (r.cls >= 5) add(prev, b, a); }
+  for (const id of ['oh', ...AREAS.flatMap((a) => Object.keys(a.tickets ?? {}))]) {
+    const mine = new Set(TOLL.filter((r) => r.fac === id).flatMap((r) => r.n)), back = new Map([...mine].map((n) => [n, 0]));
+    for (const v of back.keys()) for (const u of prev.get(v) ?? []) { const d = back.get(v) + metres(P(u), P(v)); if (d < BACK && !back.has(u)) back.set(u, d); }
+    const seen = new Set(mine);
+    for (const v of seen) for (const [u, cls] of next.get(v) ?? []) { if (cls >= 5 && back.has(u)) seen.add(u); else if (!mine.has(u) && !ev.has(segKey(v, u))) { put(v, u, `${id}:?`, 'end', 'end'); ends++; } }
+  }
+  say(`${ends} places where a ticket is no longer good`);
 }
 const count = {}; for (const e of ev.values()) { const c = (count[e.key] ??= []); c.push(`${e.mode}${e.why === 'beside' ? '*' : ''}`); }
 say(`${ev.size} toll points on roads (${beside} beside a barrier added, ${twice} second rows dropped); not used: ${loose.length}`);

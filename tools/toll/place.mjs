@@ -5,6 +5,7 @@
  *   {"at":[lat,lon],"go":"E"}                  the main road at that spot; without `go` both ways
  *   {"ramps":[lat,lon],"on":"S","off":"N"}     the entrances towards the south and the exits for cars coming
  *                                              north at the interchange there ("NS" for both)
+ *   {"into":[[lat,lon],...],"not":"FDR"}       every road into the zone with this outline, but not the roads named
  *   {"osm":[ids]} {"way":[ids]}                gantries, or whole roads, of the map by number
  * `road` (a pattern for the map's road number or name) and `reach` (metres) narrow a place down.
  * A place that is not found is an error: a toll that silently goes missing would be a wrong price.
@@ -61,6 +62,12 @@ export function placer({ R, P, osm, exits, points, put }) {
       const u = heading(first.it.a, first.it.b); let n = across(key, mode, first.q, u, w.wide ?? 100, w.road, first.it);
       if (!w.go || back !== mode) { const other = nearest(first.q, reach + 200, (it) => main(it.r) && ok(it.r) && it.r.toll === first.it.r.toll && cos(heading(it.a, it.b), u) < -0.7); if (other) n += across(key, back, other.q, heading(other.it.a, other.it.b), w.wide ?? 100, w.road, other.it); else if (!w.oneway) throw new Error(`only one direction found at ${w.at.join()}`); }
       return n;
+    }
+    if (w.into) {
+      const ring = w.into, inside = (n) => { const [y, x] = P(n); let c = false; for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) if ((ring[i][0] > y) !== (ring[j][0] > y) && x < ((ring[j][1] - ring[i][1]) * (y - ring[i][0])) / (ring[j][0] - ring[i][0]) + ring[i][1]) c = !c; return c; };
+      const not = w.not && like(w.not), seen = new Set(); let n = 0;
+      for (const [i, p] of ring.entries()) for (const q of [p, [(p[0] + ring[(i + 1) % ring.length][0]) / 2, (p[1] + ring[(i + 1) % ring.length][1]) / 2]]) for (const it of around(q, 800)) { if (seen.has(it)) continue; seen.add(it); if (!not?.(it.r) && inside(it.b) && !inside(it.a)) { put(it.a, it.b, key, mode, 'into the zone'); n++; } }
+      if (!n) throw new Error('no road leads into the zone'); return n;
     }
     if (w.ramps) {
       const reach = w.reach ?? 900, near = [...around(w.ramps, reach)].filter((it) => (w.link || main(it.r)) && ok(it.r)), not = new Set(w.not ?? []); let n = 0;

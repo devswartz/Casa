@@ -1,7 +1,7 @@
 # Toll route
 
-More -> Toll route. Give a destination and see the sensible ways to drive there: every route for which no
-other is both faster and cheaper in tolls, up to six of them, with the best pick for your preferences.
+More -> Toll route. Give a destination and see the sensible ways to drive there: routes for which no other
+is both faster and cheaper in tolls (a slower one has to save at least $5 an hour), up to six of them, with the best pick for your preferences.
 Then open one in Apple Maps or Google Maps.
 
 - **Area:** the states in `tools/toll/states.txt`; the page names those the installed road file holds.
@@ -10,7 +10,8 @@ Then open one in Apple Maps or Google Maps.
   routing is used. Building and updating it: `tools/toll/README.md`. Files: `<data>/tolls/`.
 - **Code:** `src/toll/` (search in its own thread, ended after ten idle minutes), `web/assets/toll-view.js`,
   API `/api/v1/tolls`. The road file is cut into tiles: a trip loads every road near its ends and only the
-  bigger ones between, so memory follows the length of the trip, not the number of states. Preferences and saved trips are per person, in `casa.db`.
+  bigger ones between, so memory follows the length of the trip, not the number of states. Preferences and
+  saved trips are per person, in `casa.db`.
 
 ## What the numbers are
 

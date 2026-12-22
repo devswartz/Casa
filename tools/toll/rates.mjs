@@ -99,7 +99,7 @@ export function addAreas(r, areas) {
   for (const a of areas) {
     for (const [id, s] of Object.entries(a.sources ?? {})) { if (r.sources[id] && r.sources[id].url !== s.url) throw new Error(`two sources are called ${id}`); if (!/^https?:/.test(s.url)) throw new Error(`source ${id}: no address`); r.sources[id] = { name: s.name, url: s.url }; }
     for (const x of a.roads ?? []) if (x.title) r.roads[x.id] = x.title;
-    for (const p of a.points ?? []) { checkRows(p.key, p.prices, r.sources, money); if (p.prices.some((x) => (!x.tag || !x.cash) && !x.note)) throw new Error(`${p.key}: a price of zero has to say why`); once(r.point, p.key, { name: p.name, prices: p.prices }); }
+    for (const p of a.points ?? []) { checkRows(p.key, p.prices, r.sources, (c) => c === null || money(c)); if (p.prices.some((x) => (x.tag === 0 || x.cash === 0) && !x.note)) throw new Error(`${p.key}: a price of zero has to say why`); once(r.point, p.key, { name: p.name, prices: p.prices }); }
     for (const [road, t] of Object.entries(a.ticket ?? {})) { checkRows(road, t.tables, r.sources, (x) => x && Object.values(x).every((c) => c === null || money(c))); once(r.ticket, road, { name: r.roads[road] ?? t.name, tables: t.tables }); r.roads[road] ??= t.name; }
   }
   for (const k of Object.keys(r.point)) if (!r.roads[k.split(':')[0]]) throw new Error(`${k}: its road has no name`);

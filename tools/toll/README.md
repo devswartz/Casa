@@ -34,7 +34,16 @@ A state: a line in `states.txt`. Toll roads: a file in `areas/`, used when one o
   each with first and last day and source. A place that finds no road stops the build.
 - `tickets`: gates of a road priced by entrance and exit. Its price table (`ticket`) can be in the same file, or
   in a folder outside git given as `TOLL_TABLES`: operators' whole tables are not published in this repository.
+- A price of `null` is a toll the operator does not print: "price unknown".
 - `unknown`: toll roads that are "price unknown" on purpose. A toll road nobody described is unknown as well.
+
+Three rules of `tolls.mjs` to know about:
+
+- A ramp or a piece of motorway without a toll tag that joins a toll road belongs to it only as far as the
+  tagged part; it is read two pieces further out, so that a free stretch does not cut the road in two.
+- Where a ticket road can be left at a place without a known gate, there is an `end` mark: a ticket in hand
+  there makes the road "price unknown" instead of being carried into town.
+- A gap in the map stays a gap. MD 43 onto the I-95 express lanes north is one (13 m): that entrance is not offered.
 
 `plazas.mjs` is the older hand-made list for Illinois and Ohio, whose prices `rates.mjs` reads from the
 operators' own files.
@@ -50,6 +59,12 @@ Two-axle cars, read 2026-12-22 from the operators' own pages. The source of each
 | Ohio Turnpike | 2028-12-31 | https://www.ohioturnpike.org/schedule-of-tolls-(2024-2028) |
 | Pennsylvania: Turnpike with the Northeast Extension, I-376, 43, 66, 576; Delaware River bridges | 2027-12-31 | `areas/pennsylvania.json` |
 | West Virginia Turnpike; RiverLink (to 2027-06-30), Mackinac, Grosse Ile and Bay City bridges; Cline Avenue and Parkersburg (to 2026-12-31) | 2027-12-31 | `areas/corridor.json` |
+
+| New York: Thruway, bridges and tunnels of the MTA, the Port Authority and the Bridge Authority, congestion zone | 2027-12-31 | `areas/new-york.json`, `areas/new-jersey.json` |
+| New Jersey: Turnpike and Garden State Parkway (**to 2026-12-31**), Atlantic City Expressway | 2027-12-31 | `areas/new-jersey.json` |
+| Delaware: I-95, Route 1, US 301, Memorial Bridge | 2027-12-31 | `areas/delaware.json` |
+| Maryland: harbor tunnels, I-95 with its express lanes, Hatem, Bay and Nice bridges, MD 200 | 2027-12-31 | `areas/maryland.json` |
+| Virginia: Richmond (Route 895 to 2027-03-31), Dulles Toll Road and Greenway, Bay Bridge-Tunnel, Jordan Bridge (to 2026-12-31) | 2027-12-31 | `areas/virginia.json` |
 
 Wisconsin has no toll roads.
 
@@ -69,7 +84,9 @@ person copies the table for each entry and exit from the official site; then an 
 gates and its table. Its 2027 table is expected on 2027-01-01.
 
 **Also:** the bridges and the tunnel to Canada; Newell, Wayne Six and Cannonball bridges; I-490 plazas until
-2027-01-01; and a few Illinois ramps whose plaza could not be placed (`IL_UNSURE` in `plazas.mjs`).
+2027-01-01; and a few Illinois ramps whose plaza could not be placed (`IL_UNSURE` in `plazas.mjs`);
+the Cape May County, Atlantic Beach, Dingmans and Margate bridges; and the express lanes around Washington and
+in Hampton Roads, whose price changes by the minute. The full list is `unknown` in the area files.
 
 ## Yearly
 
@@ -81,9 +98,10 @@ the area file) and the build is run again. `check.mjs` lists what has no price t
 - Ohio: the 427 pairs of entrance and exit tried: none gets through without a toll; 426 have a price in the
   2026 tag table and all 426 match it.
 - Every plaza in the Illinois and Ohio lists is on a road, except: Illinois 23 and Meacham Road (their ramps
-  are "price unknown"), Acorn Lane (that part of I-490 is not on the map yet) and Ohio's Eastgate, which only
-  charges traffic coming in from Pennsylvania, outside the area.
+  are "price unknown") and Acorn Lane (that part of I-490 is not on the map yet).
 - Pennsylvania Turnpike: all 380 printed pairs of the 2026 ticket table equal the sum of the toll points between.
+- Ticket roads in New York, New Jersey and Maryland: 3169 priced pairs of gates in all; a way along the road was
+  found for each, except the gap above. `known.json` has trips whose price the operators print.
 - `tolls.mjs` stops when a road in `plazas.mjs` is gone from the map.
 
 Map data © OpenStreetMap contributors, ODbL (https://www.openstreetmap.org/copyright), from Geofabrik.
