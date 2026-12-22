@@ -155,6 +155,14 @@ const fromFile = (fd: number): Read => (at, bytes) => { const b = new Uint8Array
 interface Tile { id: number; a: number; n: number; big: number; ea: number; e: number; at: number; size: number }
 export type Detail = 'all' | 'big' | null;
 
+interface Head { names: number; text: number; tiles: number[][]; events: string[]; unknowns: string[]; meta: Record<string, unknown> }
+function readHead(read: Read): { head: Head; size: number } {
+  const s = new Uint32Array(read(0, 16)); if (s[0] !== MAGIC) throw new Error('this is not a toll-route road file'); if (s[1] !== FORMAT) throw new Error(`road file format ${s[1]} is not known here (this version reads ${FORMAT})`);
+  return { head: JSON.parse(Buffer.from(read(16, s[2]!)).toString()) as Head, size: 16 + s[2]! };
+}
+/** What the road file says about itself, such as the states it covers. */
+export function metaOf(graphFile: string): Record<string, unknown> { const fd = openSync(graphFile, 'r'); try { return readHead(fromFile(fd)).head.meta; } finally { closeSync(fd); } }
+
 /** The road file, opened: only its list of tiles and the road names stay in memory. */
 export class Roads {
   readonly meta: Record<string, unknown>;
@@ -162,9 +170,7 @@ export class Roads {
   private readonly events: string[]; private readonly unknowns: string[];
   private last: { key: string; g: Graph } | null = null;
   constructor(private readonly read: Read, private readonly shapes: Read, private readonly shut: () => void = () => {}) {
-    const s = new Uint32Array(read(0, 16)); if (s[0] !== MAGIC) throw new Error('this is not a toll-route road file'); if (s[1] !== FORMAT) throw new Error(`road file format ${s[1]} is not known here (this version reads ${FORMAT})`);
-    const h = JSON.parse(Buffer.from(read(16, s[2]!)).toString()) as { names: number; text: number; tiles: number[][]; events: string[]; unknowns: string[]; meta: Record<string, unknown> };
-    this.base = 16 + s[2]!; this.meta = h.meta; this.events = h.events; this.unknowns = h.unknowns;
+    const { head: h, size } = readHead(read); this.base = size; this.meta = h.meta; this.events = h.events; this.unknowns = h.unknowns;
     this.tiles = h.tiles.map(([id, a, n, big, ea, e, at, size]) => ({ id: id!, a: a!, n: n!, big: big!, ea: ea!, e: e!, at: at!, size: size! }));
     const N = 4 * (h.names + 1); this.names = new Uint32Array(read(this.base, N)); this.text = Buffer.from(read(this.base + Math.ceil(N / 8) * 8, h.text));
   }

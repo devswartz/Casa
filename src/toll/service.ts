@@ -2,13 +2,14 @@
 import { Worker } from 'node:worker_threads';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { metaOf } from './graph.js';
 import { TollError, type Answer, type Ask } from './engine.js';
 
 export const FILES = ['graph.bin', 'geo.bin', 'rates.json', 'places.db'] as const;
-export interface Ready { ready: boolean; reason?: string; ratesRead?: string }
+export interface Ready { ready: boolean; reason?: string; ratesRead?: string; /** The states covered, as the road file says. */ area?: string }
 
 export class TollService {
-  private worker: Worker | null = null; private stamp = ''; private timer: NodeJS.Timeout | null = null; private next = 1;
+  private worker: Worker | null = null; private stamp = ''; private known: { stamp: string; state: Ready } | null = null; private timer: NodeJS.Timeout | null = null; private next = 1;
   private readonly open = new Map<number, { ok: (a: Answer) => void; fail: (e: Error) => void }>();
   constructor(readonly dir: string, private readonly idleMs = 600_000, private readonly limitMs = 60_000) {}
 
@@ -16,7 +17,16 @@ export class TollService {
   state(): Ready {
     const missing = FILES.filter((f) => { try { return !statSync(join(this.dir, f)).size; } catch { return true; } });
     if (missing.length) return { ready: false, reason: `The road and toll data is not installed (missing: ${missing.join(', ')}).` };
-    try { return { ready: true, ratesRead: String((JSON.parse(readFileSync(join(this.dir, 'rates.json'), 'utf8')) as { read?: string }).read ?? '') }; } catch { return { ready: false, reason: 'The toll price file cannot be read.' }; }
+    const stamp = this.stamps(FILES); if (this.known?.stamp !== stamp) this.known = { stamp, state: this.look() };
+    return this.known.state;
+  }
+  /** Data files of another version than this program are a fault to show, not to work with. */
+  private look(): Ready {
+    let area: string; try { area = String(metaOf(join(this.dir, 'graph.bin'))['area'] ?? ''); } catch (e) { return { ready: false, reason: `The road file cannot be used: ${(e as Error).message}.` }; }
+    try {
+      const r = JSON.parse(readFileSync(join(this.dir, 'rates.json'), 'utf8')) as { version?: number; read?: string };
+      return r.version === 2 ? { ready: true, ratesRead: String(r.read ?? ''), area } : { ready: false, reason: `The toll price file is version ${r.version}; this version of Casa reads 2.` };
+    } catch { return { ready: false, reason: 'The toll price file cannot be read.' }; }
   }
   ask(ask: Ask): Promise<Answer> {
     const s = this.state(); if (!s.ready) return Promise.reject(new TollError(503, s.reason!));

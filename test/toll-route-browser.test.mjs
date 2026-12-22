@@ -21,7 +21,7 @@ async function boot() {
     const u = q.url.split('?')[0], j = (o, c = 200) => { s.writeHead(c, { 'content-type': 'application/json' }); s.end(JSON.stringify(o)); };
     let b = ''; for await (const c of q) b += c; b = b ? JSON.parse(b) : null; const t = '/api/v1/tolls';
     if (u === '/api/v1/me') return j({ user: 'devon', name: 'Devon', role: 'admin', surfaces: [], tolls: true }); if (u === '/api/v1/rooms') return j({ rooms: [] });
-    if (u === t) return j({ ready: st.ready, reason: 'The road and toll data is not installed.', prefs: { hourValue: 20, maxToll: null, maxMinutes: null, pay: 'tag', mpg: 27, gas: 3.2 }, saved: st.saved });
+    if (u === t) return j({ ready: st.ready, area: 'Illinois and Pennsylvania', reason: 'The road and toll data is not installed.', prefs: { hourValue: 20, maxToll: null, maxMinutes: null, pay: 'tag', mpg: 27, gas: 3.2 }, saved: st.saved });
     if (u === `${t}/search`) return j({ hits: [{ name: 'Rockford', detail: 'IL', lat: 42.27, lon: -89.09, kind: 'city' }] });
     if (u === `${t}/prefs`) { st.prefs.push(b); return j({ prefs: b }); }
     if (u === `${t}/routes`) { st.routes.push(b); return st.fail ? j({ error: st.fail }, 422) : j({ day: b.day, mapDate: '2026-12-21', found: 3, complete: true, notes: [], sources: [{ name: 'Official', url: 'https://example.org' }], routes: [route(), route({ tags: ['cheapest'], cents: 0, follows: 'no', slower: 30, saves: 300 }), route({ tags: [], minutes: 60, cents: 0, unknown: ['Indiana Toll Road'], fit: 'unknown', worthBelow: 700, slower: null, saves: null, tolls: [{ name: 'Indiana Toll Road', cents: null }] })] }); }
@@ -40,7 +40,7 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
       await page.routeWebSocket(/\/api\/v1\/stream/, () => {}); page.on('dialog', (d) => d.accept());
       const $ = (q) => page.locator(`#view-tolls ${q}`), text = () => page.locator('#view-tolls').textContent();
       await page.goto(`${url}#apps`); await page.locator('[data-go="tolls"]').click();
-      await $('[data-f="to"]').fill('rock'); await $('[data-hit="0"]').click(); await $('[data-find]').click(); await $('[data-route="2"]').waitFor();
+      await page.waitForFunction(() => document.querySelector('[data-area]').textContent === 'Covers Illinois and Pennsylvania.'); await $('[data-f="to"]').fill('rock'); await $('[data-hit="0"]').click(); await $('[data-find]').click(); await $('[data-route="2"]').waitFor();
       assert.equal(st.routes[0].from.lat, 41.9); assert.equal(st.routes[0].to.name, 'Rockford'); assert.match(st.routes[0].day, /^\d{4}-\d\d-\d\d$/);
       const all = await text(); for (const re of [/Best pick for you/, /Fastest with known tolls/, /Apple\/Google Maps has the final say on the route/, /cannot be kept on this route/, /No verified price for: Indiana Toll Road/, /not counted in your budget/, /OpenStreetMap contributors/, /30 min longer, saves \$3\.00/]) assert.match(all, re);
       assert.equal(await $('[data-route="0"] a').first().getAttribute('href'), 'https://maps.apple.com/directions?source=1,2');

@@ -4,8 +4,8 @@
  * Maps then does the navigation, steered by a few "route points" in the link.
  * FAILS VISIBLY: missing data, an unknown toll price and a route the map app may not follow all say so.
  */
-import { svg } from './icons.js?v=127';
-import { esc } from './parts.js?v=127';
+import { svg } from './icons.js?v=128';
+import { esc } from './parts.js?v=128';
 
 export const money = (cents) => `$${(Math.abs(cents) / 100).toFixed(2)}`;
 export const span = (min) => { const m = Math.max(0, Math.round(min)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`; };
@@ -77,7 +77,7 @@ export function createTolls({ host, api, locate = () => new Promise((ok, no) => 
   const say = (text, bad = true) => { const n = $('[data-note]'); n.hidden = !text; n.textContent = text; n.className = bad ? 'tlwarn card' : 'tlsub card'; };
 
   function build() {
-    el().innerHTML = `<div class="dhd"><button class="back" data-back type="button">${svg('chevron_left')}<span>More</span></button><h2>Toll route</h2><p>Compare ways by time and tolls, then open one in your map app. Covers Illinois, Indiana and Ohio.</p></div>
+    el().innerHTML = `<div class="dhd"><button class="back" data-back type="button">${svg('chevron_left')}<span>More</span></button><h2>Toll route</h2><p>Compare ways by time and tolls, then open one in your map app. <span data-area></span></p></div>
       <p data-fault class="tlwarn card" role="alert" hidden></p>
       <form class="tlcard" autocomplete="off">
         <label><span>From</span><input data-f="from" type="text" placeholder="${HERE}" enterkeyhint="search" autocapitalize="words"></label>
@@ -155,7 +155,7 @@ export function createTolls({ host, api, locate = () => new Promise((ok, no) => 
 
   async function load() {
     const f = $('[data-fault]');
-    try { const d = await call('GET', ''); f.hidden = d.ready; f.textContent = d.ready ? '' : d.reason; $('[data-find]').disabled = !d.ready; S.prefs ??= d.prefs; S.saved = d.saved; paintPrefs(); paintSaved(); } catch (e) { f.hidden = false; f.textContent = e.message; }
+    try { const d = await call('GET', ''); f.hidden = d.ready; $('[data-area]').textContent = d.area ? `Covers ${d.area}.` : ''; f.textContent = d.ready ? '' : d.reason; $('[data-find]').disabled = !d.ready; S.prefs ??= d.prefs; S.saved = d.saved; paintPrefs(); paintSaved(); } catch (e) { f.hidden = false; f.textContent = e.message; }
   }
   function wire() {
     const h = el();

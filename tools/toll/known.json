@@ -1,0 +1,9 @@
+[
+ {"trip": "Pennsylvania Turnpike, Pittsburgh (57) to Harrisburg East (247)", "from": [40.4378, -79.7650], "to": [40.2235, -76.7905], "day": "2026-12-22", "tag": 2860, "cash": 5720},
+ {"trip": "Pennsylvania Turnpike, Harrisburg East (247) to Pittsburgh (57)", "from": [40.2235, -76.7905], "to": [40.4378, -79.7650], "day": "2026-12-22", "tag": 2860, "cash": 5720},
+ {"trip": "Ohio Turnpike, Perrysburg (64) to Strongsville (161)", "from": [41.5600, -83.5900], "to": [41.3300, -81.8250], "day": "2026-12-22", "tag": 700, "cash": 1025},
+ {"trip": "West Virginia Turnpike, Charleston to Princeton", "from": [38.3498, -81.6326], "to": [37.3660, -81.1030], "day": "2026-12-22", "tag": 1350, "cash": 1350},
+ {"trip": "RiverLink, Jeffersonville to Louisville", "from": [38.2850, -85.7420], "to": [38.2450, -85.7450], "day": "2026-12-22", "tag": 279, "cash": 557},
+ {"trip": "Mackinac Bridge", "from": [45.7770, -84.7270], "to": [45.8660, -84.7270], "day": "2026-12-22", "tag": 400, "cash": 400},
+ {"trip": "Chicago Skyway, Hyde Park to Whiting", "from": [41.7830, -87.6060], "to": [41.6790, -87.4950], "day": "2027-01-05", "tag": 850, "cash": 850}
+]

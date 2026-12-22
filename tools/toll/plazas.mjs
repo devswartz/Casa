@@ -43,9 +43,3 @@ export const OH = [
 export const OH_MAIN = [
   [4, 41.6285, -84.7372, 'flat', 'flat'], [49, 41.6003, -83.8730, 'in', 'out'], [211, 41.1936, -80.9423, 'out', 'in'], [239, 40.9244, -80.5568, null, 'flat'],
 ];
-
-/** Toll roads with no verified price, by what the map calls them. Anything not matched is still unknown, under its own name. */
-export const UNPRICED = [
-  [/Indiana Toll Road/, 'Indiana Toll Road'], [/Cline Avenue/, 'Cline Avenue bridge'], [/Abraham Lincoln|John F\. Kennedy Memorial|Lewis and Clark/, 'RiverLink bridge'],
-  [/Pennsylvania Turnpike/, 'Pennsylvania Turnpike'], [/Wayne Six/, 'Wayne Six bridge'], [/Newell/, 'Newell bridge'], [/Memorial Bridge/, 'Memorial Bridge'], [/Cannonball/, 'St. Francisville bridge'],
-];

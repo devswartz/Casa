@@ -4,55 +4,77 @@ Builds the four files the Toll route page reads. They are not in git.
 
 | File | Size | What |
 |---|---|---|
-| `graph.bin`, `geo.bin` | 17 MB, 3.5 MB | roads of Illinois, Indiana and Ohio, with toll points |
-| `rates.json` | 0.1 MB | toll prices, each with its source and first and last day |
-| `places.db` | 122 MB | towns, places and streets to search for |
+| `graph.bin`, `geo.bin` | 43 MB, 13 MB | roads of the states in `states.txt`, with toll points |
+| `rates.json` | 0.2 MB | toll prices, each with its source and first and last day |
+| `places.db` | 285 MB | towns, places and streets to search for |
 
 ## Build
 
 ```
 npm ci && npm run build
-bash tools/toll/all.sh <work dir>        # needs pdftotext, about 9 GB of memory and 2 GB of disk
+bash tools/toll/all.sh <work dir>        # needs pdftotext, about 14 GB of memory and 15 GB of disk
 ```
 
 Do not run it on the casa box. The result is `<work dir>/data`; put the four files in `tolls/` in casa's
-data folder. A running server uses new files on the next search. Until all four are there the page says
-which are missing. `TOLL_MAP_DATE=YYYY-MM-DD` sets the map date shown on the page (otherwise: the day the
-map file was saved).
+data folder, **together with the program version that built them**: a road file or price file of another
+version is refused, and the page says so. A running server uses new files on the next search.
+`TOLL_MAP_DATE=YYYY-MM-DD` sets the map date shown on the page (otherwise: the day the map file was saved).
 
-The steps, each usable alone: `rates.mjs` (price tables), `extract.mjs` (one state's map), `build.mjs`
-(road graph), `places.mjs` (search). `plazas.mjs` is the hand-made list of which toll plaza is where.
+The steps, each usable alone: `rates.mjs` (prices), `extract.mjs` (one state's map), `tolls.mjs` (which toll
+is paid where, all states together), `part.mjs` (one state's roads), `build.mjs` (joins the states),
+`places.mjs` (search), `check.mjs` (prices and toll points belong together; the trips in `known.json`, whose
+price the operator prints, come out to the cent).
+
+## Adding a toll road or a state
+
+A state: a line in `states.txt`. Toll roads: a file in `areas/`, used when one of its `states` is in the build:
+
+- `roads`: which roads of the map it is, by name, number or box, and the title shown.
+- `points`: each toll point with its place (the forms are described at the top of `place.mjs`) and its prices,
+  each with first and last day and source. A place that finds no road stops the build.
+- `tickets`: gates of a road priced by entrance and exit. Its price table (`ticket`) can be in the same file, or
+  in a folder outside git given as `TOLL_TABLES`: operators' whole tables are not published in this repository.
+- `unknown`: toll roads that are "price unknown" on purpose. A toll road nobody described is unknown as well.
+
+`plazas.mjs` is the older hand-made list for Illinois and Ohio, whose prices `rates.mjs` reads from the
+operators' own files.
 
 ## Prices
 
-Two-axle cars. Read 2026-12-22 from the operators' own pages:
+Two-axle cars, read 2026-12-22 from the operators' own pages. The source of each price is in the area file.
 
-| Road | In force | Source |
+| Road | Known until | Source |
 |---|---|---|
-| Illinois Tollway | to 2026-12-31 | https://agency.illinoistollway.com/toll-rates |
-| Illinois Tollway | 2027-01-01 to 2027-12-31 | https://agency.illinoistollway.com/documents/d/guest/2027-auto-truck-rates_web_1126 |
-| Chicago Skyway | $8.10; $8.50 from 2027-01-01 | https://www.chicagoskyway.org/toll-information/ |
-| Ohio Turnpike | 2026, 2027, 2028 | https://www.ohioturnpike.org/schedule-of-tolls-(2024-2028) and the PDF of each year linked there |
-| **Indiana Toll Road** | **no verified price** | see below |
+| Illinois Tollway | 2027-12-31 | https://agency.illinoistollway.com/toll-rates and its 2027 table |
+| Chicago Skyway | 2027-12-31 | https://www.chicagoskyway.org/toll-information/ |
+| Ohio Turnpike | 2028-12-31 | https://www.ohioturnpike.org/schedule-of-tolls-(2024-2028) |
+| Pennsylvania: Turnpike with the Northeast Extension, I-376, 43, 66, 576; Delaware River bridges | 2027-12-31 | `areas/pennsylvania.json` |
+| West Virginia Turnpike; RiverLink (to 2027-06-30), Mackinac, Grosse Ile and Bay City bridges; Cline Avenue and Parkersburg (to 2026-12-31) | 2027-12-31 | `areas/corridor.json` |
 
-- "Tag" is I-PASS / E-ZPass. "No tag" is Pay By Plate in Illinois and the cash/card price in Ohio. The
-  Skyway charges the same either way; some tag issuers add 3 cents a trip, which is not included.
+Wisconsin has no toll roads.
+
+- "Tag" is an I-PASS, so an out-of-state E-ZPass. Where it is not accepted, the price is what the booth takes and
+  a note says so. "No tag" is cash or a bill by plate, whichever the road has.
+- An operator that gives no last day gets 2027-12-31; one that changes prices every January and has not
+  published the next gets the last day of the year.
 - A date outside a table, or a pair of exits without a number, is **price unknown**. It is never $0.
-- A table that does not parse exactly stops the build.
+- A table that does not parse exactly, two prices for one day or an unknown source stop the build.
+
+## Without a price
 
 **Indiana Toll Road.** Its site refuses automated reading, and no other official copy of the current table
 was found. The lease (https://secure.in.gov/ifa/files/ITR-Second-Amendment-to-ITR-Lease-Executed-.pdf)
 only gives a formula for the highest price allowed. So every trip on it is "price unknown". To add it, a
-person copies the table for each entry and exit from the official site; then `rates.mjs` needs that table
-and `plazas.mjs` the position of each plaza, as for Ohio.
+person copies the table for each entry and exit from the official site; then an area file needs its
+gates and its table. Its 2027 table is expected on 2027-01-01.
 
-**Also without a price:** I-490 plazas until 2027-01-01; Cline Avenue, RiverLink and the small toll
-bridges; and a few Illinois ramps whose plaza could not be placed (`IL_UNSURE` in `plazas.mjs`).
+**Also:** the bridges and the tunnel to Canada; Newell, Wayne Six and Cannonball bridges; I-490 plazas until
+2027-01-01; and a few Illinois ramps whose plaza could not be placed (`IL_UNSURE` in `plazas.mjs`).
 
 ## Yearly
 
-Illinois and Skyway prices end 2027-12-31, Ohio's 2028-12-31. After that they turn into "price unknown"
-until the new tables are added to `SOURCES` in `rates.mjs` and the build is run again.
+After its last day a price turns into "price unknown" until the new one is added (`SOURCES` in `rates.mjs`, or
+the area file) and the build is run again. `check.mjs` lists what has no price today and next February.
 
 ## Checks made on this build
 
@@ -61,6 +83,7 @@ until the new tables are added to `SOURCES` in `rates.mjs` and the build is run 
 - Every plaza in the Illinois and Ohio lists is on a road, except: Illinois 23 and Meacham Road (their ramps
   are "price unknown"), Acorn Lane (that part of I-490 is not on the map yet) and Ohio's Eastgate, which only
   charges traffic coming in from Pennsylvania, outside the area.
-- `build.mjs` stops when a road in `plazas.mjs` is gone from the map.
+- Pennsylvania Turnpike: all 380 printed pairs of the 2026 ticket table equal the sum of the toll points between.
+- `tolls.mjs` stops when a road in `plazas.mjs` is gone from the map.
 
 Map data © OpenStreetMap contributors, ODbL (https://www.openstreetmap.org/copyright), from Geofabrik.

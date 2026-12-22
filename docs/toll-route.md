@@ -4,17 +4,20 @@ More -> Toll route. Give a destination and see the sensible ways to drive there:
 other is both faster and cheaper in tolls, up to six of them, with the best pick for your preferences.
 Then open one in Apple Maps or Google Maps.
 
-- **Area:** Illinois, Indiana and Ohio. Anything further than 4 km from a road there is refused.
+- **Area:** the states in `tools/toll/states.txt`; the page names those the installed road file holds.
+  Anything further than 4 km from a road there is refused.
 - **Data:** our own copy of OpenStreetMap roads and the operators' published prices. No map company's
   routing is used. Building and updating it: `tools/toll/README.md`. Files: `<data>/tolls/`.
 - **Code:** `src/toll/` (search in its own thread, ended after ten idle minutes), `web/assets/toll-view.js`,
-  API `/api/v1/tolls`. Preferences and saved trips are per person, in `casa.db`.
+  API `/api/v1/tolls`. The road file is cut into tiles: a trip loads every road near its ends and only the
+  bigger ones between, so memory follows the length of the trip, not the number of states. Preferences and saved trips are per person, in `casa.db`.
 
 ## What the numbers are
 
 | Shown | How sure |
 |---|---|
 | Tolls | official price for the chosen day and way of paying |
+| A note at a toll | the price depends on the hour (the highest is used), or I-PASS is not accepted there |
 | Price unknown | a toll road without a verified price. Named, kept out of budgets, never picked, never $0 |
 | Time | **estimate**: speed limits, lights and stop signs. No live traffic |
 | Fuel | **estimate**: distance, your mpg and your gas price |
@@ -38,6 +41,8 @@ or Google the start and destination.
 ## Limits
 
 - Indiana Toll Road prices are unknown, so routes over it are shown but never recommended.
+- Other roads without a verified price: `tools/toll/README.md`, "Without a price".
+- "Tag" is an I-PASS: where the operator gives its own state's tags a lower price, that price is not used.
 - No live traffic, closures or lane tolls by time of day. Kennedy reversible lanes are left out.
 - Fuel is added after the search: a route that is shorter but slower at the same toll is not listed.
 - The last stretch on residential streets is approximate. Turn bans that span several roads are not known.

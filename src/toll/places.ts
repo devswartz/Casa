@@ -4,7 +4,11 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 
 export interface Hit { name: string; detail: string; lat: number; lon: number; kind: string; /** The street, not the house: the number was not looked up. */ streetOnly?: boolean }
-const SHORT: Record<string, string> = { st: 'street', ave: 'avenue', av: 'avenue', rd: 'road', dr: 'drive', blvd: 'boulevard', ln: 'lane', ct: 'court', pl: 'place', pkwy: 'parkway', hwy: 'highway', ter: 'terrace', cir: 'circle', trl: 'trail', n: 'north', s: 'south', e: 'east', w: 'west', ft: 'fort', mt: 'mount', illinois: 'il', indiana: 'in', ohio: 'oh', apt: '', unit: '' };
+const SHORT: Record<string, string> = { st: 'street', ave: 'avenue', av: 'avenue', rd: 'road', dr: 'drive', blvd: 'boulevard', ln: 'lane', ct: 'court', pl: 'place', pkwy: 'parkway', hwy: 'highway', ter: 'terrace', cir: 'circle', trl: 'trail', n: 'north', s: 'south', e: 'east', w: 'west', ft: 'fort', mt: 'mount', apt: '', unit: '' };
+
+const STATES: Record<string, string> = { alabama: 'al', arkansas: 'ar', connecticut: 'ct', delaware: 'de', 'district of columbia': 'dc', florida: 'fl', georgia: 'ga', illinois: 'il', indiana: 'in', iowa: 'ia', kansas: 'ks', kentucky: 'ky', louisiana: 'la', maine: 'me', maryland: 'md', massachusetts: 'ma', michigan: 'mi', minnesota: 'mn', mississippi: 'ms', missouri: 'mo', nebraska: 'ne', 'new hampshire': 'nh', 'new jersey': 'nj', 'new york': 'ny', 'north carolina': 'nc', ohio: 'oh', oklahoma: 'ok', pennsylvania: 'pa', 'rhode island': 'ri', 'south carolina': 'sc', tennessee: 'tn', texas: 'tx', vermont: 'vt', 'west virginia': 'wv', virginia: 'va', wisconsin: 'wi' };
+/** "Hershey Pennsylvania" is written "Hershey, PA" in our file; null when no state is named at the end. */
+const shortState = (words: string[]): string[] | null => { for (const k of [3, 2, 1]) { const s = STATES[words.slice(-k).join(' ')]; if (s && words.length > k) return [...words.slice(0, -k), s]; } return null; };
 
 export class PlaceIndex {
   private db: Database.Database | null = null; private stamp = 0;
@@ -16,8 +20,9 @@ export class PlaceIndex {
     const words = text.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f'’]/g, '').split(/[^a-z0-9]+/).filter(Boolean).slice(0, 10); if (!words.length || words.join('').length < 2) return [];
     // A zip code says nothing here; the rest of the address does.
     const zipless = words.length > 1 && /^\d{5}$/.test(words.at(-1)!) ? words.slice(0, -1) : words;
-    const full = this.find(zipless, near, most); if (full.length || !/^\d+[a-z]?$/.test(zipless[0]!) || zipless.length < 2) return full;
-    return this.find(zipless.slice(1), near, most, true).map((h) => ({ ...h, streetOnly: true }));
+    const short = shortState(zipless), look = (w: (x: string[]) => string[], streets = false): Hit[] => { const a = short ? this.find(w(short), near, most, streets) : []; return a.length ? a : this.find(w(zipless), near, most, streets); };
+    const full = look((w) => w); if (full.length || !/^\d+[a-z]?$/.test(zipless[0]!) || zipless.length < 2) return full;
+    return look((w) => w.slice(1), true).map((h) => ({ ...h, streetOnly: true }));
   }
   private find(words: string[], near: readonly [number, number] | undefined, most: number, streets = false): Hit[] {
     const match = words.map((w, i) => { const long = SHORT[w]; if (long === '') return ''; const own = i === words.length - 1 || w.length > 3 ? `"${w}"*` : `"${w}"`; return long ? `(${own} OR "${long}")` : own; }).filter(Boolean).join(' AND '); if (!match) return [];
