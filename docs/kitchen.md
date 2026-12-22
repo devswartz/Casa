@@ -44,7 +44,7 @@ existing `home` surface (admin + member, so Devon and Vida). Closed = 404
 | `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since`, `done_at` (when both sides agreed it is ticked; housekeeping counts its grace period from here) |
 | `kitchen_api_usage` | per day, provider and endpoint: `calls`, `errors`, `input_tokens`, `output_tokens` |
 | `kitchen_llm_cache` | Claude answers by hash of (prompt version, model, words, candidates) |
-| `kitchen_settings` | `key` → `value` (`catalog_seeded`; the old `alexa_mirror` on/off flag is deleted at start-up) |
+| `kitchen_settings` | `key` → `value` (`catalog_seeded`; `store_named:<name>`: the store an Alexa list is for; the old `alexa_mirror` on/off flag is deleted at start-up) |
 | `kitchen_plan` | `id`, `date` (YYYY-MM-DD), `slot` (`breakfast`/`lunch`/`dinner`/`other`), `recipe_id` (null for free text), `text`, `servings`, `added_by`, `created_at` |
 
 Recipe photos are files in `<dataDir>/kitchen/photos/<id>-<rand>.jpg`,
@@ -341,9 +341,10 @@ an error the row stays as typed and the card says why.
 
 ## Alexa list mirror (two-way, always on)
 
-Alexa is a thin mirror of Casa's list through the HA `todo` entity named by
-`CASA_KITCHEN_ALEXA_TODO` (no HA config changes). It is **always on while that
-is set**: there is no switch, no "Sync now" button and no status card.
+Alexa is a thin mirror of Casa's list through HA `todo` entities (no HA config
+changes): the plain Shopping List named by `CASA_KITCHEN_ALEXA_TODO`, plus one
+per store in `CASA_KITCHEN_ALEXA_LISTS` (see "One Alexa list per store"). It is
+**always on while one is set**: there is no switch, no "Sync now" button and no status card.
 Syncing runs by itself in the background. The shopping list shows nothing
 while all is well and one plain warning, with the reason, only when the
 mirror is genuinely stuck (see below). (The old on/off flag and the one-way
@@ -363,6 +364,44 @@ mirror is genuinely stuck (see below). (The old on/off flag and the one-way
   seen after 10 minutes shows as unconfirmed; after a day it is sent again.
 - Items already on Alexa when the mirror starts link to a Casa row of the same
   name, are imported if open, or are remembered as history if ticked.
+
+### One Alexa list per store
+
+"Alexa, add butter to the Costco shopping list" puts butter in the same Casa
+list, at Costco. In CT117's `.env`:
+
+```
+CASA_KITCHEN_ALEXA_LISTS=Costco=todo.<account>_costco_shopping
+```
+
+More lists: comma-separated `Store=entity`. `CASA_KITCHEN_ALEXA_TODO` stays the
+plain list and works on its own as before.
+
+- **The list decides the store.** What is said to a store's list goes to that
+  store, whatever the item's usual stores are (they are not changed).
+- **A store's list holds exactly that store's items in Casa**: added, moved or
+  placed there in Casa, it appears; moved away or deleted, it goes.
+- **The plain list holds the rest.** An item at a store with its own list is
+  not added to the plain list. What was *said* to the plain list stays on it,
+  even when Casa places it at Costco; it is then on both Alexa lists, one row
+  in Casa, and ticking or deleting it on either one does so everywhere.
+- **No doubles**: an item already open at that store (same item, or the same
+  words) is merged and the second Alexa entry removed. The same item at another
+  store, or at Anywhere, is its own entry, as always in Casa.
+- **Which store**: the one of that name, else the only active store of that
+  chain ("Costco Pewaukee"), else it is created with the first item. The choice
+  is kept (`kitchen_settings` `store_named:<name>`), so a rename does not break
+  it. Two possible stores: nothing is synced and the warning says so.
+- **First sync**: open items come in; ticked ones are only recorded, and later
+  cleared from Alexa like on the plain list (below).
+- Lists sync one after another, each on its own: one that HA cannot read, or
+  whose entity is unavailable or gone, changes nothing and its warning names it
+  ("The Alexa Costco list is not in step: …"); the others go on. A part of the
+  setting that cannot be used shows as a warning at once.
+- `mirror` in the API sums the lists up; `mirror.lists` has each one.
+
+A tick, rename or removal that HA refuses is tried again on the next sync; it
+is never taken for a change made on Alexa.
 
 ### The ~100-item window and ticked items
 
@@ -479,6 +518,7 @@ routes); the More page shows the Kitchen link only when it is true.
 | `CASA_KITCHEN_MODEL` | `claude-haiku-5-5` | model for import and matching |
 | `CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP` | `200000` | Claude tokens per day for matching list items |
 | `CASA_KITCHEN_ALEXA_TODO` | unset (no Alexa) | HA `todo.*` entity of Alexa's shopping list; set = the mirror is on (CT117 `.env`; not committed, the id contains an e-mail address) |
+| `CASA_KITCHEN_ALEXA_LISTS` | unset | more Alexa lists, each for one store: `Costco=todo.…` (comma-separated; CT117 `.env`, not committed for the same reason) |
 | `CASA_KITCHEN_BROWSER` | unset (step b not set up) | real-browser reader: render-service URL or command (Adding a recipe) |
 | `CASA_KITCHEN_YTDLP` | unset (video step not set up) | path to yt-dlp for social videos |
 

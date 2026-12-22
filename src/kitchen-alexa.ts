@@ -33,11 +33,18 @@
  * the window, and the guard only stays tripped when the OPEN list alone
  * reaches the cap. An item never reflected in Casa is never removed.
  *
- * Always on while CASA_KITCHEN_ALEXA_TODO names the entity. If Home
- * Assistant cannot be read, nothing happens and the status says why.
+ * Several lists: the plain Alexa list (CASA_KITCHEN_ALEXA_TODO) plus any
+ * number of store lists (CASA_KITCHEN_ALEXA_LISTS, "Costco=todo.…"). A store
+ * list mirrors exactly the Casa rows at its store, and what is said to it
+ * goes to that store. The plain list mirrors everything else; what was said
+ * to it stays on it, wherever Casa then puts the item. One AlexaMirror per
+ * list, each with its own links; AlexaMirrors runs them one after another.
+ *
+ * Always on while an entity is named. If Home Assistant cannot be read,
+ * nothing happens and the status says why.
  */
 import type Database from 'better-sqlite3';
-import { nameKey, parseIngredientLine, type Kitchen } from './kitchen.js';
+import { nameKey, parseIngredientLine, type Kitchen, type ShoppingItem } from './kitchen.js';
 import { stripAmount, type KitchenCatalog } from './kitchen-catalog.js';
 
 export interface AlexaItem { uid: string; summary: string; status: 'needs_action' | 'completed' }
@@ -48,7 +55,11 @@ export interface MirrorRow {
   /** When both sides last agreed the item is ticked (null: open, or recorded before this column). */
   done_at?: string | null;
 }
-export interface CasaRow { id: number; name: string; checked: boolean }
+export interface CasaRow {
+  id: number; name: string; checked: boolean;
+  /** Another Alexa list holds this row: link to it if it is said here too, but never add it here. */
+  elsewhere?: boolean;
+}
 
 export type Action =
   | { kind: 'casa_check'; shopping_id: number; checked: boolean }
@@ -211,7 +222,7 @@ export function planAlexaSync(input: PlanInput): Plan {
 
   // 4. Open Casa items Alexa does not have yet.
   for (const c of casa) {
-    if (c.checked || linkedCasa.has(c.id)) continue;
+    if (c.checked || c.elsewhere || linkedCasa.has(c.id)) continue;
     actions.push({ kind: 'alexa_add', shopping_id: c.id, summary: c.name });
   }
 
@@ -230,7 +241,9 @@ export function planAlexaSync(input: PlanInput): Plan {
 
 export interface MirrorDeps {
   entity: string;
-  /** Alexa's list now, or null when Home Assistant could not be asked. */
+  /** The store this list is for (names it in warnings); none for the plain Alexa list. */
+  store?: string | null;
+  /** Alexa's list now, or null when Home Assistant could not be asked; a throw carries the reason. */
   list: () => Promise<AlexaItem[] | null>;
   call: (domain: string, service: string, data: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
 }
@@ -259,6 +272,8 @@ export interface MirrorStatus {
    */
   stuck: string | null;
   last: { pushed: number; pulled: number; checked: number; removed: number; cleared: number } | null;
+  /** Every mirrored list on its own (`store` null: the plain Alexa list). The fields above sum them up. */
+  lists?: Array<MirrorStatus & { store: string | null }>;
 }
 
 /** A failed sync is shown only once it has failed this many times in a row (one retry, about a minute). */
@@ -271,38 +286,23 @@ export const FULL_STUCK_MS = 30 * 60_000;
  * keep failing, the OPEN items alone fill Alexa's window, or the window has
  * stayed full for a long time despite housekeeping.
  */
-export function stuckReason(s: Omit<MirrorStatus, 'stuck'>, now: number, window = WINDOW, margin = MARGIN): string | null {
-  if (s.ok === false && s.failures >= STUCK_AFTER_FAILURES) return `The Alexa list is not in step: ${s.error}`;
+export function stuckReason(s: Omit<MirrorStatus, 'stuck'>, now: number, window = WINDOW, margin = MARGIN, store: string | null = null): string | null {
+  const list = store ? `${store} list` : 'list';
+  if (s.ok === false && s.failures >= STUCK_AFTER_FAILURES) return `The Alexa ${list} is not in step: ${s.error}`;
   if (s.trusted === false && ((s.open ?? 0) >= window - margin || (s.full_since && now - Date.parse(s.full_since) >= FULL_STUCK_MS))) {
-    return `Alexa's list shows only its newest ${s.alexa_items} items (${s.open} open), so items further down cannot be seen and nothing missing there is treated as deleted.`;
+    return `Alexa's ${list} shows only its newest ${s.alexa_items} items (${s.open} open), so items further down cannot be seen and nothing missing there is treated as deleted.`;
   }
-  if (s.unconfirmed) return `${s.unconfirmed} item${s.unconfirmed === 1 ? '' : 's'} sent to the Alexa list ${s.unconfirmed === 1 ? 'is' : 'are'} not showing there yet.`;
+  if (s.unconfirmed) return `${s.unconfirmed} item${s.unconfirmed === 1 ? '' : 's'} sent to the Alexa ${list} ${s.unconfirmed === 1 ? 'is' : 'are'} not showing there yet.`;
   return null;
 }
 
-export class AlexaMirror {
+/** Runs one sync at a time: `poke` asks for one soon, `sync` runs one now. */
+abstract class Syncer {
   private running: Promise<MirrorStatus> | null = null;
   private again = false;
   private timer: NodeJS.Timeout | null = null;
-  private status: MirrorStatus = { ok: null, at: null, error: null, alexa_items: null, open: null, done: null, trusted: null, unconfirmed: 0, missing: 0, full_since: null, failures: 0, stuck: null, last: null };
 
-  constructor(private readonly db: Database.Database, private readonly deps: MirrorDeps, private readonly list: MirrorList,
-    private readonly clock: () => number = Date.now) {
-    db.exec(`CREATE TABLE IF NOT EXISTS kitchen_alexa_mirror (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      entity TEXT NOT NULL, uid TEXT, summary TEXT NOT NULL, shopping_id INTEGER,
-      base TEXT NOT NULL DEFAULT 'needs_action', origin TEXT NOT NULL,
-      created_at TEXT NOT NULL, linked_at TEXT, last_seen_at TEXT, missing_since TEXT, done_at TEXT
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS kitchen_alexa_mirror_uid ON kitchen_alexa_mirror(entity, uid);`);
-    const cols = (db.prepare('PRAGMA table_info(kitchen_alexa_mirror)').all() as Array<{ name: string }>).map((c) => c.name);
-    if (!cols.includes('done_at')) db.exec('ALTER TABLE kitchen_alexa_mirror ADD COLUMN done_at TEXT');
-    // The mirror used to be switched on and off; it is now always on while configured.
-    const settings = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kitchen_settings'").get();
-    if (settings) db.prepare("DELETE FROM kitchen_settings WHERE key = 'alexa_mirror'").run();
-  }
-
-  state(): MirrorStatus { return { ...this.status }; }
+  protected abstract run(): Promise<MirrorStatus>;
 
   /** Ask for a sync soon (debounced): after a Casa change or an HA state event. */
   poke(delayMs = 2000) {
@@ -320,6 +320,31 @@ export class AlexaMirror {
     });
     return this.running;
   }
+}
+
+export class AlexaMirror extends Syncer {
+  private status: MirrorStatus = { ok: null, at: null, error: null, alexa_items: null, open: null, done: null, trusted: null, unconfirmed: 0, missing: 0, full_since: null, failures: 0, stuck: null, last: null };
+
+  constructor(private readonly db: Database.Database, private readonly deps: MirrorDeps, private readonly list: MirrorList,
+    private readonly clock: () => number = Date.now) {
+    super();
+    db.exec(`CREATE TABLE IF NOT EXISTS kitchen_alexa_mirror (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity TEXT NOT NULL, uid TEXT, summary TEXT NOT NULL, shopping_id INTEGER,
+      base TEXT NOT NULL DEFAULT 'needs_action', origin TEXT NOT NULL,
+      created_at TEXT NOT NULL, linked_at TEXT, last_seen_at TEXT, missing_since TEXT, done_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS kitchen_alexa_mirror_uid ON kitchen_alexa_mirror(entity, uid);`);
+    const cols = (db.prepare('PRAGMA table_info(kitchen_alexa_mirror)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!cols.includes('done_at')) db.exec('ALTER TABLE kitchen_alexa_mirror ADD COLUMN done_at TEXT');
+    // The mirror used to be switched on and off; it is now always on while configured.
+    const settings = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kitchen_settings'").get();
+    if (settings) db.prepare("DELETE FROM kitchen_settings WHERE key = 'alexa_mirror'").run();
+  }
+
+  state(): MirrorStatus { return { ...this.status }; }
+
+  private stuck(s: Omit<MirrorStatus, 'stuck'>) { return stuckReason(s, this.clock(), WINDOW, MARGIN, this.deps.store ?? null); }
 
   private rows(): MirrorRow[] {
     return this.db.prepare('SELECT id, uid, summary, shopping_id, base, origin, created_at, missing_since, done_at FROM kitchen_alexa_mirror WHERE entity = ?').all(this.deps.entity) as MirrorRow[];
@@ -328,15 +353,18 @@ export class AlexaMirror {
   private fail(at: string, error: string): MirrorStatus {
     const failures = this.status.failures + 1;
     const base = { ...this.status, ok: false, at, error, failures };
-    this.status = { ...base, stuck: stuckReason(base, this.clock()) };
+    this.status = { ...base, stuck: this.stuck(base) };
     return this.state();
   }
 
-  private async run(): Promise<MirrorStatus> {
+  protected async run(): Promise<MirrorStatus> {
     const at = new Date(this.clock()).toISOString();
-    const alexa = await this.deps.list().catch(() => null);
-    if (!alexa) return this.fail(at, "Home Assistant did not answer with Alexa's list, so nothing was changed.");
-    const plan = planAlexaSync({ alexa, rows: this.rows(), casa: this.list.rows(), now: this.clock() });
+    const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+    let alexa: AlexaItem[] | null; let casa: CasaRow[];
+    try { alexa = await this.deps.list(); } catch (e) { return this.fail(at, `${why(e)}, so nothing was changed.`); }
+    if (!alexa) return this.fail(at, `Home Assistant did not answer with Alexa's ${this.deps.store ? `${this.deps.store} ` : ''}list, so nothing was changed.`);
+    try { casa = this.list.rows(); } catch (e) { return this.fail(at, `${why(e)}, so nothing was changed.`); }
+    const plan = planAlexaSync({ alexa, rows: this.rows(), casa, now: this.clock() });
     const db = this.db; const entity = this.deps.entity;
     const counts = { pushed: 0, pulled: 0, checked: 0, removed: 0, cleared: 0 };
     const errors: string[] = [];
@@ -349,7 +377,12 @@ export class AlexaMirror {
       }
       return true;
     };
+    // A refused tick, rename or removal is not recorded as done: the link stays as it was
+    // (its row_update / row_drop, always the next one, is skipped), so the next sync tries
+    // again instead of reading Alexa's unchanged item as a change made there.
+    let refused = false;
     for (const a of plan.actions) {
+      if (refused && (a.kind === 'row_update' || a.kind === 'row_drop')) { refused = false; continue; }
       switch (a.kind) {
         case 'casa_check': this.list.check(a.shopping_id, a.checked); counts.checked++; break;
         case 'casa_rename': this.list.rename(a.shopping_id, a.name); break;
@@ -367,9 +400,9 @@ export class AlexaMirror {
             counts.pushed++;
           }
           break;
-        case 'alexa_status': await ha('update_item', { item: a.uid, status: a.status }); break;
-        case 'alexa_rename': await ha('update_item', { item: a.uid, rename: a.summary }); break;
-        case 'alexa_remove': if (await ha('remove_item', { item: a.uid })) counts.removed++; break;
+        case 'alexa_status': if (!await ha('update_item', { item: a.uid, status: a.status })) refused = true; break;
+        case 'alexa_rename': if (!await ha('update_item', { item: a.uid, rename: a.summary })) refused = true; break;
+        case 'alexa_remove': if (await ha('remove_item', { item: a.uid })) counts.removed++; else refused = true; break;
         case 'alexa_remove_done':
           // One call per batch (HA's remove_item takes a list). A refusal keeps the rows: the next
           // read shows what really went, and the rest is tried again.
@@ -408,7 +441,7 @@ export class AlexaMirror {
       full_since: plan.trusted ? null : (this.status.full_since ?? at),
       failures: ok ? 0 : this.status.failures + 1, last: counts,
     };
-    this.status = { ...base, stuck: stuckReason(base, this.clock()) };
+    this.status = { ...base, stuck: this.stuck(base) };
     // More ticked items are due than one sync removes, or the read was full: carry on shortly rather than in a minute.
     if (ok && counts.cleared && (plan.more || !plan.trusted)) this.poke(5000);
     return this.state();
@@ -427,23 +460,39 @@ export async function readTodo(request: <T>(type: string, payload: Record<string
   return out;
 }
 
+/** Which part of Casa's list one Alexa list mirrors. */
+export interface ListScope {
+  /** This Alexa list is for one store: only that store's rows, and new items go there. */
+  store?: string;
+  /** Stores with an Alexa list of their own: their rows are not added to this one. */
+  others?: string[];
+}
+
 /**
  * The Casa side of the mirror over Kitchen + catalogue. Every change is a
  * history event with actor "alexa" and origin alexa, so a row shows that
  * Alexa added, checked or removed it. `added` gets rows still unmatched.
  */
-export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, added: (unmatched: number[]) => void): MirrorList {
+export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, added: (unmatched: number[]) => void, scope: ListScope = {}): MirrorList {
+  /** Store ids that have their own list. One that cannot be told is not held back here (its own list says why). */
+  const others = () => new Set((scope.others ?? []).map((n) => { try { return catalog.storeNamed(n)?.id; } catch { return undefined; } }));
   return {
     // An item on several stores' lists is one item on Alexa: the first open
     // entry stands for it; the next one appears when that one is ticked off.
     rows: () => {
       const seen = new Set<string>();
-      return kitchen.shopping().sort((a, b) => a.id - b.id).filter((i) => {
+      const only = scope.store ? catalog.storeNamed(scope.store)?.id ?? null : undefined;
+      const held = others();
+      const all = (kitchen.shopping() as Array<ShoppingItem & { store_id: number | null }>)
+        .filter((i) => only === undefined || (only !== null && i.store_id === only))
+        .map((i) => ({ ...i, elsewhere: i.store_id !== null && held.has(i.store_id) }));
+      // An entry this list has to carry stands before one another list carries.
+      return all.sort((a, b) => Number(a.elsewhere) - Number(b.elsewhere) || a.id - b.id).filter((i) => {
         if (i.checked) return true;
         const k = nameKey(i.name);
         if (seen.has(k)) return false;
         seen.add(k); return true;
-      }).map((i) => ({ id: i.id, name: i.name, checked: i.checked }));
+      }).map((i) => ({ id: i.id, name: i.name, checked: i.checked, ...(i.elsewhere ? { elsewhere: true } : {}) }));
     },
     check: (id, checked) => {
       if (kitchen.patchItem(id, { checked }, 'alexa')) catalog.event(id, 'alexa', 'alexa', 'checked', { checked });
@@ -462,10 +511,106 @@ export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, add
     add: (text) => {
       // Never merged into another row: each Alexa item is one Casa row, so links stay one to one.
       const i = parseIngredientLine(text.slice(0, 200));
-      const id = kitchen.insertRow({ name: i.name || text.slice(0, 200), qty: i.qty_max ?? i.qty, unit: i.unit, note: i.note }, 'alexa');
-      const unmatched = catalog.afterAdd('alexa', 'alexa');
+      const store = scope.store ? catalog.storeNamed(scope.store) ?? catalog.createStore({ name: scope.store }, 'alexa') : null;
+      const id = kitchen.insertRow({ name: i.name || text.slice(0, 200), qty: i.qty_max ?? i.qty, unit: i.unit, note: i.note }, 'alexa', store && { store_id: store.id });
+      let unmatched = catalog.afterAdd('alexa', 'alexa');
+      if (store) {
+        // Already on that store's list in the same words: one row. (A matched item was merged by afterAdd.)
+        // The link then points at a row that is gone, so the next sync takes the double off Alexa too.
+        if (unmatched.includes(id) && catalog.foldSame(id, 'alexa')) unmatched = unmatched.filter((u) => u !== id);
+        if (kitchen.getItem(id)) catalog.event(id, 'casa', 'alexa', 'assigned', { to: store.id, reason: 'alexa list' });
+      }
       if (unmatched.length) added(unmatched);
       return id;
     },
   };
+}
+
+/* ---------------------------------------------------- several lists */
+
+/** One mirrored Alexa list; `store` null is the plain Alexa Shopping List. */
+export interface AlexaListConfig { entity: string; store: string | null }
+
+/**
+ * The lists to mirror: `plain` is CASA_KITCHEN_ALEXA_TODO (one entity, no
+ * store), `spec` is CASA_KITCHEN_ALEXA_LISTS ("Costco=todo.a, Walmart=todo.b").
+ * A part that cannot be used is left out and named in `problems`, which the
+ * shopping list shows.
+ */
+export function parseAlexaLists(plain: string, spec: string): { lists: AlexaListConfig[]; problems: string[] } {
+  const lists: AlexaListConfig[] = plain.trim() ? [{ entity: plain.trim(), store: null }] : [];
+  const problems: string[] = [];
+  for (const part of spec.split(',').map((p) => p.trim()).filter(Boolean)) {
+    const at = part.indexOf('=');
+    const store = part.slice(0, Math.max(at, 0)).trim(); const entity = part.slice(at + 1).trim();
+    const bad = (why: string) => problems.push(`CASA_KITCHEN_ALEXA_LISTS: "${part}" ${why}, so that Alexa list is not kept in step.`);
+    if (!store || !/^todo\.[a-z0-9_]+$/.test(entity)) bad('is not Store=todo.entity');
+    else if (lists.some((l) => l.entity === entity)) bad('names a list that is already used');
+    else if (lists.some((l) => l.store?.toLowerCase() === store.toLowerCase())) bad('names a store that already has a list');
+    else lists.push({ entity, store });
+  }
+  return { lists, problems };
+}
+
+/** What the mirrors need of Home Assistant (src/ha.ts). */
+export interface MirrorHa {
+  states: ReadonlyMap<string, { state: string }>;
+  request: Parameters<typeof readTodo>[0];
+  callService: MirrorDeps['call'];
+}
+
+/**
+ * All mirrored lists as one: a sync runs them one after another (the plain
+ * list first, so what it places at a store reaches that store's list in the
+ * same pass). One list failing never stops or changes another.
+ */
+export class AlexaMirrors extends Syncer {
+  private readonly mirrors: Array<{ store: string | null; mirror: AlexaMirror }>;
+  private readonly problems: string[];
+  readonly entities: ReadonlySet<string>;
+
+  constructor(d: { kitchen: Kitchen; catalog: KitchenCatalog; ha: MirrorHa; added: (unmatched: number[]) => void; lists: AlexaListConfig[]; problems?: string[]; clock?: () => number }) {
+    super();
+    this.problems = d.problems ?? [];
+    this.entities = new Set(d.lists.map((l) => l.entity));
+    const stores = d.lists.flatMap((l) => (l.store ? [l.store] : []));
+    this.mirrors = d.lists.map(({ entity, store }) => ({
+      store,
+      mirror: new AlexaMirror(d.kitchen.db, {
+        entity, store,
+        list: async () => {
+          const alexa = await readTodo((t, payload, ms) => d.ha.request(t, payload, ms), entity);
+          // HA can answer with an old or empty list while the entity itself is down: never act on that.
+          const state = d.ha.states.get(entity)?.state;
+          if (alexa && (!state || state === 'unavailable')) throw new Error(`Home Assistant ${state ? 'says' : 'does not have'} Alexa's ${store ? `${store} ` : ''}list${state ? ' is unavailable' : ''}`);
+          return alexa;
+        },
+        call: (domain, service, data) => d.ha.callService(domain, service, data),
+      }, kitchenMirrorList(d.kitchen, d.catalog, d.added, store ? { store } : { others: stores }), d.clock),
+    }));
+  }
+
+  state(): MirrorStatus {
+    const lists = this.mirrors.map(({ store, mirror }) => ({ store, ...mirror.state() }));
+    const sum = (f: (s: MirrorStatus) => number | null) => lists.reduce<number | null>((n, l) => { const v = f(l); return v === null ? n : (n ?? 0) + v; }, null);
+    const text = (parts: Array<string | null>) => parts.filter(Boolean).join(' ') || null;
+    const first = (f: (s: MirrorStatus) => string | null) => lists.map(f).filter((v): v is string => !!v).sort()[0] ?? null;
+    const flag = (f: (s: MirrorStatus) => boolean | null) => (lists.some((l) => f(l) === false) ? false : lists.some((l) => f(l) === null) ? null : true);
+    const last = lists.flatMap((l) => (l.last ? [l.last] : []));
+    return {
+      ok: this.problems.length ? false : flag((l) => l.ok), at: first((l) => l.at),
+      error: text([...this.problems, ...lists.map((l) => l.error)]),
+      alexa_items: sum((l) => l.alexa_items), open: sum((l) => l.open), done: sum((l) => l.done),
+      trusted: flag((l) => l.trusted), unconfirmed: sum((l) => l.unconfirmed) ?? 0, missing: sum((l) => l.missing) ?? 0,
+      full_since: first((l) => l.full_since), failures: Math.max(0, ...lists.map((l) => l.failures)),
+      stuck: text([...this.problems, ...lists.map((l) => l.stuck)]),
+      last: last.length ? last.reduce((a, b) => ({ pushed: a.pushed + b.pushed, pulled: a.pulled + b.pulled, checked: a.checked + b.checked, removed: a.removed + b.removed, cleared: a.cleared + b.cleared })) : null,
+      lists,
+    };
+  }
+
+  protected async run(): Promise<MirrorStatus> {
+    for (const { mirror } of this.mirrors) await mirror.sync();
+    return this.state();
+  }
 }
