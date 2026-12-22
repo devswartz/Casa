@@ -170,6 +170,13 @@ test('New York, New Jersey, Maryland, Delaware and Virginia: the published car p
     'va:cbbt': [2100, 2100], 'va:powhite': [100, 200], 'dtr:main': [400, 560], 'gw:airport': [580, 580], 'de:newark': [500, 500], 'de:dover': [600, 600], 'drba:memorial': [500, 600], 'md:jfk': [800, 1200], 'md:bay': [400, 600], 'gsp:toms-river': [113, 120], 'ny:cuomo': [1269, 1269], 'panynj:holland': [2330, 2330], nycz: [900, 1350] });
   assert.equal(pointCents(LIST, 'gsp:toms-river', '2027-01-01', 'tag'), -1, 'the next Parkway price is not published');
 });
+test('Florida and South Carolina: the published car prices; an exit whose direction is not known has none', () => {
+  const both = (k) => ['tag', 'cash'].map((p) => pointCents(LIST, k, DAY, p)), sum = (...ks) => ks.map(both).reduce((a, b) => [a[0] + b[0], a[1] + b[1]]);
+  assert.deepEqual(sum('polk:8', 'polk:13', 'polk:16', 'polk:19'), [348, 462], 'Polk Parkway from end to end');
+  assert.deepEqual(sum('sun:21', 'sun:32', 'sun:49', 'sun:57', 'sun:65'), [550, 696], 'Suncoast Parkway from end to end');
+  assert.deepEqual(Object.fromEntries(['flt:236', 'aa:east', 'sky:n', 'mb:bridge', 'soconn:west', 'soconn:sc20', 'hef:37'].map((k) => [k, both(k)])), {
+    'flt:236': [413, 518], 'aa:east': [318, 351], 'sky:n': [116, 162], 'mb:bridge': [300, 400], 'soconn:west': [225, 225], 'soconn:sc20': [150, 150], 'hef:37': [-1, -1] });
+});
 test('price lists: a second price for a day, an unknown source and a bare $0 stop the build', () => {
   const area = (p) => [{ file: 'x.json', roads: [{ id: 'x', title: 'X' }], sources: { s: { name: 'S', url: 'https://example.org' } }, points: [{ key: 'x:1', name: '1', place: {}, prices: p }] }], into = () => ({ roads: {}, sources: {}, point: {}, ticket: {} });
   addAreas(into(), area([price(100)])); for (const bad of [[price(100), price(200)], [{ ...price(100), src: 'nobody' }], [price(0)], [price(1.5)]]) assert.throws(() => addAreas(into(), area(bad)));

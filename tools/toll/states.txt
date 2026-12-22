@@ -12,3 +12,9 @@ MD maryland Maryland
 DE delaware Delaware
 VA virginia Virginia
 DC district-of-columbia District of Columbia
+FL florida Florida
+GA georgia Georgia
+TN tennessee Tennessee
+AL alabama Alabama
+SC south-carolina South Carolina
+NC north-carolina North Carolina

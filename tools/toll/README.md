@@ -4,9 +4,9 @@ Builds the four files the Toll route page reads. They are not in git.
 
 | File | Size | What |
 |---|---|---|
-| `graph.bin`, `geo.bin` | 43 MB, 13 MB | roads of the states in `states.txt`, with toll points |
-| `rates.json` | 0.2 MB | toll prices, each with its source and first and last day |
-| `places.db` | 285 MB | towns, places and streets to search for |
+| `graph.bin`, `geo.bin` | 98 MB, 28 MB | roads of the states in `states.txt`, with toll points |
+| `rates.json` | 0.4 MB | toll prices, each with its source and first and last day |
+| `places.db` | 715 MB | towns, places and streets to search for |
 
 ## Build
 
@@ -59,14 +59,15 @@ Two-axle cars, read 2026-12-22 from the operators' own pages. The source of each
 | Ohio Turnpike | 2028-12-31 | https://www.ohioturnpike.org/schedule-of-tolls-(2024-2028) |
 | Pennsylvania: Turnpike with the Northeast Extension, I-376, 43, 66, 576; Delaware River bridges | 2027-12-31 | `areas/pennsylvania.json` |
 | West Virginia Turnpike; RiverLink (to 2027-06-30), Mackinac, Grosse Ile and Bay City bridges; Cline Avenue and Parkersburg (to 2026-12-31) | 2027-12-31 | `areas/corridor.json` |
-
 | New York: Thruway, bridges and tunnels of the MTA, the Port Authority and the Bridge Authority, congestion zone | 2027-12-31 | `areas/new-york.json`, `areas/new-jersey.json` |
 | New Jersey: Turnpike and Garden State Parkway (**to 2026-12-31**), Atlantic City Expressway | 2027-12-31 | `areas/new-jersey.json` |
 | Delaware: I-95, Route 1, US 301, Memorial Bridge | 2027-12-31 | `areas/delaware.json` |
 | Maryland: harbor tunnels, I-95 with its express lanes, Hatem, Bay and Nice bridges, MD 200 | 2027-12-31 | `areas/maryland.json` |
 | Virginia: Richmond (Route 895 to 2027-03-31), Dulles Toll Road and Greenway, Bay Bridge-Tunnel, Jordan Bridge (to 2026-12-31) | 2027-12-31 | `areas/virginia.json` |
+| Florida: Turnpike with all its expressways, the Orlando, Tampa and Miami expressways, Alligator Alley, Skyway, Pinellas Bayway, Mid-Bay and Garcon Point bridges, five local bridges and causeways | 2027-06-30 where prices follow the yearly index (Turnpike, Orlando, Tampa), else 2027-12-31 | `areas/florida.json` |
+| South Carolina: Southern Connector (I-185) | 2027-12-31 | `areas/southeast.json` |
 
-Wisconsin has no toll roads.
+Wisconsin and Tennessee have no toll roads.
 
 - "Tag" is an I-PASS, so an out-of-state E-ZPass. Where it is not accepted, the price is what the booth takes and
   a note says so. "No tag" is cash or a bill by plate, whichever the road has.
@@ -87,6 +88,12 @@ gates and its table. Its 2027 table is expected on 2027-01-01.
 2027-01-01; and a few Illinois ramps whose plaza could not be placed (`IL_UNSURE` in `plazas.mjs`);
 the Cape May County, Atlantic Beach, Dingmans and Margate bridges; and the express lanes around Washington and
 in Hampton Roads, whose price changes by the minute. The full list is `unknown` in the area files.
+
+**In the South:** the Triangle and Monroe expressways and the ferries of North Carolina; all express lanes in Florida,
+Georgia and Charlotte; the toll bridges of Alabama; in Florida the Lee County bridges, Bob Sikes, Boca Grande,
+Orchard Pond, SR 516 and exit 37 of the Homestead Extension (its price is published, but not which way it is
+taken). A driver who paid Beachline West gets part of the exit 8 toll of SR 528 back; the amount is not published,
+so such a trip shows up to $1.38 too much. Texas is not in the data yet.
 
 ## Yearly
 

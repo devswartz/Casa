@@ -16,5 +16,11 @@
  {"trip": "Delaware Turnpike, Newark", "from": [39.6070, -75.8300], "to": [39.6900, -75.6500], "day": "2026-12-22", "tag": 500, "cash": 500, "states": ["Delaware"]},
  {"trip": "Chesapeake Bay Bridge-Tunnel", "from": [36.9250, -76.1300], "to": [37.1400, -75.9700], "day": "2026-12-22", "tag": 2100, "cash": 2100, "states": ["Virginia"]},
  {"trip": "Dulles Toll Road, Centreville Road to Spring Hill Road (two ramps)", "from": [38.9560, -77.4100], "to": [38.9300, -77.2200], "day": "2026-12-22", "tag": 400, "cash": 720, "states": ["Virginia"]},
- {"trip": "Dulles Toll Road, Centreville Road to Bethesda (ramp and main plaza)", "from": [38.9560, -77.4100], "to": [38.9850, -77.1100], "day": "2026-12-22", "tag": 600, "cash": 920, "states": ["Virginia"]}
+ {"trip": "Dulles Toll Road, Centreville Road to Bethesda (ramp and main plaza)", "from": [38.9560, -77.4100], "to": [38.9850, -77.1100], "day": "2026-12-22", "tag": 600, "cash": 920, "states": ["Virginia"]},
+ {"trip": "Sawgrass Expressway end to end (two plazas)", "from": [26.143, -80.34], "to": [26.313, -80.11], "day": "2026-12-22", "tag": 232, "cash": 290, "states": ["Florida"]},
+ {"trip": "Alligator Alley, Naples to Fort Lauderdale", "from": [26.15, -81.7], "to": [26.12, -80.17], "day": "2026-12-22", "tag": 318, "cash": 351, "states": ["Florida"]},
+ {"trip": "Sunshine Skyway, northbound", "from": [27.5, -82.57], "to": [27.77, -82.64], "day": "2026-12-22", "tag": 116, "cash": 162, "states": ["Florida"]},
+ {"trip": "Mid-Bay Bridge", "from": [30.5, -86.46], "to": [30.39, -86.44], "day": "2026-12-22", "tag": 300, "cash": 400, "states": ["Florida"]},
+ {"trip": "Florida's Turnpike, Fort Pierce to Kissimmee (two plazas)", "from": [27.41, -80.4], "to": [28.3, -81.36], "day": "2026-12-22", "tag": 766, "cash": 961, "states": ["Florida"]},
+ {"trip": "Southern Connector end to end (two plazas)", "from": [34.79, -82.48], "to": [34.7, -82.21], "day": "2026-12-22", "tag": 450, "cash": 450, "states": ["South Carolina"]}
 ]

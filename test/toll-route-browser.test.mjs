@@ -40,7 +40,7 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
       await page.routeWebSocket(/\/api\/v1\/stream/, () => {}); page.on('dialog', (d) => d.accept());
       const $ = (q) => page.locator(`#view-tolls ${q}`), text = () => page.locator('#view-tolls').textContent();
       await page.goto(`${url}#apps`); await page.locator('[data-go="tolls"]').click();
-      await page.waitForFunction(() => document.querySelector('[data-area]').textContent === 'Covers Illinois and Pennsylvania.'); await $('[data-f="to"]').fill('rock'); await $('[data-hit="0"]').click(); await $('[data-find]').click(); await $('[data-route="2"]').waitFor();
+      await page.waitForFunction(() => document.querySelector('[data-area]')?.textContent === 'Covers Illinois and Pennsylvania.'); await $('[data-f="to"]').fill('rock'); await $('[data-hit="0"]').click(); await $('[data-find]').click(); await $('[data-route="2"]').waitFor();
       assert.equal(st.routes[0].from.lat, 41.9); assert.equal(st.routes[0].to.name, 'Rockford'); assert.match(st.routes[0].day, /^\d{4}-\d\d-\d\d$/);
       const all = await text(); for (const re of [/Best pick for you/, /Fastest with known tolls/, /Apple\/Google Maps has the final say on the route/, /cannot be kept on this route/, /No verified price for: Indiana Toll Road/, /not counted in your budget/, /OpenStreetMap contributors/, /30 min longer, saves \$3\.00/]) assert.match(all, re);
       assert.equal(await $('[data-route="0"] a').first().getAttribute('href'), 'https://maps.apple.com/directions?source=1,2');

@@ -3,6 +3,7 @@
  * `place` of a point, one or a list:
  *   {"before":"39","road":"I 76","go":"E"}     the main road just before exit 39, driving east
  *   {"at":[lat,lon],"go":"E"}                  the main road at that spot; without `go` both ways
+ *                                              (with `"link":true` the one ramp at that spot, only its own way)
  *   {"ramps":[lat,lon],"on":"S","off":"N"}     the entrances towards the south and the exits for cars coming
  *                                              north at the interchange there ("NS" for both)
  *   {"into":[[lat,lon],...],"not":"FDR"}       every road into the zone with this outline, but not the roads named
@@ -60,7 +61,7 @@ export function placer({ R, P, osm, exits, points, put }) {
     if (w.at) {
       const reach = w.reach ?? 250, first = nearest(w.at, reach, (it) => (w.link ? it.r.cls === 5 : main(it.r)) && ok(it.r) && (!w.go || cos(heading(it.a, it.b), GO[w.go]) > 0.2)); if (!first) throw new Error(`no road within ${reach} m of ${w.at.join()}${w.go ? ` going ${w.go}` : ''}`);
       const u = heading(first.it.a, first.it.b); let n = across(key, mode, first.q, u, w.wide ?? 100, w.road, first.it);
-      if (!w.go || back !== mode) { const other = nearest(first.q, reach + 200, (it) => main(it.r) && ok(it.r) && it.r.toll === first.it.r.toll && cos(heading(it.a, it.b), u) < -0.7); if (other) n += across(key, back, other.q, heading(other.it.a, other.it.b), w.wide ?? 100, w.road, other.it); else if (!w.oneway) throw new Error(`only one direction found at ${w.at.join()}`); }
+      if ((!w.go && !w.link) || back !== mode) { const other = nearest(first.q, reach + 200, (it) => main(it.r) && ok(it.r) && it.r.toll === first.it.r.toll && cos(heading(it.a, it.b), u) < -0.7); if (other) n += across(key, back, other.q, heading(other.it.a, other.it.b), w.wide ?? 100, w.road, other.it); else if (!w.oneway) throw new Error(`only one direction found at ${w.at.join()}`); }
       return n;
     }
     if (w.into) {
