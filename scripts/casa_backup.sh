@@ -7,7 +7,7 @@ set -euo pipefail
 
 SRC=/opt/casa/data/casa.db
 DEST=/opt/casa/backups
-KEEP=14
+KEEP=7
 
 if [ ! -f "$SRC" ]; then
   echo "casa_backup: $SRC does not exist yet — nothing to back up"
