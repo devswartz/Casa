@@ -74,12 +74,16 @@ const IL = TOLL.filter((r) => r.fac === 'il'), SKY = TOLL.filter((r) => r.fac ==
 
 // Illinois: every gantry with a plaza number, on the piece of road that ends (or starts) there.
 const loose = [];
+const atGantry = new Map(); for (const p of points.values()) { const i = osm(p.id); if (i !== undefined) atGantry.set(i, []); }
+for (const r of R) if (!r.toll) for (const n of r.n) atGantry.get(n)?.push(r);
 const ilWay = new Set(Object.keys(IL_WAYS).map(Number));
 for (const p of points.values()) {
   if (!inBox([p.lat, p.lon], 41.3, -89.7, 42.51, -87.524)) continue;
   let key = p.id in IL_NODES ? IL_NODES[p.id] : undefined; if (key === null) continue;
   if (key === undefined) { const m = IL_NAMES.find(([re]) => re.test(p.t.name ?? '')); key = (m && (typeof m[1] === 'function' ? m[1](p) : m[1])) || (p.t.ref ?? '').replace(/^15[AB]$/, '15') || null; }
   const i = osm(p.id); const on = i === undefined ? [] : (tollAt.get(i) ?? []).filter((r) => r.fac === 'il');
+  // A numbered gantry on a ramp the map forgot to mark as tolled is on that ramp, not on the toll road beside it.
+  if (key && !on.length && i !== undefined) on.push(...(atGantry.get(i) ?? []));
   if (on.some((r) => ilWay.has(r.id)) || on.some((r) => unsure.has(r.id))) continue;
   if (!key) { const s = nearestPiece(IL, [p.lat, p.lon], 30); if (s && !ilWay.has(s.r.id)) loose.push(`${p.id} ${p.lat.toFixed(4)},${p.lon.toFixed(4)} ${p.t.name ?? ''} way ${s.r.id}`); continue; }
   if (on.length) { for (const r of on) for (const [a, b] of pieces(r)) if (b === i) put(a, b, `il:${key}`, 'flat', 'gantry'); if (![...ev.values()].some((e) => e.b === i)) for (const r of on) for (const [a, b] of pieces(r)) if (a === i) put(a, b, `il:${key}`, 'flat', 'gantry'); continue; }
