@@ -40,6 +40,9 @@ COPY scripts/deploy.sh scripts/casa-doc scripts/casa-save scripts/casa-image ./s
 # test/avatars.test.mjs imports the photo-avatar seed tool. Build stage only (the
 # runtime image mounts tools/ when it is run, see the tool header).
 COPY tools/seed-avatars.mjs ./tools/
+# test/toll-*.test.mjs run the toll-route build steps on a small made-up map. Build
+# stage only: the real data is built elsewhere and lives in /data/tolls.
+COPY tools/toll ./tools/toll
 # The icon self-test reads web/assets/icons.js and web/assets/places.js: the
 # server names a glyph, the browser owns the SVG and the hue, and nothing but
 # a test spanning both files can catch them drifting apart. Copied into the
