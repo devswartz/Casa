@@ -59,7 +59,7 @@
 .cwask{display:flex;gap:8px;align-items:flex-start;padding:9px 11px;border-radius:12px;font-size:13px;line-height:1.45;color:var(--ink-2);
   background:hsl(38 92% 50% / .1);box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .35)}
 .cwask.ans{background:hsl(var(--lab) 50% / .1);box-shadow:inset 0 0 0 .75px hsl(var(--lab) 60% / .35)}
-.cwask svg{width:16px;height:16px;flex:none;margin-top:2px;color:hsl(38 95% 66%)}
+.cwask svg{width:16px;height:16px;flex:none;margin-top:2px;color:hsl(222 22% 72%)}
 .cwask.ans svg{color:hsl(var(--lab) 70%)}
 .cwask span{display:flex;flex-direction:column;gap:2px;min-width:0;word-break:break-word}
 .cwask b{font-size:12px;color:var(--ink)}
@@ -90,6 +90,7 @@
 .pdot.run{background:hsl(196 90% 60%);box-shadow:0 0 0 3px hsl(196 90% 60% / .2)}
 .pdot.wait{background:hsl(38 95% 60%);box-shadow:0 0 0 3px hsl(38 95% 60% / .22)}
 .pdot.ok{background:hsl(152 55% 52%)}
+.pdot.held{background:hsl(222 22% 72%)}
 .pdot.bad{background:hsl(6 85% 60%)}
 .pdot.warn{background:hsl(38 80% 58%)}
 .prow.warn .pst{color:hsl(38 70% 70%)}
@@ -104,6 +105,7 @@
 .pcrew i{width:16px;height:5px;border-radius:3px;flex:none;background:rgba(255,255,255,.12)}
 .pcrew i.run{background:hsl(196 90% 60%)}
 .pcrew i.wait{background:hsl(38 95% 60%)}
+.pcrew i.held{background:hsl(222 22% 72%)}
 .pcrew i.ok{background:hsl(152 55% 50%)}
 .pcrew i.bad{background:hsl(6 85% 60%)}
 .pcrew i.warn{background:hsl(38 80% 58% / .75)}
@@ -120,6 +122,7 @@
 .tchip.run i{background:hsl(196 90% 60%);box-shadow:0 0 0 3px hsl(196 90% 60% / .2)}
 .tchip.wait{box-shadow:inset 0 0 0 1px hsl(38 95% 60% / .6)}
 .tchip.wait i{background:hsl(38 95% 60%)}
+.tchip.held i{background:hsl(222 22% 72%)}
 .tchip.ok i{background:hsl(152 55% 52%)}
 .tchip.bad{box-shadow:inset 0 0 0 1px hsl(6 85% 60% / .6)}
 .tchip.bad i{background:hsl(6 85% 60%)}

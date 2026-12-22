@@ -38,10 +38,24 @@ test('activity line: a question beats everything, then a fault, then running wor
   assert.deepEqual(activityLine({ ...mgr, pending: 1 }, [w('w1', 'working')]), ['Needs your answer', 'wait']);
   assert.equal(activityLine({ ...mgr, pending: 2 }, [])[0], '2 need your answer');
   assert.equal(activityLine({ ...mgr, status: 'fault', pending: 0 }, [])[1], 'bad');
-  assert.deepEqual(activityLine({ ...mgr, status: 'idle' }, [w('w1', 'asking')]), ['1 worker waiting on the manager', 'wait']);
+  assert.deepEqual(activityLine({ ...mgr, status: 'idle' }, [w('w1', 'asking')]), ['1 worker waiting on the manager', 'held']);
+  assert.deepEqual(activityLine(mgr, [w('w1', 'working')], '', { notify: true }), ['Asked you to do something', 'wait']);
   assert.deepEqual(activityLine({ ...mgr, status: 'idle' }, [w('w1', 'done')]), ['Team finished: 1 worker done', 'ok']);
   assert.deepEqual(activityLine({ ...mgr, status: 'idle' }, []), ['Ready for you', '']);
   assert.deepEqual(activityLine({ ...mgr, activity: 'Drafting brief' }, []), ['Drafting brief', 'run']);
+});
+
+test('amber "Needs you" only when Devon must act: a worker asking its manager is neutral', () => {
+  const idle = { ...mgr, status: 'idle' };
+  const held = projectRowHtml({ manager: idle, members: [w('w1', 'asking'), w('w2', 'working', { team_wait: 1 })] }, { now: NOW, when: '2m' });
+  assert.doesNotMatch(held, /Needs you|\bwait\b/);
+  assert.match(held, /2 workers waiting on the manager/);
+  assert.match(held, /<i class="held"/);
+  for (const [m, o] of [[{ ...idle, pending: 1 }, {}], [idle, { notify: true }]]) {
+    const html = projectRowHtml({ manager: m, members: [w('w1', 'asking')] }, { ...o, now: NOW });
+    assert.match(html, /class="prow wait"/);
+    assert.match(html, /Needs you/);
+  }
 });
 
 test('project row: no workers draws no crew bar, and text is escaped', () => {
@@ -52,10 +66,10 @@ test('project row: no workers draws no crew bar, and text is escaped', () => {
   assert.match(crewBarHtml(Array.from({ length: 15 }, (_, i) => w(`w${i}`, 'working'))), /<em>\+7<\/em>/);
 });
 
-test('toneOf maps every state to one of the six tones (lost: calm amber, its own group)', () => {
+test('toneOf maps every state to one tone (lost: calm amber, its own group)', () => {
   const t = (s) => toneOf({ team_state: s });
   assert.deepEqual(['working', 'done', 'merged', 'failed', 'blocked', 'lost', 'stopped', 'rotated'].map(t), ['run', 'ok', 'ok', 'bad', 'bad', 'warn', 'idle', 'idle']);
-  assert.equal(toneOf({ waiting: 1, state: 'working' }), 'wait');
+  assert.equal(toneOf({ waiting: 1, state: 'working' }), 'held');
 });
 
 // ------------------------------------------------------------ team strip ---

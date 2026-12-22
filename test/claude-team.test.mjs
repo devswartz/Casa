@@ -16,6 +16,7 @@ import {
   ClaudeHub, ClaudeStore, ManagerExistsError, WorkerReadOnlyError, authenticateRunner, parseRunners, secretHash,
   teamSummary, teamUsage, teamView,
 } from '../dist/claude.js';
+import { needsView } from '../dist/claude-needs.js';
 
 const SECRET = 'r'.repeat(48);
 const ENTRY = `ct105:personal:${secretHash(SECRET)},other:personal:${secretHash('o'.repeat(48))}`;
@@ -195,6 +196,8 @@ test('a WORKER never reaches the phone: no pending approval, no push, not answer
   // Its question to the manager: counted, shown, never pushed.
   await r.acked(r.ev(W1, { k: 'wask', qid: 'q1', tool: 'AskUserQuestion', text: 'Which colour?' }));
   assert.equal(store.get(W1).team_wait, 1);
+  assert.deepEqual(needsView(store.db), [], 'a worker waiting on its manager raises nothing for Devon');
+  assert.equal(push.sent.length, 0);
   assert.deepEqual(teamSummary(store.team(mgr.id)), { working: 0, waiting: 1, done: 0, stopped: 0, failed: 0, lost: 0 });
   await r.acked(r.ev(W1, { k: 'wanswer', qid: 'q1', text: 'Blue', by: 'manager' }));
   assert.equal(store.get(W1).team_wait, 0);

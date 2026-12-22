@@ -805,6 +805,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
       where: [multi ? machineOf(ov, m.runner) : '', asleep(runners.find((r) => r.id === m.runner)) ? 'asleep' : ''].filter(Boolean).join(' · '),
       when: agoShort(m.last_activity || m.created_at || now, now),
       machine: machineOf(ov, m.runner),
+      notify: (ov.needs || []).some((n) => n.kind === 'notify' && n.sid === m.id),
       suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
       now,
     });

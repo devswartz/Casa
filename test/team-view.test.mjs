@@ -35,9 +35,9 @@ test('the home: workers never appear in the list; the manager is a Projects row 
   const items = mergeSessions(OV, {}, NOW);
   assert.deepEqual(items.map((i) => i.id), ['plain'], 'workers and the live manager are not ordinary rows');
   const html = listHtml(OV, {}, NOW);
-  assert.match(html, /class="prow wait" type="button" data-sid="m-1"/, 'a worker waiting on the manager puts the project in amber');
+  assert.doesNotMatch(html, /class="prow wait"|Needs you/, 'a worker waiting on the manager is not Devon\'s to act on');
   assert.match(html, /<b>Ship the thing<\/b>/);
-  assert.match(html, /class="pcrew" role="img" aria-label="2 working · 1 asking · 2 done"/);
+  assert.match(html, /class="pcrew" role="img" aria-label="2 working · 1 waiting on manager · 2 done"/);
   assert.match(html, /data-sid="plain"[^]*<b>A quick fix<\/b>/, 'a plain chat is a row too');
   assert.doesNotMatch(html, /data-sid="w-1"/, 'workers live on the team page');
   // The header never counts workers: their running is the manager's business.
@@ -77,7 +77,7 @@ test('the manager\'s chat: a team strip replaces the panel; the team page groups
 test('a worker\'s view: the same tree without the toggle, its manager linked, Stop while it runs, no composer', () => {
   const strip = teamStripHtml(TEAM, { self: 'w-2', max: 6 });
   assert.match(strip, /class="tchip mgr"[^>]*data-sid="m-1"/, 'a worker\'s strip leads with its manager');
-  assert.match(strip, /tchip wait self/);
+  assert.match(strip, /tchip held self/);
   const s = { ...base, id: 'w-2', title: 'Endpoint tests', role: 'worker', parent_id: 'w-1', root_id: 'm-1', team_state: 'asking', team_wait: 1, model: 'haiku', model_reason: 'mechanical', scope: '["api/tests"]', branch: 'casa/w-2-tests', task: 'Write the endpoint tests' };
   const head = workerHeadHtml(s, TEAM);
   assert.match(head, /Worker for <a href="#claude\/w-1" data-sid="w-1">Lead the API<\/a>/);

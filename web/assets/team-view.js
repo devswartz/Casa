@@ -18,7 +18,7 @@ import { ago } from './usage-view.js?v=125';
 
 /** Worker states, as words and a tone. `asking` reads from the manager's side. */
 export const STATE = {
-  working: ['Working', 'run'], asking: ['Waiting on manager', 'wait'], done: ['Done', 'ok'], merged: ['Merged', 'ok'],
+  working: ['Working', 'run'], asking: ['Waiting on manager', 'held'], done: ['Done', 'ok'], merged: ['Merged', 'ok'],
   blocked: ['Blocked', 'bad'], failed: ['Failed', 'bad'], stopped: ['Stopped', 'idle'], lost: ['Lost: needs resume', 'warn'], rotated: ['Handed over', 'idle'],
   offline: ['Runner offline', 'idle'],
 };
@@ -236,8 +236,9 @@ export function teamToolLine(name, i = {}) {
  * The redesigned list (REVIEW.md section 3): one row per manager. A lettered
  * tile in the project's own hue, a state dot, ONE line of what it is doing now,
  * and a crew bar: a segment per worker, coloured by state.
- * One colour per meaning: amber = needs you, cyan = working, green = done,
- * red = fault. Grey = stopped or not started.
+ * One colour per meaning: amber = needs you (Devon himself), cyan = working,
+ * green = done, red = fault. Slate = a worker waiting on its manager (nothing
+ * for Devon to do). Grey = stopped or not started.
  */
 
 /** A stable hue (0-359) from a name: the same project is the same colour on every device. */
@@ -251,7 +252,7 @@ const letterOf = (name) => (String(name || '').trim().match(/[\p{L}\p{N}]/u)?.[0
 /** A worker's state as the one of five tones the crew bar and chips use. */
 export function toneOf(m) {
   const st = stateOf(m);
-  if (st === 'asking') return 'wait';
+  if (st === 'asking') return 'held';
   if (st === 'working') return 'run';
   if (st === 'done' || st === 'merged') return 'ok';
   if (st === 'failed' || st === 'blocked') return 'bad';
@@ -266,7 +267,7 @@ const CREW_RECENT_MS = 12 * 3_600_000;
 export function crewWords(c) {
   const parts = [];
   if (c.working) parts.push(`${c.working} working`);
-  if (c.waiting) parts.push(`${c.waiting} asking`);
+  if (c.waiting) parts.push(`${c.waiting} waiting on manager`);
   if (c.done) parts.push(`${c.done} done`);
   if (c.failed) parts.push(`${c.failed} failed`);
   if (c.stopped) parts.push(`${c.stopped} stopped`);
@@ -307,7 +308,7 @@ export function currentCrew(members, since = null, now = Date.now()) {
 export function crewBarHtml(members) {
   if (!members.length) return '';
   // What matters first (asking, working, failed, done), so a capped bar never hides live work behind finished work.
-  const rank = { wait: 0, run: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
+  const rank = { wait: 0, held: 0, run: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
   const ms = [...members].sort((a, b) => (rank[toneOf(a)] ?? 5) - (rank[toneOf(b)] ?? 5) || (a.created_at ?? 0) - (b.created_at ?? 0));
   const shown = ms.slice(0, CREW_MAX);
   const segs = shown.map((m) => `<i class="${toneOf(m)}" title="${esc(`${m.title}: ${(STATE[stateOf(m)] || [stateOf(m)])[0]}`)}"></i>`).join('');
@@ -349,17 +350,19 @@ export function staleCrewLine(manager, members = [], machine = '') {
   return lost ? `Idle · ${w(lost)} lost (needs resume)` : null;
 }
 
-export function activityLine(manager, members = [], machine = '') {
+export function activityLine(manager, members = [], machine = '', { notify = false } = {}) {
   const c = summarize(members);
   const live = members.filter((m) => stateOf(m) === 'working');
   if (manager.pending > 0) return [manager.pending === 1 ? 'Needs your answer' : `${manager.pending} need your answer`, 'wait'];
   if (manager.status === 'fault') return ['Stopped by the billing guard', 'bad'];
   if (manager.resume_state) return [resumeWords(manager), manager.resume_state === 'scheduled' ? '' : 'bad'];
+  if (notify) return ['Asked you to do something', 'wait'];
   if (manager.activity) return [String(manager.activity), live.length || ['running', 'starting'].includes(manager.status) ? 'run' : ''];
-  if (c.waiting) return [`${c.waiting} worker${c.waiting === 1 ? '' : 's'} waiting on the manager`, 'wait'];
   const stale = !live.length && staleCrewLine(manager, members, machine);
   if (stale) return [stale, 'warn'];   // calm amber: a stopped session or an offline machine is not a failure
   if (c.failed) return [`${c.failed} worker${c.failed === 1 ? '' : 's'} failed`, 'bad'];
+  // Between a worker and its manager: neutral, never amber (Devon has nothing to do).
+  if (c.waiting) return [`${c.waiting} worker${c.waiting === 1 ? '' : 's'} waiting on the manager`, 'held'];
   const idle = idleCrewLine(manager, members);
   if (idle) return [idle, 'run'];
   if (live.length) return [`${live[0].title}${live.length > 1 ? ` and ${live.length - 1} more` : ''}`, 'run'];
@@ -373,11 +376,11 @@ export function activityLine(manager, members = [], machine = '') {
  * one), `when` = the last-activity label ("32m"), `suffix` = "· 2" for a second
  * live manager on a project. The whole row is one button to the manager's chat.
  */
-export function projectRowHtml({ manager, members = [] }, { where = '', when = '', suffix = '', account = '', machine = '', now = Date.now() } = {}) {
+export function projectRowHtml({ manager, members = [] }, { where = '', when = '', suffix = '', account = '', machine = '', notify = false, now = Date.now() } = {}) {
   const name = manager.title || manager.project || 'Project';
   // Only the current crew: the row must not grow with every worker a project ever ran.
   const crew = currentCrew(members, crewSince(manager, now), now);
-  const [line, tone] = activityLine(manager, crew, machine);
+  const [line, tone] = activityLine(manager, crew, machine, { notify });
   // Its workers run, but the manager itself is idle: the line says so, the badge does not claim "Working".
   const working = tone === 'run' && !idleCrewLine(manager, crew);
   const state = tone === 'wait' ? 'Needs you' : tone === 'bad' ? (manager.resume_state ? 'Limit' : 'Fault') : working ? 'Working' : '';
@@ -393,7 +396,7 @@ export function projectRowHtml({ manager, members = [] }, { where = '', when = '
 
 // ============================================================= team strip ===
 /** Working first, then asking, failed, done, stopped. */
-const ORDER = { run: 0, wait: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
+const ORDER = { run: 0, wait: 1, held: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
 const byNeed = (a, b) => ORDER[toneOf(a)] - ORDER[toneOf(b)] || (a.created_at ?? 0) - (b.created_at ?? 0);
 
 /**
@@ -445,7 +448,7 @@ export function lostLine(m, now = Date.now()) {
  * under WORKING as "Active 1 day 22 h ago"): never counted as working, each
  * with its reason and a Resume (runner feature lost1; its manager is told).
  */
-const GROUPS = [['working', 'Working', ['run', 'wait']], ['lost', 'Lost: needs resume', ['warn']], ['done', 'Done', ['ok']], ['stopped', 'Stopped', ['bad', 'idle']]];
+const GROUPS = [['working', 'Working', ['run', 'held']], ['lost', 'Lost: needs resume', ['warn']], ['done', 'Done', ['ok']], ['stopped', 'Stopped', ['bad', 'idle']]];
 
 /** `#claude/<id>/team`: every worker, grouped Working / Lost / Done / Stopped, each with its latest line. */
 export function teamPageHtml(team, { self = '', now = Date.now() } = {}) {

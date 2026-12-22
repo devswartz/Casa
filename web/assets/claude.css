@@ -27,6 +27,7 @@ body.csess{padding-bottom:var(--ccomp-h,calc(96px + env(safe-area-inset-bottom))
 .cbadge{display:inline-block;flex:none;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;
   letter-spacing:.02em;white-space:nowrap;background:hsl(210 10% 50% / .2);color:var(--ink-2)}
 .cbadge.run{background:hsl(196 90% 50% / .18);color:hsl(196 90% 72%)}
+.cbadge.held{background:hsl(222 22% 60% / .2);color:hsl(222 30% 80%)}
 .cbadge.wait{background:hsl(38 92% 50% / .22);color:hsl(38 95% 66%)}
 .cbadge.ok{background:hsl(152 52% 45% / .18);color:hsl(152 52% 66%)}
 .cbadge.bad{background:hsl(6 80% 55% / .22);color:hsl(6 90% 72%)}

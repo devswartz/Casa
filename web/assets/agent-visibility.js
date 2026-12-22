@@ -13,9 +13,10 @@
  * "Suite Files" -> "Suite"; src/claude-groups.ts): each project has its own
  * top-level manager, so without the lead nothing said they belong together.
  * It folds into the lead manager's row, with its whole team.
- * What it never hides: an agent that needs Devon (a pending ask, a fault, a
- * failed / blocked / lost report, anything in Needs-you) and a "waiting on
- * manager" agent whose manager cannot answer. Those stay on the row.
+ * What it never hides: an agent that needs Devon (a pending ask, a fault,
+ * anything in Needs-you), a failed / blocked / lost report, and a "waiting on
+ * manager" agent whose manager cannot answer. Those stay on the row. Only the
+ * first group is ever labelled "Needs you" (needsDevon).
  */
 import { esc } from './parts.js?v=125';
 import { stateOf, toneOf, workerLine, STATE, currentCrew, crewSince } from './team-view.js?v=125';
@@ -57,19 +58,21 @@ export const appliesTo = (p, manager) => !!p?.on && (p.scope !== 'selected' || (
 
 const managerStuck = (m) => !m || ['lost', 'error', 'done', 'fault'].includes(m.status) || !!m.runner_offline;
 
+/** Something only Devon can do: an ask addressed to him, a fault, a card in Needs-you. */
+export const needsDevon = (a, needSids = new Set()) => (a.pending ?? 0) > 0 || a.status === 'fault' || needSids.has(a.id);
+
+/** A CURRENT failed / blocked / lost report: newer than when he last opened the manager, and under a day old. */
+const currentTrouble = (a, manager, now) => ['failed', 'blocked', 'lost'].includes(stateOf(a)) && currentCrew([a], crewSince(manager, now), now).length > 0;
+
 /**
- * An agent that must stay visible: it needs Devon, or cannot reach a manager who could help.
- * A failed / blocked / lost report needs him only while it is CURRENT by the same rule the
- * manager's own row uses (team-view.js currentCrew): newer than when he last opened the
- * manager, and under a day old. Without that, a worker that failed yesterday and that the
- * manager already retried kept "Needs you" on a folded sub-manager for ever (Suite ›
- * Presentations, 2026-12-17), though nothing anywhere was waiting on Devon.
+ * An agent that stays on the manager's row instead of folding away: it needs
+ * Devon, has current trouble, or waits on a manager who cannot answer. The
+ * last two are shown, not labelled "Needs you": they are the manager's to act on.
+ * Stale trouble folds away, or a worker the manager had already retried stayed
+ * on a folded sub-manager for ever (Suite › Presentations, 2026-12-17).
  */
-export function needsDevon(a, manager, needSids = new Set(), now = Date.now()) {
-  if ((a.pending ?? 0) > 0 || a.status === 'fault' || needSids.has(a.id)) return true;
-  const st = stateOf(a);
-  if (['failed', 'blocked', 'lost'].includes(st)) return currentCrew([a], crewSince(manager, now), now).length > 0;
-  return st === 'asking' && managerStuck(manager);
+export function keepShown(a, manager, needSids = new Set(), now = Date.now()) {
+  return needsDevon(a, needSids) || currentTrouble(a, manager, now) || (stateOf(a) === 'asking' && managerStuck(manager));
 }
 
 /** {shown, hidden}: `shown` is everything when the setting does not apply. */
@@ -77,7 +80,7 @@ export function splitAgents(members, manager, prefs, needs = [], now = Date.now(
   if (!appliesTo(prefs, manager)) return { shown: members, hidden: [] };
   const sids = new Set((needs || []).map((n) => n.sid));
   const shown = []; const hidden = [];
-  for (const a of members) (needsDevon(a, manager, sids, now) ? shown : hidden).push(a);
+  for (const a of members) (keepShown(a, manager, sids, now) ? shown : hidden).push(a);
   return { shown, hidden };
 }
 
@@ -140,14 +143,13 @@ export function foldLeads(rows, leads = [], prefs, needs = []) {
   return out.sort((a, b) => b.at - a.at);
 }
 
-/**
- * Does this folded sub-manager (or one of its agents) need Devon? Rolls up to its lead's row.
- * Its agents count by needsDevon, so a stale failure (already seen, or over a day old) does not.
- */
-export function subNeeds(t, needs = [], now = Date.now()) {
-  const sids = new Set((needs || []).map((n) => n.sid));
-  const m = t.manager;
-  return (m.pending ?? 0) > 0 || m.status === 'fault' || sids.has(m.id) || (t.members || []).some((a) => needsDevon(a, m, sids, now));
+/** The cards that ask something of Devon (a finished team is news, not a task). */
+const actionSids = (needs) => new Set((needs || []).filter((n) => n.kind !== 'team').map((n) => n.sid));
+
+/** Does this folded sub-manager (or one of its agents) need Devon himself? Rolls up to its lead's row. */
+export function subNeeds(t, needs = []) {
+  const sids = actionSids(needs);
+  return needsDevon(t.manager, sids) || (t.members || []).some((a) => needsDevon(a, sids));
 }
 
 /** One folded sub-manager in the peek: name, state, its team (working / done) and last activity; tap opens it. */
@@ -155,20 +157,21 @@ function subRowHtml(t, needs = [], now = Date.now()) {
   const crew = t.members || [];
   const run = crew.filter((a) => stateOf(a) === 'working').length;
   const done = crew.filter((a) => stateOf(a) === 'done').length;
-  const need = subNeeds(t, needs, now);
-  const tone = need ? 'wait' : run || ['running', 'starting'].includes(t.manager.status) ? 'run' : 'idle';
-  const label = need ? 'Needs you' : run ? 'Working' : 'Idle';
+  const need = subNeeds(t, needs);
+  const bad = !need && crew.some((a) => currentTrouble(a, t.manager, now));
+  const tone = need ? 'wait' : bad ? 'bad' : run || ['running', 'starting'].includes(t.manager.status) ? 'run' : 'idle';
+  const label = need ? 'Needs you' : bad ? 'Worker trouble' : run ? 'Working' : 'Idle';
   const line = [crew.length ? `${crew.length} agent${crew.length === 1 ? '' : 's'}` : 'No agents', run ? `${run} working` : '', done ? `${done} done` : '', agoShort(t.manager.last_activity || t.manager.created_at || now, now)].filter(Boolean).join(' · ');
   return `<button class="tw-row ${tone}" type="button" data-sid="${esc(t.manager.id)}"><i class="pdot ${tone}"></i><span class="tw-b"><b>${esc(t.manager.title || t.manager.project)}</b><span class="tw ${tone}">${label}</span></span><span class="tw-l">${esc(line)}</span></button>`;
 }
 
-const WEIGHT = { run: 0, wait: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
+const WEIGHT = { run: 0, wait: 1, held: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
 
 /** The "N agents" button under a manager's row, and (open) the peek list. `subs`: folded sub-managers' rows (foldLeads), listed first. */
 export function agentsBlockHtml(manager, hidden, open = false, now = Date.now(), subs = [], needs = []) {
   if (!hidden.length && !subs.length) return '';
   const run = [...hidden, ...subs.flatMap((t) => t.members || [])].filter((a) => stateOf(a) === 'working').length;
-  const need = subs.filter((t) => subNeeds(t, needs, now)).length;
+  const need = subs.filter((t) => subNeeds(t, needs)).length;
   const count = [subs.length ? `${subs.length} sub-manager${subs.length === 1 ? '' : 's'}` : '', hidden.length ? `${hidden.length} agent${hidden.length === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
   const list = [...hidden].sort((a, b) => (WEIGHT[toneOf(a)] ?? 5) - (WEIGHT[toneOf(b)] ?? 5) || (a.created_at ?? 0) - (b.created_at ?? 0)).map((a) => {
     const tone = toneOf(a);
