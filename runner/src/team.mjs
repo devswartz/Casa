@@ -35,7 +35,7 @@ import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 import { FINISHED } from './hygiene.mjs';
-import { APPROVAL_CEILINGS, APPROVAL_MS, workerCaps } from './projects.mjs';
+import { APPROVAL_CEILINGS, APPROVAL_HOURS, mergeLimits, workerCaps } from './projects.mjs';
 import { CONTEXT_DEFAULTS, NUDGE_MARK, ROTATE_MARK, idleCompactMs, kTok, nudgeDecision, nudgeText, rotateDue } from './context.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
@@ -49,10 +49,10 @@ import { DESCRIPTIONS as HARNESS_DESCRIPTIONS, shapes as harnessShapes } from '.
 export const TEAM_DEFAULTS = Object.freeze({
   maxDepth: 2,
   // The SOFT cap: a team's normal size (src/projects.mjs workerCaps).
-  maxWorkers: 6,
+  maxWorkers: 10,
   // What a manager may use on its own judgement; above it only Devon's
-  // temporary approval (request_more_workers) raises the cap, to 10 or 12.
-  selfMax: 8,
+  // temporary approval (request_more_workers) raises the cap, to 15 or 20.
+  selfMax: 10,
   budgetMinutes: 240,
   // Input-token equivalents: input 1, cache write 1.25, cache read 0.1, output 5
   // (API list-price RATIOS, used as a relative weight only, never as money).
@@ -473,16 +473,19 @@ export function managerPrompt(n, o) {
 }
 
 /** The manager prompt's limits line: the three worker tiers, said plainly. */
+/** "2026-12-22 14:31 UTC": with the date, as an approval may end tomorrow. */
+const utcAt = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+
 export function capsLine(o, sub) {
   const c = workerCaps(o, o.now?.() ?? Date.now());
   const up = APPROVAL_CEILINGS.join(' or ');
   const tiers = c.free > c.soft
     ? `Workers: ${c.soft} active at once is the normal size of a team. You may go up to ${c.free} on your own judgement when the work really runs in parallel; no need to ask.`
-    : `Workers: at most ${c.free} active at once in this team.`;
+    : `Workers: up to ${c.free} active at once in this team, on your own judgement when the work really runs in parallel; no need to ask.`;
   const more = c.free >= Math.max(...APPROVAL_CEILINGS) ? ''
     : sub ? ` More than ${c.free} needs Devon's approval, which only the top manager can ask for: ask your manager.`
-    : ` More than ${c.free} is for heavy use only and needs Devon's approval: call request_more_workers {want: ${up}, why}. It asks him on his phone and waits for his answer; if he approves, the cap is ${up} for this project for ${APPROVAL_MS / 3_600_000} hours, then it reverts by itself (ask again to renew).`;
-  const now = c.approval ? ` Devon has approved up to ${c.approval.ceiling} until ${new Date(c.approval.until).toISOString().slice(11, 16)} UTC.` : '';
+    : ` More than ${c.free} is for heavy use only and needs Devon's approval: call request_more_workers {want: ${up}, why}. It asks him on his phone and waits for his answer; if he approves, he picks the cap (${up}) and how long it lasts (${APPROVAL_HOURS.join(' or ')} hours) for this project, then it reverts by itself (ask again to renew).`;
+  const now = c.approval ? ` Devon has approved up to ${c.approval.ceiling} until ${utcAt(c.approval.until)}.` : '';
   return `${tiers}${more}${now} At most ${o.maxDepth} levels below the top manager; each worker has a time and usage budget.`;
 }
 
@@ -542,7 +545,7 @@ export class Team {
    */
   constructor(o) {
     this.o = o;
-    this.L = { ...TEAM_DEFAULTS, ...(o.limits ?? {}) };
+    this.L = mergeLimits(TEAM_DEFAULTS, o.limits);
     this.nodes = new Map();       // sid -> node (plain data, persisted)
     this.asks = new Map();        // qid -> { qid, sid, tool, input, text, resolve, kind, at }
     this.inbox = new Map();       // manager sid -> [item]
@@ -568,7 +571,7 @@ export class Team {
   /** The limits for the team whose top manager is `root` (a sid): the runner's, then its project's. */
   limitsFor(root) {
     const project = this.get(root)?.project;
-    return { ...this.L, ...((project && this.o.projectLimits?.(project)) || {}) };
+    return mergeLimits(this.L, project ? this.o.projectLimits?.(project) : null);
   }
 
   // ------------------------------------------------------------ state ---
@@ -1749,7 +1752,7 @@ export class Team {
     const caps = workerCaps(L, this.now());
     const cleanupOverCap = cleanup && active.length >= caps.cap && !active.some((w) => w.purpose === 'cleanup');
     if (active.length >= caps.cap && !cleanupOverCap) {
-      const lapsed = caps.expired ? ` Devon's approval for ${caps.expired.ceiling} ended at ${new Date(caps.expired.until).toISOString().slice(11, 16)} UTC.` : '';
+      const lapsed = caps.expired ? ` Devon's approval for ${caps.expired.ceiling} ended at ${utcAt(caps.expired.until)}.` : '';
       const ask = caps.cap >= Math.max(...APPROVAL_CEILINGS) ? ''
         : caller.parent ? ' Only the top manager can ask Devon for more (request_more_workers): ask your manager if this team really needs more.'
         : ` For heavy use you may ask Devon for ${APPROVAL_CEILINGS.join(' or ')} with request_more_workers {want, why}.`;
@@ -1851,7 +1854,7 @@ export class Team {
       throw new Error(`the worker did not start: ${e.message}`);
     }
     if (!caller.proxyOf) this.o.emit(caller.sid, { k: 'note', text: `Started ${cleanup ? 'cleanup worker' : role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
-    if (active.length + 1 > caps.soft) warnings.push(`${active.length + 1} workers are now active, above the normal ${caps.soft} (cap ${caps.cap}${caps.approval ? `, Devon's approval until ${new Date(caps.approval.until).toISOString().slice(11, 16)} UTC` : ''}): fine while the work really runs in parallel`);
+    if (active.length + 1 > caps.soft) warnings.push(`${active.length + 1} workers are now active, above the normal ${caps.soft} (cap ${caps.cap}${caps.approval ? `, Devon's approval until ${utcAt(caps.approval.until)}` : ''}): fine while the work really runs in parallel`);
     return { id, sid, ...(cleanup ? { purpose: 'cleanup', cwd } : {}), branch, worktree, base, scope, model, budget, account: n.account, account_reason: n.accountReason, warnings };
   }
 
@@ -2317,7 +2320,7 @@ export class Team {
           return updates({
             self: `context ${me.ctx ? kTok(me.ctx) : '?'}, ${me.compactions ?? 0} compaction(s), ${Math.round((me.usage.units ?? 0) / 1000)}K units${age ? `, session ${age} old` : ''}`,
             accounts: accountLines(this.o.accountUsage?.() ?? null, this.now()),
-            caps: `${caps.active} of ${caps.max_active} active (normal ${caps.soft}, yours to use ${caps.self_max}${caps.approved ? `, Devon approved ${caps.approved.ceiling} until ${caps.approved.until.slice(11, 16)} UTC` : ''}), depth cap ${caps.max_depth}`,
+            caps: `${caps.active} of ${caps.max_active} active (normal ${caps.soft}, yours to use ${caps.self_max}${caps.approved ? `, Devon approved ${caps.approved.ceiling} until ${utcAt(Date.parse(caps.approved.until))}` : ''}), depth cap ${caps.max_depth}`,
             workers: shown.map((w) => this.brief(w, n.sid)),
             ...(hidden.length ? { hidden: `${hidden.length} finished/stopped not shown (all:true)${unmerged.length ? `; done, not merged: ${unmerged.slice(0, 5).map((w) => `${w.sid.slice(0, 8)} "${clipText(w.title, 40)}"`).join(', ')}${unmerged.length > 5 ? ` +${unmerged.length - 5}` : ''}` : ''}` } : {}),
           });
@@ -2403,7 +2406,7 @@ export class Team {
           return 'Sent to Devon\'s phone, with a Needs-you card that stays until he opens this chat.';
         }),
       ));
-      tools.push(sdk.tool('request_more_workers', `Ask Devon to let this project run more than your own cap (normally 8) active workers, for heavy use only. It raises a card on his phone (Approve 10 / Approve 12 / Deny) and WAITS for his answer. If he approves, the cap is that number for ${APPROVAL_MS / 3_600_000} hours, then reverts by itself; call again to renew. You are told the result.`,
+      tools.push(sdk.tool('request_more_workers', `Ask Devon to let this project run more than your own cap (normally 10) active workers, for heavy use only. It raises a card on his phone (Approve ${APPROVAL_CEILINGS.join(' or ')}, for ${APPROVAL_HOURS.join(' or ')} hours, or Deny) and WAITS for his answer. If he approves, the cap is the number he picks for the time he picks, then reverts by itself; call again to renew. You are told the result.`,
         {
           want: z.number().describe(`How many active workers you need at once: ${APPROVAL_CEILINGS.join(' or ')}`),
           why: z.string().describe('Why this project needs that many in parallel, in a sentence or two (Devon reads it)'),
@@ -2429,8 +2432,8 @@ export class Team {
   /**
    * request_more_workers (top manager only; a sub-manager or worker never has
    * the tool): ask Devon, on the manager's OWN stream, for a temporary cap of
-   * 10 or 12. The ask is an AskUserQuestion, so casa shows it as a Needs-you
-   * card with his three choices; only his answer through casa's answer route
+   * 15 or 20, for 4 or 24 hours. The ask is an AskUserQuestion, so casa shows
+   * it as a Needs-you card with one button per choice, and Deny; only his answer through casa's answer route
    * reaches it (session.answer). Approval sets the project's approval through
    * the runner's live limits store (o.approveWorkers).
    */
@@ -2444,23 +2447,24 @@ export class Team {
     if (c.free >= want) return { approved: false, cap: c.cap, note: `the cap is already ${c.free} without asking; no approval needed` };
     const s = this.o.live(n.sid);
     if (!s) throw new Error('the manager session is not live to ask Devon');
-    const question = `${n.project}: let this manager run up to ${want} workers at once for the next ${APPROVAL_MS / 3_600_000} hours? (normally ${c.soft}, ${c.free} without asking${c.approval ? `; ${c.approval.ceiling} approved until ${new Date(c.approval.until).toISOString().slice(11, 16)} UTC` : ''}) Why: ${clipText(reason, 600)}`;
+    const question = `${n.project}: let this manager run up to ${want} workers at once for a while? (${c.soft < c.free ? `normally ${c.soft}, ` : ''}${c.free} without asking${c.approval ? `; ${c.approval.ceiling} approved until ${utcAt(c.approval.until)}` : ''}) Why: ${clipText(reason, 600)}`;
+    const choices = APPROVAL_CEILINGS.flatMap((k) => APPROVAL_HOURS.map((hours) => ({ ceiling: k, hours, label: `Approve ${k} for ${hours} h` })));
     const opts = [
-      ...APPROVAL_CEILINGS.map((k) => ({ label: `Approve ${k}`, description: `Up to ${k} active workers in ${n.project} for ${APPROVAL_MS / 3_600_000} hours, then back to ${c.free}` })),
+      ...choices.map((x) => ({ label: x.label, description: `Up to ${x.ceiling} active workers in ${n.project} for ${x.hours} hours, then back to ${c.free}` })),
       { label: 'Deny', description: `Stay at ${c.free}` },
     ];
     const r = await s.canUseTool('AskUserQuestion', { questions: [{ question, header: 'More workers', multiSelect: false, options: opts }] }, { title: 'More workers?', signal });
     const picked = r?.behavior === 'allow' ? String(Object.values(r.updatedInput?.answers ?? {})[0] ?? '') : '';
-    const m = /^Approve (\d+)$/.exec(picked.trim());
-    const ceiling = m ? Number(m[1]) : null;
-    if (!ceiling || !APPROVAL_CEILINGS.includes(ceiling)) {
+    const choice = choices.find((x) => x.label === picked.trim());
+    if (!choice) {
       const msg = r?.behavior === 'allow' ? (picked && picked !== 'Deny' ? `: "${clipText(picked, 200)}"` : '') : (r?.message ? `: ${clipText(r.message, 300)}` : '');
       return { approved: false, cap: c.cap, note: `Devon did not approve more workers${msg}. Stay within ${c.cap}.` };
     }
-    const a = this.o.approveWorkers(n.project, ceiling, reason);
+    const { ceiling, hours } = choice;
+    const a = this.o.approveWorkers(n.project, ceiling, reason, hours);
     const until = new Date(a.until).toISOString();
     this.log(`team ${n.sid.slice(0, 8)}: Devon approved ${ceiling} workers for ${n.project} until ${until}`);
-    return { approved: true, cap: ceiling, until, note: `Devon approved up to ${ceiling} active workers for ${n.project} until ${until.slice(11, 16)} UTC; it reverts to ${c.free} by itself after that (ask again to renew).` };
+    return { approved: true, cap: ceiling, until, note: `Devon approved up to ${ceiling} active workers for ${n.project} until ${utcAt(a.until)}; it reverts to ${c.free} by itself after that (ask again to renew).` };
   }
 
   // ------------------------------------------------- workers elsewhere ---

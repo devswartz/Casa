@@ -65,12 +65,12 @@ manager's own session (idle sessions close; it resumes on the next message).
 Offline/asleep runners update when they return. Disk: below the gate (20 GB) only `start_worker {"purpose":"cleanup"}` starts (no worktree/branch, unmergeable, down to 2 GB); the janitor reaps clean merged worktrees hourly, never dirty/unmerged ones; Devon is pushed once per trip at ~30 GB and at the gate (runner README "Disk hygiene"). Live team limits per project:
 `PATCH /api/v1/claude/runners/<r>/projects/<p>/limits {"selfMax":8}` (null
 drops a value; kept in `project-limits.json`, never config.jsonc). Worker cap
-is TIERED (2026-12-15): `maxWorkers` 6 is the soft cap (normal size, not
-enforced), `selfMax` 8 is what a manager uses unasked; above 8 the top manager
-calls `request_more_workers {want:10|12, why}`, which asks Devon on his phone
-(Approve 10 / Approve 12 / Deny) and, if approved, raises that project's cap
-for 4 h, then it reverts by itself. Only Devon's answer sets it; agents' PATCH
-above 8 is refused (403 needs_devon); `{"approved":null}` ends one early
+is TIERED (2026-12-22): the standard is 10 (`maxWorkers` 10 normal size, not
+enforced; `selfMax` 10 what a manager uses unasked); above 10 the top manager
+calls `request_more_workers {want:15|20, why}`, which asks Devon on his phone
+(Approve 15 or 20, for 4 h or 24 h, or Deny) and, if approved, raises that
+project's cap for that long, then it reverts by itself. 20 is the most. Only
+Devon's answer sets it; agents' PATCH above 10 is refused (403 needs_devon); `{"approved":null}` ends one early
 (runner README "Tiered worker cap"). A runner's
 dependencies live in `runner/.deps/<lockhash>-<id>/`; `runner/node_modules` is
 a junction/symlink to the current one (`node src/deps.mjs ensure|repair|check`;

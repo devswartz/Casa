@@ -13,7 +13,7 @@ import { resumeClock } from './team-view.js?v=126';
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep', degraded: 'Degraded: memory pressure' };
 const MAX_PROJECTS = 8;
 /**
- * A project's chip note: Devon's temporary approval ("12 workers until 14:31"),
+ * A project's chip note: Devon's temporary approval ("15 workers until 14:31"),
  * else its live worker cap ("8 workers") when it differs from the runner's; null when neither.
  */
 const capOf = (r, name, now = Date.now()) => {

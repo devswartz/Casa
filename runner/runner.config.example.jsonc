@@ -98,10 +98,10 @@
   // project), team state in "teamStateFile" (default: team-state.json here).
   // Auto-resume after a usage limit: at most "autoResumeCap" (default 3) per
   // session per 24 h; its state in "resumeStateFile" (default: resume-state.json here).
-  // "teamLimits": { "maxDepth": 2, "maxWorkers": 6, "budgetMinutes": 90, "budgetUnits": 4000000 }
+  // "teamLimits": { "maxDepth": 2, "maxWorkers": 10, "selfMax": 10, "budgetMinutes": 240, "budgetUnits": 12000000 }
   // A project entry may carry its own "teamLimits" (same keys, any subset) for
   // teams led from that project, e.g.
-  //   { "name": "Notivelo", "path": "C:\\work\\notivelo", "teamLimits": { "maxWorkers": 8 } }
+  //   { "name": "Notivelo", "path": "C:\\work\\notivelo", "teamLimits": { "selfMax": 6 } }
   // Limits set LIVE from casa (PATCH /api/v1/claude/runners/<r>/projects/<p>/limits)
   // override these and live in "projectLimitsFile" (default: project-limits.json here), never in this file.
   // Disk hygiene (README "Disk hygiene"): finished workers' worktrees are

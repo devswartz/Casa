@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Runner, fromDevon, gitEnv } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
-import { loadLimits, workerCaps } from '../src/projects.mjs';
+import { loadLimits, mergeLimits, workerCaps } from '../src/projects.mjs';
 import {
   MANAGER_BUILTINS, Team, UPDATE_GAP_MS, accountLines, capList, capText, collapseHints, WAKE_DEBOUNCE_MS, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
 } from '../src/team.mjs';
@@ -2324,7 +2324,7 @@ test('list_workers is compact by default: active or unread workers as one line e
   assert.equal(c.error, null, c.error);
   assert.equal(typeof c.data.self, 'string');
   assert.match(c.data.self, /^context .*compaction/);
-  assert.match(c.data.caps, /^1 of 8 active/);
+  assert.match(c.data.caps, /^1 of 10 active/);
   assert.equal(c.data.workers.length, 1);
   assert.match(c.data.workers[0], new RegExp(`^${live.data.id.slice(0, 8)} working .*"the long one"`));
   assert.match(c.data.hidden, /^1 finished\/stopped not shown \(all:true\); done, not merged: /);
@@ -2412,24 +2412,26 @@ test('normScope: the strict form (no notes) still refuses what start_worker now 
 
 // ------------------------------------------------- tiered worker cap ---
 
-test('tiered cap: 6 is the normal size, a manager may go to 8 unasked (told past 6), the 9th is refused with how to ask Devon', async () => {
+test('tiered cap: a manager may run 10 unasked, sub-workers counted, the 11th is refused with how to ask Devon', async () => {
   const h = setup();
   await h.startManager();
   const prompt = h.optsOf(MGR).systemPrompt.append;
-  assert.match(prompt, /6 active at once is the normal size of a team\. You may go up to 8 on your own judgement/);
-  assert.match(prompt, /More than 8 is for heavy use only and needs Devon's approval: call request_more_workers \{want: 10 or 12, why\}/);
-  assert.match(prompt, /for 4 hours, then it reverts by itself/);
-  for (let i = 1; i <= 8; i++) {
+  assert.match(prompt, /up to 10 active at once in this team, on your own judgement .*no need to ask\./);
+  assert.match(prompt, /More than 10 is for heavy use only and needs Devon's approval: call request_more_workers \{want: 15 or 20, why\}/);
+  assert.match(prompt, /how long it lasts \(4 or 24 hours\) for this project, then it reverts by itself/);
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead part two', role: 'manager', scope: { paths: ['two'] } });
+  assert.equal(sub.error, null, sub.error);
+  assert.equal((await h.call(sub.data.sid, 'start_worker', { task: 'hang', scope: { paths: ['two/a'] } })).error, null);
+  for (let i = 3; i <= 10; i++) {
     const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: [`w${i}`] } });
     assert.equal(w.error, null, w.error);
-    const above = w.data.warnings.some((x) => /workers are now active, above the normal 6 \(cap 8\)/.test(x));
-    assert.equal(above, i > 6, `worker ${i}: told only past the soft cap`);
+    assert.ok(!w.data.warnings.some((x) => /above the normal/.test(x)), `worker ${i}: 10 is the normal size`);
   }
-  const ninth = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['w9'] } });
-  assert.match(ninth.error, /concurrency cap: 8 workers are already active in this team \(cap 8\)/);
-  assert.match(ninth.error, /ask Devon for 10 or 12 with request_more_workers/);
+  const over = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['w11'] } });
+  assert.match(over.error, /concurrency cap: 10 workers are already active in this team \(cap 10\)/);
+  assert.match(over.error, /ask Devon for 15 or 20 with request_more_workers/);
   const caps = (await h.call(MGR, 'list_workers', { detail: true })).data.caps;
-  assert.deepEqual(caps, { max_active: 8, soft: 6, self_max: 8, active: 8, max_depth: 2 });
+  assert.deepEqual(caps, { max_active: 10, soft: 10, self_max: 10, active: 10, max_depth: 2 });
   for (const s of h.r.sessions.values()) s.close();
 });
 
@@ -2446,83 +2448,95 @@ test('tiered cap: only the top manager has request_more_workers; a sub-manager i
   const refused = await h.call(sub.data.sid, 'start_worker', { task: 'hang', scope: { paths: ['two/b'] } });
   assert.match(refused.error, /\(cap 2\).*Only the top manager can ask Devon for more \(request_more_workers\)/);
   // The method itself refuses a non-top caller too.
-  await assert.rejects(h.team().requestMoreWorkers(h.team().get(sub.data.sid), 10, 'x'), /only the top manager/);
+  await assert.rejects(h.team().requestMoreWorkers(h.team().get(sub.data.sid), 15, 'x'), /only the top manager/);
   // A worker's own tools never include it.
   const wk = h.team().subtree(MGR).find((n) => n.role === 'worker');
   assert.ok(!h.optsOf(wk.sid).allowedTools?.includes('mcp__casa__request_more_workers'));
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('request_more_workers: Devon\'s Approve 10 sets a 4 h ceiling in the live limits file and tells casa; it lapses by itself; Deny changes nothing', async () => {
+test('request_more_workers: Devon\'s approval sets the ceiling for the time he picks (4 or 24 h) in the live limits file and tells casa; it lapses by itself; Deny changes nothing', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'casa-limits-'));
   const file = join(dir, 'project-limits.json');
-  const h = setup({ limits: { maxWorkers: 1, selfMax: 8 }, extraConfig: { projectLimitsFile: file }, features: ['scan1', 'team1', 'limits1'] });
+  const h = setup({ limits: { maxWorkers: 1, selfMax: 10 }, extraConfig: { projectLimitsFile: file }, features: ['scan1', 'team1', 'limits1'] });
   await h.startManager();
   // Asking with nothing to approve, or a bad number, never reaches Devon.
-  assert.match((await h.call(MGR, 'request_more_workers', { want: 11, why: 'x' })).error, /want must be 10 or 12/);
-  assert.match((await h.call(MGR, 'request_more_workers', { want: 10, why: ' ' })).error, /why is required/);
+  for (const want of [10, 12, 16, 30]) assert.match((await h.call(MGR, 'request_more_workers', { want, why: 'x' })).error, /want must be 15 or 20/);
+  assert.match((await h.call(MGR, 'request_more_workers', { want: 15, why: ' ' })).error, /why is required/);
   assert.equal(h.events(MGR, 'ask').length, 0);
 
   // Deny: told so, nothing stored.
-  let p = h.call(MGR, 'request_more_workers', { want: 10, why: 'ten independent ports' });
+  let p = h.call(MGR, 'request_more_workers', { want: 15, why: 'ten independent ports' });
   await until(() => h.events(MGR, 'ask').length === 1, 4000, 'the Needs-you card');
   let ask = h.events(MGR, 'ask')[0];
   assert.equal(ask.tool, 'AskUserQuestion');
   const q = ask.input.questions[0];
-  assert.match(q.question, /^proj: let this manager run up to 10 workers at once for the next 4 hours\? \(normally 1, 8 without asking\) Why: ten independent ports$/);
-  assert.deepEqual(q.options.map((o) => o.label), ['Approve 10', 'Approve 12', 'Deny']);
+  assert.match(q.question, /^proj: let this manager run up to 15 workers at once for a while\? \(normally 1, 10 without asking\) Why: ten independent ports$/);
+  assert.deepEqual(q.options.map((o) => o.label), ['Approve 15 for 4 h', 'Approve 15 for 24 h', 'Approve 20 for 4 h', 'Approve 20 for 24 h', 'Deny']);
   await h.req('answer', { sid: MGR, rid: ask.rid, answer: { behavior: 'allow', answers: { [q.question]: 'Deny' } } });
   let res = await p;
   assert.equal(res.error, null, res.error);
   assert.equal(res.data.approved, false);
-  assert.match(res.data.note, /Devon did not approve more workers\. Stay within 8/);
+  assert.match(res.data.note, /Devon did not approve more workers\. Stay within 10/);
   assert.equal(existsSync(file), false, 'a denial writes nothing');
 
-  // Approve 12 (Devon may give more than asked).
+  // Approve 20 for 24 h (Devon may give more than asked).
   const t0 = Date.now();
-  p = h.call(MGR, 'request_more_workers', { want: 10, why: 'ten independent ports' });
+  p = h.call(MGR, 'request_more_workers', { want: 15, why: 'ten independent ports' });
   await until(() => h.events(MGR, 'ask').length === 2, 4000, 'the second card');
   ask = h.events(MGR, 'ask')[1];
-  await h.req('answer', { sid: MGR, rid: ask.rid, answer: { behavior: 'allow', answers: { [ask.input.questions[0].question]: 'Approve 12' } } });
+  await h.req('answer', { sid: MGR, rid: ask.rid, answer: { behavior: 'allow', answers: { [ask.input.questions[0].question]: 'Approve 20 for 24 h' } } });
   res = await p;
   assert.equal(res.data.approved, true);
-  assert.equal(res.data.cap, 12);
-  assert.match(res.data.note, /Devon approved up to 12 active workers for proj until \d\d:\d\d UTC; it reverts to 8 by itself/);
+  assert.equal(res.data.cap, 20);
+  assert.match(res.data.note, /Devon approved up to 20 active workers for proj until \d{4}-\d\d-\d\d \d\d:\d\d UTC; it reverts to 10 by itself/);
   const stored = JSON.parse(readFileSync(file, 'utf8')).proj.approved;
-  assert.equal(stored.ceiling, 12);
-  assert.ok(stored.until >= t0 + 4 * 3_600_000 && stored.until <= Date.now() + 4 * 3_600_000);
+  assert.equal(stored.ceiling, 20);
+  assert.ok(stored.until >= t0 + 24 * 3_600_000 && stored.until <= Date.now() + 24 * 3_600_000);
   assert.equal(stored.why, 'ten independent ports');
+  assert.throws(() => h.r.setApproval('proj', 20, 'x', 48), /hours must be one of 4, 24/);
+  assert.throws(() => h.r.setApproval('proj', 30, 'x', 4), /ceiling must be one of 15, 20/);
   const frame = [...h.link.sent].reverse().find((f) => f.type === 'project_limits');
-  assert.equal(frame.project_limits[0].approved.ceiling, 12);
+  assert.equal(frame.project_limits[0].approved.ceiling, 20);
   assert.equal(h.r.hello().project_limits[0].approved.until, stored.until);
   const caps = (await h.call(MGR, 'list_workers', { detail: true })).data.caps;
-  assert.equal(caps.max_active, 12);
-  assert.equal(caps.approved.ceiling, 12);
-  assert.match((await h.call(MGR, 'list_workers')).data.caps, /0 of 12 active \(normal 1, yours to use 8, Devon approved 12 until \d\d:\d\d UTC\)/);
+  assert.equal(caps.max_active, 20);
+  assert.equal(caps.approved.ceiling, 20);
+  assert.match((await h.call(MGR, 'list_workers')).data.caps, /0 of 20 active \(normal 1, yours to use 10, Devon approved 20 until \d{4}-\d\d-\d\d \d\d:\d\d UTC\)/);
 
   // Kept across a restart.
-  const h2 = setup({ limits: { maxWorkers: 1, selfMax: 8 }, extraConfig: { projectLimitsFile: file } });
-  assert.equal(h2.r.projectLimitsList()[0].approved.ceiling, 12);
+  const h2 = setup({ limits: { maxWorkers: 1, selfMax: 10 }, extraConfig: { projectLimitsFile: file } });
+  assert.equal(h2.r.projectLimitsList()[0].approved.ceiling, 20);
   assert.deepEqual(h2.r.projectLimitsList()[0].live, {}, 'the approval is not a number limit');
 
-  // It lapses by itself: back to 8, and the refusal says when it ended.
+  // It lapses by itself: back to 10, and the refusal says when it ended.
   h.r.liveLimits.proj.approved.until = Date.now() - 1000;
   assert.equal(h.r.projectLimitsList()[0].approved, null);
-  h.team().activeInTree = () => Array.from({ length: 8 }, (_, i) => ({ sid: `x${i}0000000`, title: 'busy', state: 'working' }));
+  h.team().activeInTree = () => Array.from({ length: 10 }, (_, i) => ({ sid: `x${i}0000000`, title: 'busy', state: 'working' }));
   const after = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['z'] } });
-  assert.match(after.error, /\(cap 8\).*Devon's approval for 12 ended at \d\d:\d\d UTC/);
+  assert.match(after.error, /\(cap 10\).*Devon's approval for 20 ended at \d{4}-\d\d-\d\d \d\d:\d\d UTC/);
+
+  // The shorter choice is 4 h.
+  p = h.call(MGR, 'request_more_workers', { want: 15, why: 'again' });
+  await until(() => h.events(MGR, 'ask').length === 3, 4000, 'the third card');
+  ask = h.events(MGR, 'ask')[2];
+  const t1 = Date.now();
+  await h.req('answer', { sid: MGR, rid: ask.rid, answer: { behavior: 'allow', answers: { [ask.input.questions[0].question]: 'Approve 15 for 4 h' } } });
+  assert.equal((await p).data.cap, 15);
+  const short = JSON.parse(readFileSync(file, 'utf8')).proj.approved;
+  assert.ok(short.ceiling === 15 && short.until >= t1 + 4 * 3_600_000 && short.until <= Date.now() + 4 * 3_600_000);
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('request_more_workers: an approved ceiling lets start_worker past 8 up to it, never further', async () => {
+test('request_more_workers: an approved ceiling lets start_worker past 10 up to it, never further', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'casa-limits-'));
   const file = join(dir, 'project-limits.json');
-  writeFileSync(file, JSON.stringify({ proj: { approved: { ceiling: 10, until: Date.now() + 3_600_000 } } }));
+  writeFileSync(file, JSON.stringify({ proj: { approved: { ceiling: 15, until: Date.now() + 3_600_000 } } }));
   const h = setup({ extraConfig: { projectLimitsFile: file } });
   await h.startManager();
-  assert.match(h.optsOf(MGR).systemPrompt.append, /Devon has approved up to 10 until \d\d:\d\d UTC\./);
-  for (let i = 1; i <= 10; i++) assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: [`w${i}`] } })).error, null, `worker ${i}`);
-  assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['w11'] } })).error, /\(cap 10\)/);
+  assert.match(h.optsOf(MGR).systemPrompt.append, /Devon has approved up to 15 until \d{4}-\d\d-\d\d \d\d:\d\d UTC\./);
+  for (let i = 1; i <= 15; i++) assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: [`w${i}`] } })).error, null, `worker ${i}`);
+  assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['w16'] } })).error, /\(cap 15\)/);
   for (const s of h.r.sessions.values()) s.close();
 });
 
@@ -2540,9 +2554,28 @@ test('live limits: an approval is never SET by a limits change (only by Devon\'s
   const d = await h.req('project_limits', { name: 'proj', limits: { approved: null } });
   assert.equal(d.data.limits.approved, null);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).proj.approved, undefined);
+  // One stored before 2026-12-22 (10 or 12, lapsed or not) still loads: the project's other limits must not be lost.
+  writeFileSync(file, JSON.stringify({ proj: { selfMax: 4, approved: { ceiling: 12, until: 1 } } }));
+  assert.equal(loadLimits(file).proj.selfMax, 4);
   // A stored approval with a ceiling Devon was never offered is a broken file.
-  writeFileSync(file, JSON.stringify({ proj: { approved: { ceiling: 20, until: 1 } } }));
-  assert.throws(() => loadLimits(file), /project proj: approved\.ceiling must be one of 10, 12; fix or delete it/);
+  writeFileSync(file, JSON.stringify({ proj: { approved: { ceiling: 30, until: 1 } } }));
+  assert.throws(() => loadLimits(file), /project proj: approved\.ceiling must be one of 10, 12, 15, 20; fix or delete it/);
+});
+
+test('mergeLimits: an explicit selfMax holds against a larger default maxWorkers; an explicit maxWorkers still wins', async () => {
+  const base = { maxWorkers: 10, selfMax: 10, maxDepth: 2 };
+  assert.equal(workerCaps(mergeLimits(base, { selfMax: 8 }), 0).cap, 8);
+  assert.equal(workerCaps(mergeLimits(base, { selfMax: 8, maxWorkers: 12 }), 0).cap, 12);
+  assert.equal(workerCaps(mergeLimits(base, { maxWorkers: 6 }), 0).cap, 10, 'maxWorkers alone is only the soft cap');
+  assert.deepEqual(mergeLimits(base, { selfMax: 14 }), { ...base, selfMax: 14 });
+  assert.deepEqual(mergeLimits(base, null), base);
+  // Through start_worker and the list casa shows.
+  const h = setup({ projectLimits: { selfMax: 2 } });
+  await h.startManager();
+  assert.deepEqual([h.r.projectLimitsList()[0].effective.maxWorkers, h.r.projectLimitsList()[0].effective.selfMax], [2, 2]);
+  for (const x of ['a', 'b']) assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: [x] } })).error, null);
+  assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['c'] } })).error, /\(cap 2\)/);
+  for (const s of h.r.sessions.values()) s.close();
 });
 
 test('workerCaps: soft, free (larger of selfMax and an older maxWorkers), approval only while unexpired', () => {

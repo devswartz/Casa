@@ -242,23 +242,23 @@ test('page: the project defaults carry the machine\'s team limits form (live val
 
 // ------------------------------------------------------ tiered worker cap ---
 
-test('tiered cap: selfMax is a limit; an approval is only ever dropped by a limits change; an AGENT may not raise a cap above 8 (403 needs_devon), Devon may', async () => {
+test('tiered cap: selfMax is a limit; an approval is only ever dropped by a limits change; an AGENT may not raise a cap above 10 (403 needs_devon), Devon may', async () => {
   assert.equal(limitsProblem({ selfMax: 8, maxWorkers: 6 }), null);
   assert.equal(limitsProblem({ approved: null }), null);
   assert.match(limitsProblem({ approved: { ceiling: 12, until: 1 } }), /approved is set only by Devon approving a manager's request_more_workers/);
   assert.match(limitsProblem({ selfMax: 51 }), /between 1 and 50/);
-  assert.equal(agentLimitsProblem({ maxWorkers: 8, selfMax: 8 }), null);
-  assert.match(agentLimitsProblem({ selfMax: 9 }), /an agent may not set selfMax above 8; .*request_more_workers/);
+  assert.equal(agentLimitsProblem({ maxWorkers: 10, selfMax: 10 }), null);
+  assert.match(agentLimitsProblem({ selfMax: 11 }), /an agent may not set selfMax above 10; .*request_more_workers/);
   const h = await setup();
   const r = await fakeRunner(h.url, { onReq: (f) => (f.op === 'project_limits' ? { project: 'Notivelo', limits: LIM[0], project_limits: LIM } : { ok: true }) });
   const url = '/api/v1/claude/runners/workpc/projects/Notivelo/limits';
-  for (const b of [{ maxWorkers: 12, from: 'agent', as: 'casa-manager' }, { selfMax: 10, as: 'casa-manager' }]) {
+  for (const b of [{ maxWorkers: 12, from: 'agent', as: 'casa-manager' }, { selfMax: 11, as: 'casa-manager' }]) {
     const x = await h.inject('PATCH', url, b);
     assert.equal(x.statusCode, 403, JSON.stringify(b));
     assert.equal(x.json().error, 'needs_devon');
   }
   assert.equal(r.reqs.length, 0, 'nothing reached the runner');
-  assert.equal((await h.inject('PATCH', url, { selfMax: 8, from: 'agent', as: 'casa-manager' })).statusCode, 200, 'up to 8 is the manager\'s own call');
+  assert.equal((await h.inject('PATCH', url, { selfMax: 10, from: 'agent', as: 'casa-manager' })).statusCode, 200, 'up to 10 is the manager\'s own call');
   assert.equal((await h.inject('PATCH', url, { maxWorkers: 12 })).statusCode, 200, 'Devon\'s own change from the page');
   assert.equal((await h.inject('PATCH', url, { approved: null, from: 'agent' })).statusCode, 200, 'ending an approval early is fine');
   assert.deepEqual(r.reqs.at(-1).args.limits, { approved: null });
@@ -268,17 +268,18 @@ test('tiered cap: selfMax is a limit; an approval is only ever dropped by a limi
 test('tiered cap: the runner\'s approval rides the limits list, typed; the limits panel and the machine chip show it with its expiry', () => {
   const now = Date.UTC(2026, 11, 15, 12, 0);
   const until = now + 4 * 3_600_000;
-  const [l] = checkLimitsList([{ name: 'casa', config: {}, live: {}, effective: { maxWorkers: 6, selfMax: 8 }, approved: { ceiling: 12, until, at: now, why: 'x' } }]);
-  assert.deepEqual(l.approved, { ceiling: 12, until, at: now });
-  assert.equal(l.effective.selfMax, 8);
-  assert.equal(checkLimitsList([{ name: 'casa', approved: { ceiling: 20, until } }])[0].approved, null, 'a ceiling Devon is never offered is not shown');
+  const [l] = checkLimitsList([{ name: 'casa', config: {}, live: {}, effective: { maxWorkers: 10, selfMax: 10 }, approved: { ceiling: 15, until, at: now, why: 'x' } }]);
+  assert.deepEqual(l.approved, { ceiling: 15, until, at: now });
+  assert.equal(l.effective.selfMax, 10);
+  assert.equal(checkLimitsList([{ name: 'casa', approved: { ceiling: 12, until } }])[0].approved.ceiling, 12, 'a runner not updated yet still reports 12');
+  assert.equal(checkLimitsList([{ name: 'casa', approved: { ceiling: 30, until } }])[0].approved, null, 'a ceiling Devon is never offered is not shown');
   assert.equal(checkLimitsList([{ name: 'casa' }])[0].approved, null);
   const clock = new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-  assert.equal(approvalWords(l, now), `Up to 12 workers until ${clock} (Devon approved)`);
+  assert.equal(approvalWords(l, now), `Up to 15 workers until ${clock} (Devon approved)`);
   assert.equal(approvalWords(l, until), '', 'lapsed: shown no more');
   const html = limitsHtml({ runner: 'ct105', project: 'casa' }, l, null, now);
-  assert.match(html, new RegExp(`<b>Up to 12 workers until ${clock} \\(Devon approved\\)</b>`));
-  assert.match(html, /<span>Workers without asking<\/span><input name="selfMax" inputmode="numeric" value="" placeholder="8"/);
+  assert.match(html, new RegExp(`<b>Up to 15 workers until ${clock} \\(Devon approved\\)</b>`));
+  assert.match(html, /<span>Workers without asking<\/span><input name="selfMax" inputmode="numeric" value="" placeholder="10"/);
   assert.match(html, /<span>Workers normally<\/span><input name="maxWorkers"/);
   assert.doesNotMatch(limitsHtml({ runner: 'ct105', project: 'casa' }, l, null, until + 1), /Devon approved/);
   const base = { id: 'workpc', online: true, machine: 'Work PC', accounts: [{ name: 'work' }], projects: [{ name: 'Notivelo', path: 'C:/n' }], features: ['update1'], code: { commit: C }, code_status: { state: 'current' } };

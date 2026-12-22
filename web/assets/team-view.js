@@ -114,7 +114,7 @@ const LIMIT_FIELDS = [['maxWorkers', 'Workers normally'], ['selfMax', 'Workers w
 /**
  * Devon's temporary approval for more workers (the manager's
  * request_more_workers, src/claude.ts WorkerApproval) in a few words, '' when
- * none or lapsed: "Up to 12 workers until 14:31 (Devon approved)".
+ * none or lapsed: "Up to 15 workers until 14:31 (Devon approved)".
  */
 export function approvalWords(lim, now = Date.now()) {
   const a = lim?.approved;
@@ -132,7 +132,7 @@ export function limitsHtml(d, lim, saved = null, now = Date.now()) {
   if (!lim) return '';
   const approved = approvalWords(lim, now);
   return `<form data-form="tlimits" data-runner="${esc(d.runner)}" data-project="${esc(d.project)}">
-      <p class="cline">Team limits on this machine. Blank uses the runner's setting (shown faded). Applies to the next worker, no restart. A manager may go from "normally" up to "without asking" on its own; more needs your approval (temporary, 4 h).</p>
+      <p class="cline">Team limits on this machine. Blank uses the runner's setting (shown faded). Applies to the next worker, no restart. A manager may go from "normally" up to "without asking" on its own; more needs your approval (15 or 20, for up to 24 h).</p>
       ${approved ? `<p class="cline warn"><b>${esc(approved)}</b></p>` : ''}
       <div class="ctiers">${LIMIT_FIELDS.map(([k, l]) => {
         const live = lim.live?.[k];

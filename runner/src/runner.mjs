@@ -14,7 +14,7 @@ import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
-import { APPROVAL_CEILINGS, APPROVAL_MS, addProject, applyLimits, checkLimits, checkProject, loadLimits, saveLimits } from './projects.mjs';
+import { APPROVAL_CEILINGS, APPROVAL_HOURS, addProject, applyLimits, checkLimits, checkProject, loadLimits, mergeLimits, saveLimits } from './projects.mjs';
 import { listDirs, makeDir } from './browse.mjs';
 import { ACTIVE, DEFAULT_MANAGER_MODEL, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
 import { Worktrees, slug as wtSlug } from './worktree.mjs';
@@ -575,7 +575,7 @@ export class Runner {
       // The config's per-project teamLimits, then the live ones (op project_limits): read at every start_worker.
       projectLimits: (name) => ({ ...(this.c.projectLimits?.[name] ?? {}), ...(this.liveLimits[name] ?? {}) }),
       // request_more_workers: Devon's answer sets a temporary higher cap (setApproval).
-      approveWorkers: (project, ceiling, why) => this.setApproval(project, ceiling, why),
+      approveWorkers: (project, ceiling, why, hours) => this.setApproval(project, ceiling, why, hours),
       draining: () => (this.drainState ? DRAINING_ERROR : null),
       // Disk hygiene (src/hygiene.mjs): a finished/stopped worker's worktree, and the guard before a new worker.
       release: (n, { cleanup } = {}) => this.releaseNode(n, cleanup),
@@ -2030,33 +2030,34 @@ export class Runner {
   // ------------------------------------------- live team limits (limits1) ---
   /** Every project's team limits: from config.jsonc, the live ones, and the result start_worker uses. */
   projectLimitsList() {
-    const base = { ...TEAM_DEFAULTS, ...(this.c.teamLimits ?? {}) };
+    const base = mergeLimits(TEAM_DEFAULTS, this.c.teamLimits);
     const now = (this.o.now ?? Date.now)();
     return this.c.projects.map((p) => {
       const config = this.c.projectLimits?.[p.name] ?? {};
       const { approved, ...live } = this.liveLimits[p.name] ?? {};
       // Devon's temporary approval (request_more_workers): shown only while it holds.
       const a = approved && approved.until > now ? { ceiling: approved.ceiling, until: approved.until, at: approved.at ?? null } : null;
-      return { name: p.name, config, live, effective: { ...base, ...config, ...live }, approved: a };
+      return { name: p.name, config, live, effective: mergeLimits(base, { ...config, ...live }), approved: a };
     });
   }
 
   /**
    * Devon approved a manager's request_more_workers (his answer on the phone,
    * through the session's own ask: no agent has another path here): `project`
-   * may run up to `ceiling` (10 or 12) active workers for APPROVAL_MS. Stored
+   * may run up to `ceiling` (15 or 20) active workers for `hours` (4 or 24). Stored
    * with the project's live limits (an approval outlives a restart), told to
    * casa like any limits change. Asking again renews it.
    */
-  setApproval(project, ceiling, why = '') {
+  setApproval(project, ceiling, why = '', hours = APPROVAL_HOURS[0]) {
     const file = this.c.projectLimitsFile;
     if (!file) throw new Error('this runner has no live limits file (config "projectLimitsFile"), so an approval cannot be kept');
     if (this.limitsError) throw new Error(`the live limits file is broken, so nothing was changed: ${this.limitsError}`);
     if (!APPROVAL_CEILINGS.includes(ceiling)) throw new Error(`ceiling must be one of ${APPROVAL_CEILINGS.join(', ')}`);
+    if (!APPROVAL_HOURS.includes(hours)) throw new Error(`hours must be one of ${APPROVAL_HOURS.join(', ')}`);
     const p = this.c.projects.find((x) => x.name === project);
     if (!p) throw new Error(`no project named ${project} on this runner`);
     const now = (this.o.now ?? Date.now)();
-    const approved = { ceiling, until: now + APPROVAL_MS, at: now, ...(why ? { why: String(why).slice(0, 500) } : {}) };
+    const approved = { ceiling, until: now + hours * 3_600_000, at: now, ...(why ? { why: String(why).slice(0, 500) } : {}) };
     const all = { ...this.liveLimits, [p.name]: { ...(this.liveLimits[p.name] ?? {}), approved } };
     saveLimits(file, all);
     this.liveLimits = all;

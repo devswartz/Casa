@@ -1011,8 +1011,8 @@ export function checkPause(v: unknown): RunnerPause | null {
 
 /**
  * Devon's TEMPORARY approval for more workers in one project (the manager's
- * request_more_workers, answered on his phone): the cap is `ceiling` (10 or
- * 12) until `until` (ms), then it reverts by itself. The runner reports it
+ * request_more_workers, answered on his phone): the cap is `ceiling` (15 or
+ * 20) until `until` (ms, 24 h away at most), then it reverts by itself. The runner reports it
  * only while it holds.
  */
 export interface WorkerApproval { ceiling: number; until: number; at: number | null }
@@ -1025,8 +1025,8 @@ export interface WorkerApproval { ceiling: number; until: number; at: number | n
  */
 export interface ProjectLimits { name: string; config: Record<string, number>; live: Record<string, number>; effective: Record<string, number>; approved?: WorkerApproval | null }
 
-/** The ceilings Devon may approve (runner/src/projects.mjs APPROVAL_CEILINGS). */
-export const APPROVAL_CEILINGS = [10, 12] as const;
+/** The ceilings an approval may hold (runner/src/projects.mjs STORED_CEILINGS): 15 and 20, and 10 and 12 from a runner older than 2026-12-22. */
+export const APPROVAL_CEILINGS = [10, 12, 15, 20] as const;
 
 /** The team limits a project may override, with the runner's own ranges (runner/src/projects.mjs LIMIT_RANGE). */
 export const LIMIT_RANGE: Record<string, { min: number; max: number; int: boolean }> = {
@@ -1056,7 +1056,7 @@ export function limitsProblem(b: Record<string, unknown>): string | null {
 }
 
 /** What a manager may use without Devon (runner TEAM_DEFAULTS.selfMax): an agent may not set a cap above it. */
-export const AGENT_CAP_MAX = 8;
+export const AGENT_CAP_MAX = 10;
 
 /**
  * An AGENT's limits change (body from:"agent"): it may not raise maxWorkers

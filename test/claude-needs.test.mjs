@@ -157,20 +157,19 @@ test('pendingNeed copes with a malformed ask', () => {
   assert.deepEqual(n.ask.input.questions, []);
 });
 
-test('request_more_workers: the manager\'s ask is a Needs-you question card with Approve 10 / Approve 12 / Deny', () => {
+test('request_more_workers: the manager\'s ask is a Needs-you question card with a button per size and duration, and Deny', () => {
   const row = { id: 's', runner: 'ct105', machine: 'HomeLab', project: 'casa', title: 'casa' };
-  const question = 'casa: let this manager run up to 10 workers at once for the next 4 hours? (normally 6, 8 without asking) Why: ten independent ports';
+  const question = 'casa: let this manager run up to 15 workers at once for a while? (10 without asking) Why: ten independent ports';
   const options = [
-    { label: 'Approve 10', description: 'Up to 10 active workers in casa for 4 hours, then back to 8' },
-    { label: 'Approve 12', description: 'Up to 12 active workers in casa for 4 hours, then back to 8' },
-    { label: 'Deny', description: 'Stay at 8' },
+    ...[15, 20].flatMap((k) => [4, 24].map((x) => ({ label: `Approve ${k} for ${x} h`, description: `Up to ${k} active workers in casa for ${x} hours, then back to 10` }))),
+    { label: 'Deny', description: 'Stay at 10' },
   ];
   const n = pendingNeed(row, { rid: 'r1', tool: 'AskUserQuestion', input: { questions: [{ question, header: 'More workers', multiSelect: false, options }] } }, 1);
   assert.equal(n.kind, 'question');
-  assert.match(n.headline, /^casa: let this manager run up to 10 workers at once for the next 4 hours\?/);
-  assert.equal(n.body, 'Approve 10 · Approve 12 · Deny');
+  assert.match(n.headline, /^casa: let this manager run up to 15 workers at once for a while\?/);
+  assert.equal(n.body, 'Approve 15 for 4 h · Approve 15 for 24 h · Approve 20 for 4 h · Approve 20 for 24 h · Deny');
   assert.equal(n.ask.input.questions[0].question, question, 'the reason reaches Devon whole');
-  assert.deepEqual(n.ask.input.questions[0].options.map((o) => o.label), ['Approve 10', 'Approve 12', 'Deny']);
+  assert.deepEqual(n.ask.input.questions[0].options.map((o) => o.label), ['Approve 15 for 4 h', 'Approve 15 for 24 h', 'Approve 20 for 4 h', 'Approve 20 for 24 h', 'Deny']);
 });
 
 test('migration: an old claude_sessions gains seen_at and keeps its rows', () => {

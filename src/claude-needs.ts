@@ -6,7 +6,7 @@
  * in place instead of opening each project to find out.
  *
  *   question   a manager's AskUserQuestion (pending, answerable); this is
- *              also how request_more_workers asks for 10 or 12 workers
+ *              also how request_more_workers asks for 15 or 20 workers
  *   plan       a manager's ExitPlanMode (pending, answerable)
  *   approval   a tool the manager wants to use (pending, answerable)
  *   fault      a session stopped by a fault or an error, until Devon has seen it

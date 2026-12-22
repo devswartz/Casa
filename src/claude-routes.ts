@@ -493,7 +493,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
    * start_worker and after restarts. POST or PATCH. 200 {runner, project,
    * limits: {config, live, effective}, project_limits}; 400 bad_limits; 404
    * unknown runner or project; 403 needs_devon (an agent raising maxWorkers
-   * or selfMax above 8: only Devon does that); 409 runner_offline, runner_needs_update; 422
+   * or selfMax above 10: only Devon does that); 409 runner_offline, runner_needs_update; 422
    * runner_error with the runner's reason.
    */
   const setLimits = async (req: any, reply: any) => {
@@ -505,7 +505,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!limits || typeof limits !== 'object' || Array.isArray(req.body)) return reply.code(400).send({ error: 'bad_limits', detail: 'an object, e.g. {"maxWorkers": 8}' });
     const bad = limitsProblem(limits);
     if (bad) return reply.code(400).send({ error: 'bad_limits', detail: bad });
-    // Tiered cap: above selfMax (8) only Devon raises it, never an agent through this route.
+    // Tiered cap: above the standard (10) only Devon raises it, never an agent through this route.
     const agentBad = agent ? agentLimitsProblem(limits) : null;
     if (agentBad) return reply.code(403).send({ error: 'needs_devon', detail: agentBad });
     const { runner, project } = req.params as { runner: string; project: string };

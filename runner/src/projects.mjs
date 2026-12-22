@@ -234,28 +234,47 @@ export function loadLimits(path) {
 }
 
 /*
- * TIERED WORKER CAP (Devon, 2026-12-15). A project's team has three tiers:
- *   maxWorkers  the SOFT cap (default 6): the normal size of a team. Not
+ * TIERED WORKER CAP (Devon, 2026-12-15; 10 standard, 20 at most since
+ * 2026-12-22). A project's team has three tiers:
+ *   maxWorkers  the SOFT cap (default 10): the normal size of a team. Not
  *               enforced: the manager is told when it goes past it.
  *   selfMax     what the manager may use on its own judgement, without asking
- *               (default 8). The hard cap without an approval is the larger
- *               of selfMax and maxWorkers, so an older live maxWorkers of 10
- *               still allows 10; to LOWER the hard cap, set selfMax.
- *   approved    {ceiling: 10|12, until, at, why}: Devon's TEMPORARY approval
+ *               (default 10). The hard cap without an approval is the larger
+ *               of selfMax and maxWorkers; to LOWER it, set selfMax (a soft
+ *               cap not set beside it follows it down, mergeLimits).
+ *   approved    {ceiling: 15|20, until, at, why}: Devon's TEMPORARY approval
  *               for heavy use, set only by his answer to the manager's
  *               request_more_workers card (never by a limits change, never by
- *               an agent). It lapses by itself at `until` (APPROVAL_MS after he
- *               approved); asking again renews it.
+ *               an agent). He picks how long (APPROVAL_HOURS, 24 h at most);
+ *               it lapses by itself at `until`. Asking again renews it.
  * Workers already running above the cap when an approval lapses carry on;
  * only new starts are refused until the team is back under the cap.
  */
-export const APPROVAL_CEILINGS = Object.freeze([10, 12]);
-export const APPROVAL_MS = 4 * 3_600_000;
+export const APPROVAL_CEILINGS = Object.freeze([15, 20]);
+/** How long an approval may last: Devon's choices on the card, the last one the longest. */
+export const APPROVAL_HOURS = Object.freeze([4, 24]);
+/**
+ * Ceilings a stored approval may hold: today's, and the 10 and 12 offered
+ * before 2026-12-22. A lapsed approval stays in the file, so refusing the old
+ * ones would make every such file "broken" and drop all its live limits.
+ */
+const STORED_CEILINGS = Object.freeze([10, 12, ...APPROVAL_CEILINGS]);
 
-/** A stored approval, checked: {ceiling: 10|12, until, at?, why?}. Throws with the reason. */
+/**
+ * Limits laid over weaker ones. A layer that sets selfMax but not maxWorkers
+ * means "at most this many": a larger maxWorkers from below (the default 10)
+ * comes down with it, or an explicit selfMax of 8 would not hold.
+ */
+export function mergeLimits(base, over) {
+  const out = { ...base, ...(over ?? {}) };
+  if (over?.selfMax != null && over.maxWorkers == null && out.maxWorkers > over.selfMax) out.maxWorkers = over.selfMax;
+  return out;
+}
+
+/** A stored approval, checked: {ceiling, until, at?, why?}. Throws with the reason. */
 export function checkApproval(a) {
   if (!a || typeof a !== 'object' || Array.isArray(a)) throw new Error('approved must be an object {ceiling, until}');
-  if (!APPROVAL_CEILINGS.includes(a.ceiling)) throw new Error(`approved.ceiling must be one of ${APPROVAL_CEILINGS.join(', ')}`);
+  if (!STORED_CEILINGS.includes(a.ceiling)) throw new Error(`approved.ceiling must be one of ${STORED_CEILINGS.join(', ')}`);
   if (typeof a.until !== 'number' || !Number.isFinite(a.until)) throw new Error('approved.until must be a time (ms)');
   const out = { ceiling: a.ceiling, until: a.until };
   if (typeof a.at === 'number' && Number.isFinite(a.at)) out.at = a.at;
@@ -269,7 +288,7 @@ export function checkApproval(a) {
  * hard cap right now) and `approval` (Devon's, while unexpired, else null).
  */
 export function workerCaps(L, now = Date.now()) {
-  const soft = L?.maxWorkers ?? 6;
+  const soft = L?.maxWorkers ?? 10;
   const free = Math.max(soft, L?.selfMax ?? soft);
   const a = L?.approved && L.approved.until > now ? L.approved : null;
   const expired = L?.approved && !a ? L.approved : null;

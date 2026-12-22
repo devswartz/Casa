@@ -864,43 +864,53 @@ bash /home/agent/casa-work-jobs/casa-api.sh PATCH /api/v1/claude/runners/workpc/
   '{"maxWorkers":8,"from":"agent","as":"casa-manager"}'
 ```
 
-### Tiered worker cap (Devon, 2026-12-15)
+### Tiered worker cap (Devon, 2026-12-15; standard 10, at most 20 since 2026-12-22)
 
 A team's worker cap has three tiers (`src/projects.mjs` `workerCaps`):
 
 | Tier | Limit | Default | Who |
 |---|---|---|---|
-| Soft cap: a team's normal size | `maxWorkers` | 6 | not enforced; `start_worker` adds a warning past it |
-| What a manager may use unasked | `selfMax` | 8 | the manager's own judgement |
-| Heavy use, temporary | `approved {ceiling: 10\|12, until}` | none | **only Devon**, by answering the manager's request |
+| Soft cap: a team's normal size | `maxWorkers` | 10 | not enforced; `start_worker` adds a warning past it |
+| What a manager may use unasked | `selfMax` | 10 | the manager's own judgement |
+| Heavy use, temporary | `approved {ceiling: 15\|20, until}` | none | **only Devon**, by answering the manager's request |
 
 - **The hard cap** is `max(selfMax, maxWorkers)`, raised to `approved.ceiling`
-  while an approval is unexpired. An older live `maxWorkers` of 10 therefore
-  still allows 10; to **lower** the hard cap, set `selfMax` (and `maxWorkers`).
-- **Asking.** The top manager calls `request_more_workers {want: 10|12, why}`.
+  while an approval is unexpired. To **lower** the hard cap, set `selfMax`: a
+  `maxWorkers` not set beside it comes down with it (`mergeLimits`), so an
+  explicit `selfMax` of 8 stays 8. An explicit larger `maxWorkers` still wins.
+- **Asking.** The top manager calls `request_more_workers {want: 15|20, why}`.
   It raises an `AskUserQuestion` on the manager's own stream, so casa shows a
-  Needs-you card (and a push) with **Approve 10 / Approve 12 / Deny**, and the
-  tool waits for his answer. Approve sets `approved {ceiling, until: now + 4 h,
-  at, why}` in the project's entry of `project-limits.json` (written
+  Needs-you card (and a push) with one button per choice: **Approve 15 for
+  4 h / Approve 15 for 24 h / Approve 20 for 4 h / Approve 20 for 24 h / Deny**,
+  and the tool waits for his answer. 24 h is the longest (`APPROVAL_HOURS`).
+  Approve sets `approved {ceiling, until, at, why}` in the project's entry of `project-limits.json` (written
   atomically, kept across restarts, sent to casa as a `project_limits` frame);
   the manager gets `{approved, cap, until, note}`. Deny (or an interrupt)
-  changes nothing and says so. Asking again renews the 4 hours.
+  changes nothing and says so. Asking again renews it.
 - **Nobody else can approve.** Sub-managers and workers do not have the tool
   (a sub-manager's prompt says to ask its manager), the method refuses a
   non-top caller, and a limits change (op `project_limits`, casa's PATCH) may
   only **drop** an approval (`{"approved": null}`), never set one. casa also
   refuses (403 `needs_devon`) an **agent's** limits change (`from: "agent"` or
-  `as`) that sets `maxWorkers` or `selfMax` above 8; Devon's own change from
+  `as`) that sets `maxWorkers` or `selfMax` above 10; Devon's own change from
   the page is not limited.
 - **It lapses by itself** at `until`: the next `start_worker` is checked
   against `selfMax` again (the refusal says when the approval ended). Workers
   already running above the cap carry on; only new starts wait.
 - The hello's `project_limits` entries carry `approved` (`{ceiling, until,
   at}` while it holds, else `null`). casa shows it in the team page's limits
-  panel ("Up to 12 workers until 14:31 (Devon approved)", beside the
+  panel ("Up to 15 workers until 14:31 (Devon approved)", beside the
   "Workers normally" and "Workers without asking" fields) and on the Machines
-  card's project chip ("casa · 12 workers until 14:31"). `list_workers` shows
+  card's project chip ("casa · 15 workers until 14:31"). `list_workers` shows
   `caps` with `soft`, `self_max`, `max_active` and `approved`.
+- An approval of 10 or 12 stored before 2026-12-22 is still read (and holds
+  until it lapses); neither is offered any more.
+- **Sub-workers count.** The cap is per top manager's whole team: workers of a
+  sub-manager, the sub-manager itself and workers on another machine included.
+- **20 workers is heavy.** They load the machine (memory, CPU, a worktree each)
+  and drain the Claude accounts' 5-hour and weekly allowances several times
+  faster. Nothing throttles by worker count: the memory caps, the disk gate and
+  the account limits apply as always and may refuse or pause work first.
 
 ## Adding a project live (feature `projects1`)
 
@@ -1177,7 +1187,7 @@ git in `src/worktree.mjs`).
   own `"teamLimits": {maxWorkers, selfMax, maxDepth, budgetMinutes, budgetUnits}`
   (validated the same way; only the keys given override) for teams whose top
   manager is in that project: `{ "name": "Notivelo", "path": "…",
-  "teamLimits": { "maxWorkers": 8 } }`. It is read from the config at start
+  "teamLimits": { "selfMax": 6 } }`. It is read from the config at start
   (not through the live add-project path, which writes only name and path) and
   is not sent to casa with the project list. To change a project's limits
   without editing the config or restarting, set them live (feature `limits1`,
