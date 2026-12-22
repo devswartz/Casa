@@ -305,6 +305,18 @@ releases it. A new price re-places that item's unpinned rows; deleting a
 store releases its rows. Per-store lists and totals are views of the one list
 (`GET /stores/:id/list`, `totals` in `GET /shopping`).
 
+## A recipe's ingredients to the list (the picker)
+
+**Add to shopping list** on a recipe adds nothing by itself: it opens a bottom
+sheet (`web/assets/kitchen-pick.js`) with the recipe's ingredients, at the
+servings shown, each with a checkbox. Most are usually at home already, so
+**nothing is preselected** (casa has no pantry data to go by). **Select all**
+/ **Select none** is at the top; **Add selected (N)** adds just those, merged into
+the list as always; Cancel, Escape or a tap outside closes it. If adding fails
+the sheet stays open with the reason and the selection kept.
+
+The Plan's "Add this week's ingredients to the list" still adds everything.
+
 ## Matching items ("add flour")
 
 Each added row (typed, from a recipe, from the plan or said to Alexa) goes
@@ -434,7 +446,7 @@ routes); the More page shows the Kitchen link only when it is true.
 | PATCH | `/shopping/:id` | `{checked}` / `{name, qty, unit, category}` / `{store_id: id | "auto"}` / `{product_id}` |
 | DELETE | `/shopping/:id` | remove |
 | POST | `/shopping/clear-checked` | remove every checked item |
-| POST | `/shopping/from-recipe` | `{recipe_id, servings?}` → add scaled ingredients, merged |
+| POST | `/shopping/from-recipe` | `{recipe_id, servings?, ingredients: [{index, raw}]}` → add only those ingredients, scaled, merged. `index` is the line's place in the recipe, `raw` its text. No or empty `ingredients` = 400; a line that no longer matches (the recipe was edited) = 409; either way nothing is added |
 | GET | `/shopping/:id/history` | who did what to a row, and from where |
 | POST | `/shopping/:id/match` | `{item_id}` / `{new_item: {name, category?}}` / `{free: true}`; `remember` (default true) keeps the words as an alias |
 | GET | `/matches` | rows waiting for a person |
