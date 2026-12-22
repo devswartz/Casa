@@ -22,12 +22,13 @@ const ways = [], streets = [], areas = [], restr = [];
 f.rest((id, t, refs) => {
   const h = t.highway;
   if (h && (DRIVE.has(h) || LOCAL.has(h))) {
+    const r = refs();
     if (DRIVE.has(h)) {
       if (t.area === 'yes' || /^(no|private)$/.test(t.motor_vehicle || t.vehicle || t.access || '') ) return;
       const k = {}; for (const n of KEEP) if (t[n]) k[n] = t[n];
-      ways.push({ id, t: k, n: refs() });
+      ways.push({ id, t: k, n: r });
     }
-    if (t.name) { const r = refs(); streets.push({ name: t.name, n: r[r.length >> 1], len: r.length }); }
+    if (t.name) streets.push({ name: t.name, n: r[r.length >> 1], len: r.length });
     return;
   }
   if (t.name) { const k = poiKind(t); if (k) areas.push({ name: t.name, k, city: t['addr:city'], street: t['addr:street'], no: t['addr:housenumber'], n: refs()[0] }); }
