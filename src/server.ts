@@ -60,7 +60,7 @@ import { MusicHolds, MusicRooms } from './music-rooms.js';
 import { registerMusicRoutes } from './music-routes.js';
 import { MusicBrowse, forPipe, registerMusicBrowseRoutes } from './music-browse.js';
 import { claudeNormalizeLlm, normalizePending } from './kitchen-normalize.js';
-import { AlexaMirror, kitchenMirrorList, readTodo } from './kitchen-alexa.js';
+import { AlexaMirrors, parseAlexaLists } from './kitchen-alexa.js';
 import { Messages } from './messages.js';
 import { registerMessageRoutes } from './messages-routes.js';
 import { LiveActivities } from './live.js';
@@ -1042,8 +1042,9 @@ const kitchen = new Kitchen({ dataDir: env.dataDir });
 const kitchenSurface = () => (policy.surfaces as Record<string, unknown>)['kitchen'] ? 'kitchen' : 'home';
 const kitchenLlm = claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
 /* Catalogue, stores, prices and rich list rows; Claude suggests matches for
-   words it cannot place (a person confirms); the Alexa list is a thin
-   two-way mirror, always on while CASA_KITCHEN_ALEXA_TODO is set. */
+   words it cannot place (a person confirms); the Alexa lists are thin
+   two-way mirrors, always on while CASA_KITCHEN_ALEXA_TODO (the plain list) or
+   CASA_KITCHEN_ALEXA_LISTS (one per store) is set. */
 const kitchenCatalog = new KitchenCatalog(kitchen.db);
 const kitchenNormalizeLlm = claudeNormalizeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
 const kitchenNormalize = (ids?: number[]) => normalizePending(kitchenCatalog, kitchenNormalizeLlm, { model: env.kitchenModel, dailyTokenCap: env.kitchenNormalizeDailyTokenCap, ids });
@@ -1051,13 +1052,10 @@ const kitchenAskClaude = (ids: number[]) => {
   if (!ids.length) return;
   kitchenNormalize(ids).catch((e) => app.log.warn({ err: String(e) }, 'kitchen normalise failed'));
 };
-const kitchenAlexaEntity = env.kitchenAlexaTodo;
-const kitchenMirror = kitchenAlexaEntity
-  ? new AlexaMirror(kitchen.db, {
-    entity: kitchenAlexaEntity,
-    list: () => readTodo((t, payload, ms) => ha.request(t, payload, ms), kitchenAlexaEntity),
-    call: (d, sv, data) => ha.callService(d, sv, data),
-  }, kitchenMirrorList(kitchen, kitchenCatalog, kitchenAskClaude))
+const kitchenAlexa = parseAlexaLists(env.kitchenAlexaTodo, env.kitchenAlexaLists);
+for (const p of kitchenAlexa.problems) app.log.error(p);
+const kitchenMirror = kitchenAlexa.lists.length || kitchenAlexa.problems.length
+  ? new AlexaMirrors({ kitchen, catalog: kitchenCatalog, ha, added: kitchenAskClaude, ...kitchenAlexa })
   : null;
 /* Crouton "Rebuild": its own Claude readers, metered per day (endpoint
    `rebuild`) and held to a day cap (CASA_KITCHEN_REBUILD_DAILY_TOKEN_CAP,
@@ -1346,11 +1344,11 @@ interface Client {
 }
 const clients = new Set<Client>();
 
-/* Alexa's list changed in HA (someone spoke to Alexa): sync soon; a slow
+/* An Alexa list changed in HA (someone spoke to Alexa): sync soon; a slow
    tick catches anything the state event did not show (the entity's state
    is only the open count, so a rename or a swap can leave it unchanged). */
 if (kitchenMirror) {
-  ha.onState((state: HaState) => { if (state.entity_id === kitchenAlexaEntity) kitchenMirror.poke(1500); });
+  ha.onState((state: HaState) => { if (kitchenMirror.entities.has(state.entity_id)) kitchenMirror.poke(1500); });
   setInterval(() => kitchenMirror.poke(0), 60_000).unref();
 }
 ha.onState((state: HaState) => {

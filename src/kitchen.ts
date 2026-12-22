@@ -843,12 +843,14 @@ export class Kitchen {
     })();
   }
 
-  /** One new row as given, never merged (the Alexa mirror keeps one Casa row per Alexa item). */
-  insertRow(l: { name: string; qty: number | null; unit: string | null; note?: string | null }, user: string): number {
+  /** One new row as given, never merged (the Alexa mirror keeps one Casa row per Alexa item). `to` puts it on that store's list. */
+  insertRow(l: { name: string; qty: number | null; unit: string | null; note?: string | null }, user: string, to: { store_id: number } | null = null): number {
     const name = str(l.name, 200) ?? 'item';
     const r = this.db.prepare('INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(name, l.qty, l.unit, l.note ?? null, categoryFor(name), user, new Date().toISOString(), '[]');
-    return Number(r.lastInsertRowid);
+    const id = Number(r.lastInsertRowid);
+    if (to) this.db.prepare('UPDATE kitchen_shopping SET store_id = ?, store_locked = 1 WHERE id = ?').run(to.store_id, id);
+    return id;
   }
 
   patchItem(id: number, b: { checked?: unknown; name?: unknown; qty?: unknown; unit?: unknown; category?: unknown; note?: unknown }, user: string): ShoppingItem | null {

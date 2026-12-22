@@ -10,7 +10,7 @@ import { Kitchen, KitchenError } from '../dist/kitchen.js';
 import { parsePackSize, packFrom, unitPriceMicro, formatUnitPrice, convertUnitPrice, parsePrice, toBase } from '../dist/kitchen-pack.js';
 import { KitchenCatalog, chainOf, stripQualifiers, stripAmount, similarity, fuzzyCandidates } from '../dist/kitchen-catalog.js';
 import { normalizePending, checkAnswer, NORMALIZE_SCHEMA } from '../dist/kitchen-normalize.js';
-import { planAlexaSync, AlexaMirror, kitchenMirrorList, readTodo, stuckReason, DONE_GRACE_MS } from '../dist/kitchen-alexa.js';
+import { planAlexaSync, AlexaMirror, AlexaMirrors, parseAlexaLists, kitchenMirrorList, readTodo, stuckReason, DONE_GRACE_MS } from '../dist/kitchen-alexa.js';
 import { registerKitchenRoutes } from '../dist/kitchen-routes.js';
 
 /* --------------------------------------------------------- pack sizes */
@@ -488,7 +488,7 @@ test('Alexa stuckReason: plain, and only when really stuck', () => {
 
 /* ---------------------------------------------- Alexa: against fake HA */
 
-function fakeHa() {
+function fakeHa(entity = 'todo.shop') {
   let n = 0;
   const items = [];
   const calls = [];
@@ -502,7 +502,7 @@ function fakeHa() {
     request: async (type, payload) => {
       if (down) return null;
       assert.equal(type, 'todo/item/list');
-      assert.equal(payload.entity_id, 'todo.shop');
+      assert.equal(payload.entity_id, entity);
       // Like the real integration: only the newest 100 come back.
       return { items: items.slice(0, 100).map((i) => ({ ...i })) };
     },
@@ -511,7 +511,7 @@ function fakeHa() {
       assert.equal(domain, 'todo');
       if (service === refuse) return { status: 500, body: 'Amazon said no' };
       const find = (x = data.item) => items.findIndex((i) => i.uid === x || i.summary === x);
-      if (service === 'add_item') items.unshift({ uid: `uid${++n}`, summary: data.item, status: 'needs_action' });
+      if (service === 'add_item') items.unshift({ uid: `${entity === 'todo.shop' ? '' : `${entity}-`}uid${++n}`, summary: data.item, status: 'needs_action' });
       else if (service === 'update_item') { const i = find(); if (i < 0) return { status: 400, body: 'no item' }; if (data.status) items[i].status = data.status; if (data.rename) items[i].summary = data.rename; }
       else if (service === 'remove_item') {
         // HA takes one item or a list; any unknown one fails the call (as HA does).
@@ -738,6 +738,178 @@ test('Alexa mirror: a failing removal is retried, shown with the reason, and cha
   ha.refuse = null;
   st = await mirror.sync();
   assert.deepEqual([st.ok, st.stuck, st.failures, ha.items.length], [true, null, 0, 0]);
+});
+
+/* ------------------------------------------ Alexa: one list per store */
+
+test('parseAlexaLists: the plain list alone as before; store lists; a bad part is named, never guessed', () => {
+  assert.deepEqual(parseAlexaLists('', ''), { lists: [], problems: [] });
+  assert.deepEqual(parseAlexaLists('todo.shop', ''), { lists: [{ entity: 'todo.shop', store: null }], problems: [] });
+  assert.deepEqual(parseAlexaLists('todo.shop', ' Costco=todo.costco , Trader Joe\'s = todo.tj,').lists.slice(1), [{ entity: 'todo.costco', store: 'Costco' }, { entity: 'todo.tj', store: "Trader Joe's" }]);
+  const bad = parseAlexaLists('todo.shop', 'todo.x,Costco=sensor.x,Walmart=todo.shop,Aldi=todo.a,aldi=todo.b');
+  assert.deepEqual(bad.lists.map((l) => l.store), [null, 'Aldi']);
+  assert.equal(bad.problems.length, 4);
+});
+
+/** The plain list and a Costco list on one fake Home Assistant. */
+function twoLists({ stores = ['Costco', 'Walmart'], problems } = {}) {
+  const s = setup();
+  const ids = Object.fromEntries(stores.map((name) => [name, s.cat.createStore({ name }, 'devon').id]));
+  const plain = fakeHa('todo.shop'); const costco = fakeHa('todo.costco');
+  const by = { 'todo.shop': plain, 'todo.costco': costco };
+  const states = new Map(Object.keys(by).map((e) => [e, { state: '0' }]));
+  const asked = [];
+  const all = new AlexaMirrors({
+    kitchen: s.kitchen, catalog: s.cat, clock: s.clock, added: (x) => asked.push(...x), problems,
+    ha: { states, request: (t, p) => by[p.entity_id].request(t, p), callService: (d, sv, data) => by[data.entity_id].call(d, sv, data) },
+    lists: [{ entity: 'todo.shop', store: null }, { entity: 'todo.costco', store: 'Costco' }],
+  });
+  const view = () => s.cat.decorate(s.kitchen.shopping()).map((i) => [i.name, i.store_name, i.checked]).sort((a, b) => String(a).localeCompare(String(b)));
+  const names = (ha) => ha.items.filter((i) => i.status === 'needs_action').map((i) => i.summary).sort();
+  const add = (name, store = null) => { s.kitchen.addToShopping([{ name, qty: null, unit: null }], 'devon', null, store && { store_id: ids[store] }); s.cat.afterAdd('ui', 'devon'); return s.kitchen.shopping().find((i) => i.name === name && (!store || i.store_id === ids[store])); };
+  const settle = async () => { let st; for (let i = 0; i < 4; i++) { s.tick(60_000); st = await all.sync(); } return st; };
+  const quiet = async () => { plain.calls.length = 0; costco.calls.length = 0; await settle(); assert.deepEqual([plain.calls, costco.calls], [[], []], 'settled: no echo'); };
+  return { ...s, ids, plain, costco, states, asked, all, view, names, add, settle, quiet };
+}
+
+test('Alexa store list: the first sync brings in the open items at Costco, not the ticked ones; the plain list is untouched', async () => {
+  const t = twoLists();
+  const open = ['Butter', 'Japanese barbecue sauce', 'Brown sugar', 'Chicken broth', 'Frozen pizza', 'Perogies'];
+  const ticked = ['Ground beef', 'Tuna', 'Rice', 'Chicken broth', 'Olive oil', 'Dog food'];
+  open.forEach((summary, i) => t.costco.items.push({ uid: `o${i}`, summary, status: 'needs_action' }));
+  ticked.forEach((summary, i) => t.costco.items.push({ uid: `d${i}`, summary, status: 'completed' }));
+  t.plain.say('Pepper');
+  const st = await t.all.sync();
+  assert.deepEqual([st.ok, st.stuck, st.lists.map((l) => [l.store, l.open])], [true, null, [[null, 1], ['Costco', 6]]]);
+  assert.deepEqual(t.view(), [...open.map((n) => [n, 'Costco', false]), ['Pepper', null, false]].sort((a, b) => String(a).localeCompare(String(b))));
+  assert.equal(t.cat.stores().length, 2, 'the existing Costco is used');
+  await t.quiet();
+  assert.deepEqual(t.names(t.plain), ['Pepper'], 'Costco items are not copied to the plain list');
+});
+
+test('Alexa store list: two-way; Casa adds, ticks, deletes and moves reach the Costco list', async () => {
+  const t = twoLists();
+  t.costco.say('butter');
+  const eggs = t.add('eggs', 'Costco'); t.add('soap', 'Walmart');
+  await t.settle();
+  assert.deepEqual([t.names(t.costco), t.names(t.plain)], [['butter', 'eggs'], ['soap']]);
+  const butter = t.kitchen.shopping().find((i) => i.name === 'butter');
+  assert.deepEqual([butter.origin, butter.store_id], ['alexa', t.ids.Costco]);
+  assert.ok(t.cat.history(butter.id).some((e) => e.kind === 'assigned' && e.detail.reason === 'alexa list'));
+  await t.quiet();
+  // Ticked in Casa → ticked on Costco's list; ticked on Costco's list → ticked in Casa.
+  t.kitchen.patchItem(butter.id, { checked: true }, 'vida');
+  t.costco.items.find((i) => i.summary === 'eggs').status = 'completed';
+  await t.all.sync();
+  assert.deepEqual(t.names(t.costco), []);
+  assert.equal(t.kitchen.getItem(eggs.id).checked, true);
+  // Un-ticked, then moved to Walmart: off Costco's list, onto the plain one.
+  t.kitchen.patchItem(eggs.id, { checked: false }, 'vida');
+  await t.settle();
+  t.cat.setStore(eggs.id, t.ids.Walmart, 'vida');
+  await t.settle();
+  assert.deepEqual([t.names(t.costco), t.names(t.plain)], [[], ['eggs', 'soap']]);
+  // Deleted in Casa → gone from Alexa.
+  t.costco.say('rice'); await t.settle();
+  t.kitchen.removeItem(t.kitchen.shopping().find((i) => i.name === 'rice').id);
+  await t.settle();
+  assert.deepEqual(t.names(t.costco), []);
+  await t.quiet();
+});
+
+test('Alexa store list: an item already at Costco merges; the same item at another store is its own entry', async () => {
+  const t = twoLists();
+  const flour = t.cat.createItem({ name: 'all-purpose flour' }, 'devon');
+  t.cat.addAlias(flour.id, 'AP flour', 'manual', 'devon');
+  t.add('all-purpose flour', 'Costco'); t.add('dog treats', 'Costco'); t.add('Milk', 'Walmart');
+  t.costco.say('dog treats'); // the same words, before Casa pushed its own
+  t.costco.say('AP flour');   // the same item in other words
+  t.costco.say('milk');       // Walmart has it; Costco now too
+  await t.settle();
+  t.costco.say('Dog treats'); // said again while it is on both sides
+  await t.settle();
+  assert.deepEqual(t.view(), [['all-purpose flour', 'Costco', false], ['dog treats', 'Costco', false], ['milk', 'Costco', false], ['Milk', 'Walmart', false]]);
+  assert.deepEqual([t.names(t.costco).map((x) => x.toLowerCase()), t.names(t.plain)], [['all-purpose flour', 'dog treats', 'milk'], ['Milk']]);
+  await t.quiet();
+});
+
+test('Alexa plain list: an item said to it stays on it even when its usual store is Costco, one Casa row', async () => {
+  const t = twoLists();
+  const milk = t.cat.createItem({ name: 'milk' }, 'devon');
+  t.cat.setItemStores(milk.id, [t.ids.Costco]);
+  t.plain.say('milk');
+  await t.settle();
+  assert.deepEqual(t.view(), [['milk', 'Costco', false]]);
+  assert.deepEqual([t.names(t.plain), t.names(t.costco)], [['milk'], ['milk']]);
+  await t.quiet();
+  // Ticked on either list: ticked everywhere.
+  t.costco.items[0].status = 'completed';
+  await t.settle();
+  assert.deepEqual([t.view(), t.names(t.plain)], [[['milk', 'Costco', true]], []]);
+});
+
+test('Alexa store list: Costco unreachable or unavailable changes nothing there, says why, and the plain list goes on', async () => {
+  const t = twoLists();
+  t.costco.say('butter'); await t.settle();
+  t.costco.items.length = 0; t.costco.calls.length = 0;
+  t.costco.down = true;
+  t.plain.say('soap');
+  let st = await t.all.sync();
+  assert.deepEqual([st.ok, st.stuck], [false, null], 'one blip is not shown');
+  st = await t.all.sync();
+  assert.equal(st.stuck, "The Alexa Costco list is not in step: Home Assistant did not answer with Alexa's Costco list, so nothing was changed.");
+  assert.deepEqual(t.view(), [['butter', 'Costco', false], ['soap', null, false]]);
+  assert.deepEqual(t.names(t.plain), ['soap'], 'Costco items do not spill onto the plain list');
+  // HA answers, but the entity is unavailable (or gone): an empty read is not a deletion.
+  t.costco.down = false;
+  t.states.set('todo.costco', { state: 'unavailable' });
+  assert.match((await t.all.sync()).stuck, /Alexa's Costco list is unavailable, so nothing was changed/);
+  t.states.delete('todo.costco');
+  assert.match((await t.all.sync()).stuck, /does not have Alexa's Costco list, so nothing was changed/);
+  assert.equal(t.kitchen.shopping().length, 2);
+  assert.deepEqual(t.costco.calls, []);
+  // A setting that cannot be used shows on the list at once.
+  const p = twoLists({ problems: ['CASA_KITCHEN_ALEXA_LISTS: "x" is not Store=todo.entity.'] });
+  st = await p.all.sync();
+  assert.deepEqual([st.ok, st.stuck], [false, 'CASA_KITCHEN_ALEXA_LISTS: "x" is not Store=todo.entity.']);
+});
+
+test('Alexa store list: the store is found by name, then chain, kept through a rename, made when missing, never guessed', async () => {
+  const none = twoLists({ stores: [] });
+  await none.all.sync();
+  assert.deepEqual(none.cat.stores(), [], 'not made before something needs it');
+  none.costco.say('butter'); await none.settle();
+  assert.deepEqual([none.view(), none.cat.stores().map((s) => s.name)], [[['butter', 'Costco', false]], ['Costco']]);
+  none.cat.patchStore(none.cat.stores()[0].id, { name: 'Warehouse' });
+  none.costco.say('rice'); await none.settle();
+  assert.deepEqual(none.view(), [['butter', 'Warehouse', false], ['rice', 'Warehouse', false]]);
+
+  const one = twoLists({ stores: ['Costco Pewaukee'] });
+  one.costco.say('butter'); await one.settle();
+  assert.deepEqual(one.view(), [['butter', 'Costco Pewaukee', false]]);
+
+  const two = twoLists({ stores: ['Costco Pewaukee', 'Costco Brookfield'] });
+  two.costco.say('butter');
+  const st = await two.settle();
+  assert.match(st.stuck, /Costco Pewaukee and Costco Brookfield|Costco Brookfield and Costco Pewaukee/);
+  assert.deepEqual([two.view(), two.costco.calls], [[], []]);
+});
+
+test('Alexa mirror: a refused tick or removal is tried again, never read as a change made on Alexa', async () => {
+  const t = twoLists();
+  t.costco.say('butter'); t.costco.say('rice'); await t.settle();
+  const [butter, rice] = ['butter', 'rice'].map((n) => t.kitchen.shopping().find((i) => i.name === n));
+  t.costco.refuse = 'update_item';
+  t.kitchen.patchItem(butter.id, { checked: true }, 'vida');
+  await t.settle();
+  assert.equal(t.kitchen.getItem(butter.id).checked, true, 'not un-ticked by the unchanged Alexa item');
+  t.costco.refuse = 'remove_item';
+  t.kitchen.removeItem(rice.id);
+  assert.equal((await t.settle()).ok, false);
+  assert.equal(t.kitchen.shopping().some((i) => i.name === 'rice'), false, 'not brought back');
+  t.costco.refuse = null;
+  const st = await t.settle();
+  assert.deepEqual([st.ok, t.names(t.costco), t.kitchen.shopping().length], [true, [], 1]);
 });
 
 /* ---------------------------------------------------------------- routes */

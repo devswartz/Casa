@@ -285,6 +285,8 @@ export const env = {
   /** Receipts (docs/receipts.md): the Claude model that reads photos and PDFs. */
   receiptsModel: process.env.CASA_RECEIPTS_MODEL || process.env.CASA_KITCHEN_MODEL || 'claude-haiku-5-5',
   kitchenAlexaTodo: process.env.CASA_KITCHEN_ALEXA_TODO ?? '',
+  /** More Alexa lists, each for one store: "Costco=todo.…, Walmart=todo.…". */
+  kitchenAlexaLists: process.env.CASA_KITCHEN_ALEXA_LISTS ?? '',
   // Claude matching of shopping-list words to catalogue items: a daily token
   // cap (input + output) after which rows stay as typed and say why.
   kitchenNormalizeDailyTokenCap: num(process.env.CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP, 200_000),

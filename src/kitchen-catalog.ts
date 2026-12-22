@@ -491,6 +491,28 @@ export class KitchenCatalog {
       .filter((s) => s.chain === c || chainOf(s.name) === c).map((s) => ({ id: s.id }));
   }
 
+  /**
+   * The active store a configured name means: the one it meant before (so a
+   * rename keeps it), else the store of that name, else the only store of
+   * that chain ("Costco" → "Costco Pewaukee"). Null when there is none yet;
+   * several candidates is an error, never a guess.
+   */
+  storeNamed(name: string): Store | null {
+    const k = `store_named:${name.toLowerCase()}`;
+    const active = this.stores();
+    const before = active.find((s) => String(s.id) === this.setting(k));
+    if (before) return before;
+    const chain = chainOf(name);
+    let hit = active.find((s) => s.name.toLowerCase() === name.toLowerCase());
+    if (!hit && chain !== 'other') {
+      const ids = this.storesOfChain(chain).map((s) => s.id);
+      if (ids.length > 1) throw new KitchenError(409, `${active.filter((s) => ids.includes(s.id)).map((s) => s.name).join(' and ')} could each be the store ${name}`);
+      hit = active.find((s) => s.id === ids[0]);
+    }
+    if (hit) this.setSetting(k, String(hit.id), 'casa');
+    return hit ?? null;
+  }
+
   /** A store is a name. Another active store with the same name is refused. */
   createStore(b: { name?: unknown; sort?: unknown }, user: string): Store {
     const name = str(b.name, 80);
@@ -929,6 +951,9 @@ export class KitchenCatalog {
     this.assign(other.id);
     return true;
   }
+
+  /** Merge a row into the open row of the same thing on its own list, if there is one; true when it went. */
+  foldSame(id: number, user: string): boolean { return this.foldInto(id, null, user); }
 
   /** Store a suggestion (Claude's, or none) on an unmatched row for a person to confirm. */
   suggest(id: number, info: Record<string, unknown>, state: 'suggested' | 'unmatched' = 'suggested') {
