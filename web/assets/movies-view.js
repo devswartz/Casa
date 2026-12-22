@@ -12,9 +12,9 @@
  *   - Track pickers start on "Default" and a body only names a track when the
  *     person actually chose one, so the file's own defaults stand.
  */
-import { esc } from './parts.js?v=124';
-import { svg } from './icons.js?v=124';
-import { sampleNoteHtml } from './media-view.js?v=124';
+import { esc } from './parts.js?v=125';
+import { svg } from './icons.js?v=125';
+import { sampleNoteHtml } from './media-view.js?v=125';
 
 /**
  * What goes inside an .mv-art box: a placeholder (glyph + title) underneath and
