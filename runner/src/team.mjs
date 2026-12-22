@@ -481,7 +481,7 @@ export function capsLine(o, sub) {
   const up = APPROVAL_CEILINGS.join(' or ');
   const tiers = c.free > c.soft
     ? `Workers: ${c.soft} active at once is the normal size of a team. You may go up to ${c.free} on your own judgement when the work really runs in parallel; no need to ask.`
-    : `Workers: up to ${c.free} active at once in this team, on your own judgement when the work really runs in parallel; no need to ask.`;
+    : `Workers: at most ${c.free} active at once in this team. Use up to that on your own judgement when the work really runs in parallel; no need to ask.`;
   const more = c.free >= Math.max(...APPROVAL_CEILINGS) ? ''
     : sub ? ` More than ${c.free} needs Devon's approval, which only the top manager can ask for: ask your manager.`
     : ` More than ${c.free} is for heavy use only and needs Devon's approval: call request_more_workers {want: ${up}, why}. It asks him on his phone and waits for his answer; if he approves, he picks the cap (${up}) and how long it lasts (${APPROVAL_HOURS.join(' or ')} hours) for this project, then it reverts by itself (ask again to renew).`;

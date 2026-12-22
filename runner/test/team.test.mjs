@@ -876,7 +876,7 @@ test('list_workers reports context, cache, usage and the caps; compact_self queu
   await h.settle();
   const l = await h.call(MGR, 'list_workers', { detail: true });
   assert.equal(l.data.self.context_tokens, 1110);
-  assert.deepEqual(l.data.caps, { max_active: 8, soft: 6, self_max: 8, active: 0, max_depth: 2 });
+  assert.deepEqual(l.data.caps, { max_active: 10, soft: 10, self_max: 10, active: 0, max_depth: 2 });
   const x = l.data.workers[0];
   assert.deepEqual([x.id, x.state, x.model, x.model_reason, x.cache, x.branch.startsWith('casa/')], [w.data.id, 'done', 'haiku', 'cheap', 'warm', true]);
   assert.ok(x.usage_units > 0);
@@ -2416,7 +2416,7 @@ test('tiered cap: a manager may run 10 unasked, sub-workers counted, the 11th is
   const h = setup();
   await h.startManager();
   const prompt = h.optsOf(MGR).systemPrompt.append;
-  assert.match(prompt, /up to 10 active at once in this team, on your own judgement .*no need to ask\./);
+  assert.match(prompt, /at most 10 active at once in this team\. Use up to that on your own judgement .*no need to ask\./);
   assert.match(prompt, /More than 10 is for heavy use only and needs Devon's approval: call request_more_workers \{want: 15 or 20, why\}/);
   assert.match(prompt, /how long it lasts \(4 or 24 hours\) for this project, then it reverts by itself/);
   const sub = await h.call(MGR, 'start_worker', { task: 'lead part two', role: 'manager', scope: { paths: ['two'] } });

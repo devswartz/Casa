@@ -96,7 +96,7 @@ export function pendingNeed(row: SessionRow, p: Pend, at: number): Need | null {
     return {
       ...base, id: `question:${row.id}:${rid}`, kind: 'question',
       headline: clip(first.question, 160) || 'Claude has a question',
-      body: qs.length > 1 ? `${qs.length} questions` : opts.map((o) => clip(o.label, 40)).filter(Boolean).slice(0, 4).join(' · '),
+      body: qs.length > 1 ? `${qs.length} questions` : opts.map((o) => clip(o.label, 40)).filter(Boolean).slice(0, 5).join(' · '),
       ask: {
         tool,
         input: {
