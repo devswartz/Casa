@@ -374,15 +374,38 @@ test('routes: add a recipe to the list, scaled, merging with what is there', asy
   const { call } = await app();
   const id = (await call('POST', `${K}/recipes`, pancakes)).body.recipe.id;
   await call('POST', `${K}/shopping`, { text: '1 cup flour' });
-  const l = (await call('POST', `${K}/shopping/from-recipe`, { recipe_id: id, servings: 8 })).body;
+  const all = (await call('GET', `${K}/recipes/${id}`)).body.recipe.ingredients.map(({ raw }, index) => ({ index, raw }));
+  const l = (await call('POST', `${K}/shopping/from-recipe`, { recipe_id: id, servings: 8, ingredients: all })).body;
   assert.equal(l.merged, 1);
   const flour = l.items.find((i) => i.name === 'flour');
   assert.equal(flour.qty, 5, '1 cup + 2 cups × 2');
   assert.deepEqual(flour.sources.map((s) => s.title), ['Pancakes']);
   assert.equal(l.items.find((i) => i.name === 'milk').qty, 3);
   assert.equal(l.items.find((i) => /eggs/.test(i.name)).qty, 4);
-  assert.equal((await call('POST', `${K}/shopping/from-recipe`, { recipe_id: 999 })).status, 404);
+  assert.equal((await call('POST', `${K}/shopping/from-recipe`, { recipe_id: 999, ingredients: all })).status, 404);
   assert.equal((await call('POST', `${K}/shopping/from-recipe`, { recipe_id: id, servings: -1 })).status, 400);
+});
+
+test('routes: only the picked ingredients go to the list; no pick, a bad pick or an edited recipe adds nothing', async () => {
+  const { call, kitchen, audit } = await app();
+  const id = (await call('POST', `${K}/recipes`, pancakes)).body.recipe.id;
+  const add = (ingredients) => call('POST', `${K}/shopping/from-recipe`, { recipe_id: id, servings: 8, ingredients });
+  for (const bad of [undefined, null, [], 'all', [0], [{ index: 0 }], [{ index: -1, raw: '2 cups flour' }], [{ index: 0.5, raw: '2 cups flour' }]]) {
+    const r = await add(bad);
+    assert.equal(r.status, 400, JSON.stringify(bad)); assert.ok(r.body.error);
+  }
+  for (const stale of [[{ index: 0, raw: '9 cups flour' }], [{ index: 40, raw: 'x' }], [{ index: 2, raw: '1 1/2 cups milk' }, { index: 0, raw: 'gone' }]]) {
+    const r = await add(stale);
+    assert.equal(r.status, 409); assert.match(r.body.error, /edited since you opened it, so nothing was added/);
+  }
+  assert.equal(kitchen.shopping().length, 0, 'nothing slipped in');
+  const milk = [{ index: 2, raw: '1 1/2 cups milk' }];
+  let r = await add([...milk, ...milk]);
+  assert.deepEqual([r.status, r.body.added, r.body.merged], [200, 1, 0]);
+  assert.deepEqual(r.body.items.map((i) => [i.name, i.qty, i.sources[0].title]), [['milk', 3, 'Pancakes']], 'scaled; the same line twice counts once');
+  r = await add(milk);
+  assert.deepEqual([r.body.added, r.body.merged, r.body.items.length, r.body.items[0].qty], [0, 1, 1, 6], 'merges as before');
+  assert.match(JSON.stringify(audit.at(-1)), /1 1\/2 cups milk/);
 });
 
 test('routes: week plan and the week to the list', async () => {
@@ -517,15 +540,16 @@ test('web: quantities, units, editor lines, week start', () => {
 test('web: wiring (More link, view, stylesheet, cache version)', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/kitchen-view\.js\?v=123'\)/);
+  assert.match(app, /import\('\.\/kitchen-view\.js\?v=124'\)/);
   assert.match(app, /\['kitchen', 'Kitchen', 'restaurant'\]/, 'Kitchen is a primary tab');
   assert.match(app, /\['lab', 'Lab', 'monitoring', 'metrics'/, 'Lab lives under More');
   assert.match(app, /S\.me\.kitchen === true/);
   assert.match(html, /<section id="view-kitchen" class="view panelui">/);
-  assert.match(html, /kitchen\.css\?v=123/);
+  assert.match(html, /kitchen\.css\?v=124/);
   assert.doesNotMatch(html, /\?v=9[234]\b/);
   const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
-  assert.match(kv, /kitchen-lightbox\.js\?v=123/);
+  assert.match(kv, /kitchen-lightbox\.js\?v=124/);
+  assert.match(kv, /kitchen-pick\.js\?v=124/);
   assert.match(kv, /class="khero" data-zoom/);
   assert.match(readFileSync(new URL('../web/assets/kitchen.css', import.meta.url), 'utf8'), /\.klight\{[^}]*touch-action:none/);
 });

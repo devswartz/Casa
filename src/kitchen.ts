@@ -886,12 +886,22 @@ export class Kitchen {
     return this.db.prepare('DELETE FROM kitchen_shopping WHERE checked = 1').run().changes;
   }
 
-  /** Add a recipe's ingredients (scaled to `servings` when the recipe has a serving count). */
-  addRecipeToShopping(id: number, servings: number | null, user: string) {
+  /**
+   * Add a recipe's ingredients (scaled to `servings` when the recipe has a serving count).
+   * `pick` = only these lines, each by its place in the recipe plus its text; a line that no
+   * longer reads that way (the recipe was edited meanwhile) refuses the whole request.
+   */
+  addRecipeToShopping(id: number, servings: number | null, user: string, pick: Array<{ index: number; raw: string }> | null = null) {
     const r = this.getRecipe(id, user);
     if (!r) return null;
+    let chosen = r.ingredients as Ingredient[];
+    if (pick) {
+      if (pick.some((p) => chosen[p.index]?.raw !== p.raw)) throw new KitchenError(409, 'This recipe was edited since you opened it, so nothing was added. Cancel and pick again.');
+      const want = new Set(pick.map((p) => p.index));
+      chosen = chosen.filter((_, n) => want.has(n));
+    }
     const factor = servings && r.servings ? servings / r.servings : 1;
-    const lines = scaleIngredients<Ingredient>(r.ingredients as Ingredient[], factor).map((i) => ({ name: i.name, qty: i.qty_max ?? i.qty, unit: i.unit, note: null }));
+    const lines = scaleIngredients<Ingredient>(chosen, factor).map((i) => ({ name: i.name, qty: i.qty_max ?? i.qty, unit: i.unit, note: null }));
     return this.addToShopping(lines, user, { recipe_id: r.id, title: r.title });
   }
 

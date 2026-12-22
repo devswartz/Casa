@@ -615,10 +615,14 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     const id = idOf(req.body?.recipe_id);
     const servings = req.body?.servings === undefined || req.body?.servings === null ? null : Number(req.body.servings);
     if (servings !== null && !(Number.isFinite(servings) && servings > 0)) return reply.code(400).send({ error: 'servings must be a positive number' });
-    const r = id ? kitchen.addRecipeToShopping(id, servings, p.user) : null;
+    // Always an explicit choice: without one nothing is added (never "all of them" by default).
+    const pick = req.body?.ingredients;
+    if (!Array.isArray(pick) || !pick.length) return reply.code(400).send({ error: 'Choose which ingredients to add (reload the page if you were not asked).' });
+    if (!pick.every((x: any) => Number.isInteger(x?.index) && x.index >= 0 && typeof x.raw === 'string')) return reply.code(400).send({ error: 'ingredients must be a list of {index, raw}' });
+    const r = id ? kitchen.addRecipeToShopping(id, servings, p.user, pick) : null;
     if (!r) return notFound(reply);
     added('recipe', p.user);
-    log(p, 'POST /api/v1/kitchen/shopping/from-recipe', String(id), { servings, ...r });
+    log(p, 'POST /api/v1/kitchen/shopping/from-recipe', String(id), { servings, picked: pick.map((x: any) => x.raw).join(', ').slice(0, 300), ...r });
     return { ...listView(), ...r };
   }));
 

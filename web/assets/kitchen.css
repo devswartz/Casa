@@ -297,6 +297,31 @@
 .klight-bar{position:absolute;bottom:max(18px,env(safe-area-inset-bottom));left:0;right:0;display:flex;justify-content:center;gap:18px;pointer-events:none}
 .klight-bar button{position:static;pointer-events:auto;font-size:24px}
 .klight-bar button:disabled{opacity:.4}
+
+/* ---- pick ingredients for the list (kitchen-pick.js); a bottom sheet on <body> */
+.kpick{--k-acc:hsl(28 90% 62%);position:fixed;inset:auto 0 0;width:100%;max-width:620px;max-height:min(88vh,760px);max-height:min(88dvh,760px);margin:0 auto;padding:0;border:0;box-sizing:border-box;
+  border-radius:24px 24px 0 0;background:#181c24;color:var(--ink);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.16);overflow:hidden}
+.kpick[open]{display:flex;flex-direction:column}
+.kpick::backdrop{background:rgba(6,9,14,.62)}
+.kpick button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.kpick button:disabled{opacity:.5;cursor:default}
+.kpick :focus-visible{outline:2.5px solid var(--k-acc);outline-offset:-2px}
+.kpick header{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 10px 8px 18px;flex:none}
+.kpick h3{margin:0;font-size:18px;font-weight:680}
+.kpick [data-pick-all]{min-height:44px;padding:0 10px;color:var(--k-acc);font-weight:600;font-size:14px;white-space:nowrap}
+.kpick ul{list-style:none;margin:0;padding:0 18px;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;flex:1 1 auto;min-height:0}
+.kpick li{border-bottom:.75px solid rgba(255,255,255,.07)}
+.kpick li:last-child{border-bottom:0}
+.kpick li.kgrp{padding:14px 0 6px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2);font-weight:700}
+.kpick label{display:flex;align-items:center;gap:12px;min-height:48px;padding:6px 0;box-sizing:border-box;font-size:16px;line-height:1.35;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.kpick label span{min-width:0;overflow-wrap:anywhere}
+.kpick input{width:24px;height:24px;margin:0;flex:none;accent-color:var(--k-acc)}
+.kpick b{color:var(--k-acc);font-weight:650}
+.kpick small{color:var(--mute)}
+.kpick .kpick-err{margin:8px 18px 0;padding:11px 14px;border-radius:16px;background:rgba(255,120,100,.14);color:var(--warn);font-size:14px;line-height:1.4;flex:none}
+.kpick footer{display:flex;gap:10px;flex:none;padding:12px 18px calc(12px + env(safe-area-inset-bottom));border-top:.75px solid rgba(255,255,255,.1)}
+.kpick footer button{text-align:center;min-height:48px;border-radius:999px;font-weight:650;font-size:15px;padding:0 18px;background:rgba(255,255,255,.11)}
+.kpick footer [data-pick-add]{flex:1;background:var(--k-acc);color:#1b1208}
 #view-kitchen .kmerged{flex-wrap:wrap}
 #view-kitchen .kmbody{flex:1;min-width:0;padding-left:12px}
 #view-kitchen .kmchips{display:flex;flex-wrap:wrap;gap:6px;padding:0 4px 8px}

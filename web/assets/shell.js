@@ -25,7 +25,7 @@
 export const DESKTOP = '(min-width: 1024px)';
 
 /** The worker's URL. `?v=` is stamped with the asset hash by the image build. */
-export const SW_URL = '/sw.js?v=123';
+export const SW_URL = '/sw.js?v=124';
 
 /**
  * Are we inside CasaHub, the native iOS shell?
@@ -160,6 +160,8 @@ function wireKeys(win, doc) {
   win.addEventListener('keydown', (ev) => {
     if (ev.defaultPrevented || ev.isComposing) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    // An open modal <dialog> (Kitchen's ingredient picker) has the keys: Escape closes it, not the page behind.
+    if (doc.querySelector('dialog[open]')) return;
     let done = false;
     if (ev.key === 'Escape') {
       done = escape(doc);

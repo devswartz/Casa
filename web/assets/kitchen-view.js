@@ -4,7 +4,8 @@
  * Design and API: docs/kitchen.md. Server: src/kitchen-routes.ts.
  *
  *   #kitchen              recipes (search, favourites, tags, import, new)
- *   #kitchen/r/<id>       one recipe (scale servings, add to list, plan it)
+ *   #kitchen/r/<id>       one recipe (scale servings, pick ingredients for the
+ *                         list in a sheet (kitchen-pick.js), plan it)
  *   #kitchen/edit/<id>    edit; #kitchen/edit/new a new one (or an imported draft)
  *   #kitchen/add[?url=&text=&title=&photo=1|image=<id>&share=<id>]
  *                         Add recipe: paste a link or text, pick or paste a
@@ -31,10 +32,11 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=123';
-import { svg } from './icons.js?v=123';
-import { createReceipts } from './receipts-view.js?v=123';
-import { openLightbox } from './kitchen-lightbox.js?v=123';
+import { esc } from './parts.js?v=124';
+import { svg } from './icons.js?v=124';
+import { createReceipts } from './receipts-view.js?v=124';
+import { openLightbox } from './kitchen-lightbox.js?v=124';
+import { openPicker } from './kitchen-pick.js?v=124';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -190,6 +192,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     week: mondayOf(todayIso()), plan: null, planErr: null, adding: null,
   };
   let timer = null;
+  let picker = null; // the open ingredient picker, if any
   const el = () => host();
 
   async function call(path, opts = {}) {
@@ -360,7 +363,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
           ${r.servings ? `<button type="button" class="kround" data-serv="-1" aria-label="Fewer servings">−</button><b>${fmtQty(want)}</b><button type="button" class="kround" data-serv="1" aria-label="More servings">+</button>${want !== r.servings ? `<button type="button" class="klink" data-serv="reset">reset to ${fmtQty(r.servings)}</button>` : ''}`
             : '<small>not set (edit the recipe to scale it)</small>'}</div>
         <h4>Ingredients</h4><ul class="king">${ings || '<li class="empty">none</li>'}</ul>
-        <div class="krow"><button type="button" class="kbtn pri" data-to-list>${svg('shopping_cart')}<span>Add to shopping list</span></button></div>
+        <div class="krow"><button type="button" class="kbtn pri" data-to-list${ings ? '' : ' disabled'}>${svg('shopping_cart')}<span>Add to shopping list</span></button></div>
       </div>
       ${steps ? `<div class="kcard"><h4>Steps</h4><ol class="ksteps">${steps}</ol></div>` : ''}
       ${r.notes ? `<div class="kcard"><h4>Notes</h4><p class="kdesc">${esc(r.notes)}</p></div>` : ''}
@@ -873,11 +876,24 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       paint(); return;
     }
     if (t.closest('[data-to-list]') && r) {
-      try {
-        const d = await call('/api/v1/kitchen/shopping/from-recipe', json('POST', { recipe_id: r.id, servings: S.want ?? r.servings ?? null }));
-        S.shop = d;
-        say(`Added to the shopping list: ${d.added} new, ${d.merged} merged with what was there.`);
-      } catch (e) { say(e.message, true); }
+      const want = S.want ?? r.servings ?? null;
+      const f = factorFor(r.servings, want);
+      S.note = null; paint();
+      picker = openPicker({
+        rows: (r.ingredients || []).map((i, index) => ({ index, raw: i.raw, name: i.name, note: i.note, grp: i.grp || null,
+          amount: amount(i.qty === null ? null : i.qty * f, i.qty_max === null ? null : i.qty_max * f, i.unit) })),
+        onAdd: async (rows) => {
+          try {
+            const d = await call('/api/v1/kitchen/shopping/from-recipe', json('POST', { recipe_id: r.id, servings: want, ingredients: rows.map(({ index, raw }) => ({ index, raw })) }));
+            S.shop = d;
+            say(`Added to the shopping list: ${d.added} new, ${d.merged} merged with what was there.`);
+          } catch (e) {
+            // Edited meanwhile: fetch it again so the next pick shows the current lines.
+            if (e.status === 409 && S.recipe?.id === r.id) void loadRecipe(r.id);
+            throw e;
+          }
+        },
+      });
       return;
     }
     if (t.closest('[data-read-photo]') && r && S.reading !== r.id) {
@@ -1176,6 +1192,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   return {
     show(r) {
       S.on = true;
+      picker?.close(); picker = null;
       wire();
       const prev = S.route;
       if (r !== prev || !S.on) S.note = (r.startsWith('kitchen/r/') && prev.startsWith('kitchen/edit')) || (r.startsWith('kitchen/receipts') && prev.startsWith('kitchen/receipts')) ? S.note : null;
@@ -1183,6 +1200,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     },
     hide() {
       S.on = false;
+      picker?.close(); picker = null;
       if (timer) { clearInterval(timer); timer = null; }
     },
   };
