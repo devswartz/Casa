@@ -19,8 +19,14 @@ const poiKind = (t) => { for (const k of POI) if (t[k] && !SKIP[k]?.test(t[k])) 
 
 const f = new PbfFile(src);
 const ways = [], streets = [], areas = [], restr = [];
+// Large sites (airports, parks) are relations made of ways seen earlier: remember one node of each way, by rising way id.
+const wayIds = [], wayNode = [];
+const wayStart = (id) => { let a = 0, b = wayIds.length - 1; while (a <= b) { const c = (a + b) >> 1; if (wayIds[c] === id) return wayNode[c]; if (wayIds[c] < id) a = c + 1; else b = c - 1; } return null; };
+// A few points of the outline: their middle is where the place is.
+const some = (l, n = 4) => l.length <= n ? l : Array.from({ length: n }, (_, i) => l[Math.floor((i * l.length) / n)]);
 f.rest((id, t, refs) => {
-  const h = t.highway;
+  const h = t.highway; // refs() can be read once.
+  const r0 = h ? null : refs(); if (r0) { wayIds.push(id); wayNode.push(r0[0]); }
   if (h && (DRIVE.has(h) || LOCAL.has(h))) {
     const r = refs();
     if (DRIVE.has(h)) {
@@ -31,8 +37,14 @@ f.rest((id, t, refs) => {
     if (t.name) streets.push({ name: t.name, n: r[r.length >> 1], len: r.length });
     return;
   }
-  if (t.name) { const k = poiKind(t); if (k) areas.push({ name: t.name, k, city: t['addr:city'], street: t['addr:street'], no: t['addr:housenumber'], n: refs()[0] }); }
+  if (t.name) { const k = poiKind(t); if (k) areas.push({ name: t.name, k, city: t['addr:city'], street: t['addr:street'], no: t['addr:housenumber'], ns: some(r0 ?? refs()) }); }
 }, (id, t, members) => {
+  if (t.type === 'multipolygon' || t.type === 'boundary') {
+    const k = t.name && poiKind(t); if (!k) return;
+    const ns = some(members().filter((x) => x.type === 1 && x.role !== 'inner').map((x) => wayStart(x.ref)).filter((x) => x !== null), 12);
+    if (ns.length) areas.push({ name: t.name, k, city: t['addr:city'], street: t['addr:street'], no: t['addr:housenumber'], ns });
+    return;
+  }
   if (t.type !== 'restriction') return;
   const r = t.restriction || t['restriction:motorcar'];
   if (!/^(no|only)_/.test(r || '') || /motorcar|motor_vehicle/.test(t.except || '')) return;
@@ -47,7 +59,7 @@ console.log(`${src}: ${ways.length} roads, ${streets.length} named streets, ${ar
 const need = [];
 for (const w of ways) for (const n of w.n) need.push(n);
 for (const s of streets) need.push(s.n);
-for (const a of areas) need.push(a.n);
+for (const a of areas) need.push(...a.ns);
 let ids = Float64Array.from(need).sort(); need.length = 0;
 let m = 0; for (let i = 0; i < ids.length; i++) if (i === 0 || ids[i] !== ids[i - 1]) ids[m++] = ids[i];
 ids = ids.slice(0, m);

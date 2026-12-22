@@ -205,6 +205,6 @@ for (const x of restr) {
   const i = osm(x.via); const v = i === undefined || node[i] < 0 ? -1 : re[node[i]]; if (v < 0) continue;
   for (const a of inAt.get(v) ?? []) if (x.from.includes(wayAtIn[a])) for (const b of outAt.get(v) ?? []) { const hit = x.to.includes(wayAtOut[b]); if (edges[a].twin === b) continue; if (x.only ? !hit && x.to.some((w) => (outAt.get(v) ?? []).some((o) => wayAtOut[o] === w)) : hit) bans.push([map[a], map[b]]); }
 }
-const { graph, geo } = encodeGraph({ nodes: N2, edges: E2, bans, meta: { mapDate, built: new Date().toISOString().slice(0, 10), states: ['Illinois', 'Indiana', 'Ohio'] } });
+const { graph, geo } = encodeGraph({ nodes: N2, edges: E2, bans, meta: { date: mapDate, area: 'Illinois, Indiana and Ohio', built: new Date().toISOString().slice(0, 10), states: ['Illinois', 'Indiana', 'Ohio'] } });
 writeFileSync(join(outDir, 'graph.bin'), graph); writeFileSync(join(outDir, 'geo.bin'), geo);
 say(`${N2.length} junctions kept, ${bans.length} banned turns; graph.bin ${(graph.length / 1e6).toFixed(1)} MB, geo.bin ${(geo.length / 1e6).toFixed(1)} MB`);
