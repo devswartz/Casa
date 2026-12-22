@@ -190,6 +190,14 @@ test('audiobooks: home, detail, play, seek a file, sync and close, resume', asyn
   // per person: someone else's shelf is untouched
   assert.equal((await get('/api/v1/books/home', { 'x-user': 'someone' })).json().continue_listening.length, 1);
   assert.equal((await get('/api/v1/books/items/nope')).statusCode, 404);
+
+  // Mark finished and back, without a session.
+  const mark = async (finished) => (await post('/api/v1/books/items/demo-keeper/finished', { finished }, { 'x-user': 'someone' })).json().progress;
+  assert.equal((await mark(true)).finished, true);
+  assert.equal((await get('/api/v1/books/home', { 'x-user': 'someone' })).json().continue_listening.length, 0);
+  const undone = await mark(false);
+  assert.equal(undone.finished, false);
+  assert.equal(undone.position_sec, 101);
 });
 
 test('the live demo has NO signing secret, and covers, audio, posters and the clip still load', async () => {

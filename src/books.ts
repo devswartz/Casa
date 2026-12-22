@@ -539,6 +539,40 @@ export class Books {
     };
   }
 
+  /**
+   * The person says this book is finished (with minutes left, say), or takes
+   * that back. It is their own ABS progress on this one item (edition).
+   *
+   * ABS leaves the position alone when marking finished, but zeroes it when
+   * un-finishing, so the place is read first and written back: an undo lands
+   * where they were. The answer is read back from ABS, never assumed.
+   */
+  async setFinished(user: string, id: string, finished: boolean): Promise<{ ok: true; progress: Progress }> {
+    const item = await this.item(user, id);
+    const read = async () => Books.progressMap(await this.me(user)).get(id);
+    const patch = (body: Record<string, unknown>) => this.abs(user, `/api/me/progress/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(body) }, false);
+    const before = finished ? undefined : await read();
+    if (finished) await patch({ isFinished: true });
+    else if (before?.isFinished) {
+      await patch({ isFinished: false });
+      const at = Number(before.currentTime) || 0;
+      const duration = Number(item.media.duration) || Number(before.duration) || 0;
+      // Within 10 s of the end ABS would mark it finished again; start over then.
+      if (at > 0 && duration - at >= 10) {
+        try { await patch({ currentTime: at, progress: at / duration }); } catch (e) {
+          if (!(e instanceof BooksError)) throw e;
+          throw new BooksError(e.status, e.code, e.service, `marked unfinished, but your place in the book could not be restored: ${e.reason}`);
+        }
+      }
+    }
+    const after = progressOf(await read());
+    if (after.finished !== finished) {
+      throw new BooksError(502, 'upstream_error', 'audiobookshelf', `Audiobookshelf accepted the request but still shows the book as ${after.finished ? 'finished' : 'not finished'}`);
+    }
+    return { ok: true, progress: after };
+  }
+
   /** A session is touched only by the person who opened it. ABS refuses a
    *  non-admin key on somebody else's session, but an admin key (Devon's)
    *  would be let through, so casa checks too. */

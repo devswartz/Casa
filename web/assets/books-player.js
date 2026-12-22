@@ -24,14 +24,14 @@
  * (window.casaAudioEvent); everything else here, the UI and the sync, is the
  * same. `localStorage['casa.books.native'] = '0'` forces the web player.
  */
-import { svg } from './icons.js?v=122';
-import { wireArt } from './media-view.js?v=122';
-import { wirePhotos } from './photo-viewer.js?v=122';
+import { svg } from './icons.js?v=123';
+import { wireArt } from './media-view.js?v=123';
+import { wirePhotos } from './photo-viewer.js?v=123';
 import {
   SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, editionBook, editionsWith, errorHtml, miniHtml, nextChapterTarget, normSession,
   playerHtml, prevChapterTarget, sleepPop, sleepText, speedLabel, speedPop, trackAt,
-} from './books-view.js?v=122';
-import { normError } from './movies-view.js?v=122';
+} from './books-view.js?v=123';
+import { normError } from './movies-view.js?v=123';
 
 const P = '/api/v1/books';
 const SYNC_EVERY_MS = 15_000;
@@ -43,7 +43,7 @@ const NATIVE = nativeBridge();
 const DEVICE = NATIVE ? 'casa-ios' : 'casa-web';
 const BACK = 15, FWD = 30;
 
-export function createBooksPlayer({ api, onChange = () => {} }) {
+export function createBooksPlayer({ api, onChange = () => {}, onFinish = () => {} }) {
   let S = null;                 // the loaded book: { book, sess, tracks, chapters, duration, ti, listened, ... }
   let speed = clampSpeed(safeGet(SPEED_KEY));
   let sleep = null;             // { mode: 'min', minutes, until } | { mode: 'chapter', chapter }
@@ -467,6 +467,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
     const pop = $(sheet, 'pop');
     if (p === 'collapse') return collapse();
     if (p === 'toggle') return toggle();
+    if (p === 'finish') { const id = S.book.id; collapse(); return onFinish(id); }
     if (p === 'back') return seek(pos() - BACK);
     if (p === 'fwd') return seek(pos() + FWD);
     if (p === 'prevch') return seek(prevChapterTarget(S.chapters, pos()));
@@ -581,14 +582,16 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   const edLabel = (b) => (b.editions || []).find((e) => e.id === b.id)?.label || b.title;
   function paintLoading(on) { sheet.classList.toggle('loading', on); mini.classList.toggle('loading', on); }
 
-  /** Stop and forget the book (saves the position first). */
+  /** Stop and forget the book (saves the position first). Resolves to that save's failure, if any. */
   async function stop() {
-    if (!S) return;
-    gen++;                           // an open still on its way closes its session instead
+    if (!S) return null;
+    const s = S, my = ++gen;         // an open still on its way closes its session instead
     clearTimeout(sleep?.t); sleep = null;
-    await leave();
+    const failed = await leave();
+    if (my !== gen || S !== s) return failed;    // another book was tapped meanwhile
     if (NATIVE) send({ op: 'stop' });
     S = null; mini.hidden = true; collapse(); document.body.classList.remove('bk-mini-on'); onChange();
+    return failed;
   }
 
   return {

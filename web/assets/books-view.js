@@ -20,10 +20,10 @@
  *   Session { session_id, current_sec, duration_sec, tracks: Track[], chapters }
  *   Track   { index, offset_sec, duration_sec, url, mime }
  */
-import { esc } from './parts.js?v=122';
-import { svg } from './icons.js?v=122';
-import { artEnd, artHtml, sampleNoteHtml } from './media-view.js?v=122';
-import { clock, emptyHtml, errorHtml } from './movies-view.js?v=122';
+import { esc } from './parts.js?v=123';
+import { svg } from './icons.js?v=123';
+import { artEnd, artHtml, sampleNoteHtml } from './media-view.js?v=123';
+import { clock, emptyHtml, errorHtml } from './movies-view.js?v=123';
 
 export { clock, emptyHtml, errorHtml };
 
@@ -48,7 +48,7 @@ export const coverUrl = (url) => url || '';
 
 /* ----------------------------------------------------------- the wire -- */
 
-function normProgress(p, duration) {
+export function normProgress(p, duration) {
   if (!p) return { current_sec: 0, pct: 0, finished: false };
   const cur = num(p.position_sec, p.current_sec, p.current_time_sec) ?? 0;
   let pct = num(p.pct, p.percent, p.progress_pct);
@@ -269,8 +269,9 @@ export function gridHtml(books, q = '') {
     : emptyHtml(q ? `No audiobook matches “${q}”.` : 'No audiobooks yet.');
 }
 
-/** Book page. `now` = { id, sec } of what is loaded in the player, to mark its chapter. */
-export function detailHtml(d, now = null) {
+/** Book page. `now` = { id, sec } of what is loaded in the player, to mark its chapter.
+ *  `mark` = { id, busy, error } while (or after failing to) mark it finished or not. */
+export function detailHtml(d, now = null, mark = null) {
   const here = now && now.id === d.id;
   const at = here ? now.sec : d.progress.current_sec;
   const started = !d.progress.finished && d.progress.current_sec > 5;
@@ -278,8 +279,12 @@ export function detailHtml(d, now = null) {
   const meta = [d.duration_sec ? hm(d.duration_sec) : '', d.chapters.length ? `${d.chapters.length} chapters` : '', d.year].filter(Boolean).map(esc).join(' · ');
   const prog = d.progress.finished ? '<p class="bk-pline">Finished</p>'
     : started ? `<div class="bk-pline"><span class="bk-rbar">${bar(d.progress.pct)}</span><small>${Math.round(d.progress.pct)}% · ${esc(hm(d.duration_sec - d.progress.current_sec))} left</small></div>` : '';
+  const m = mark?.id === d.id ? mark : null;
+  const off = m?.busy ? ' disabled' : '';
   const btn = here ? `<button type="button" class="mv-go" data-openplayer="1">${svg('headphones')}Now playing</button>`
-    : `<button type="button" class="mv-go" data-playbook="${esc(d.id)}">${svg('play_arrow')}${started ? `Resume ${clock(d.progress.current_sec)}` : d.progress.finished ? 'Listen again' : 'Play'}</button>`;
+    : `<button type="button" class="mv-go" data-playbook="${esc(d.id)}"${off}>${svg('play_arrow')}${started ? `Resume ${clock(d.progress.current_sec)}` : d.progress.finished ? 'Listen again' : 'Play'}</button>`;
+  const fin = d.progress.finished;
+  const markBtn = `<button type="button" class="mv-alt" data-finished="${fin ? '0' : '1'}"${off}>${svg(fin ? 'replay' : 'check')}${m?.busy ? 'Saving…' : fin ? 'Mark unfinished' : 'Mark finished'}</button>`;
   return `<section class="bk-hero">
       <div class="bk-hbg" style="${d.cover ? `background-image:url('${esc(coverUrl(d.cover, 120))}')` : ''}"></div>
       ${cover(d, 480, { cls: 'big', eager: true, photo: true })}${artEnd}
@@ -289,7 +294,8 @@ export function detailHtml(d, now = null) {
       ${d.narrator ? `<p class="bk-meta">Narrated by ${esc(d.narrator)}</p>` : ''}
       ${d.series ? `<p class="bk-meta">${esc(d.series)}</p>` : ''}
       <p class="bk-meta">${meta}</p>
-      ${prog}<div class="mv-acts bk-acts">${btn}</div>
+      ${prog}<div class="mv-acts bk-acts">${btn}${markBtn}</div>
+      ${m?.error ? errorHtml(m.error, { retry: false }) : ''}
     </section>
     <section class="mv-body">
       ${d.description ? `<details class="bk-desc"><summary><p>${esc(d.description)}</p></summary></details>` : ''}
@@ -340,6 +346,7 @@ export function playerHtml(b, chapters, duration) {
     <div class="bkp-opts">
       <button type="button" data-p="speed">${svg('speed')}<span data-r="speed">1×</span></button>
       <button type="button" data-p="sleep">${svg('bedtime')}<span data-r="sleep">Sleep</span></button>
+      <button type="button" data-p="finish">${svg('check')}<span>Mark finished</span></button>
     </div>
     <div class="bkp-pop" data-r="pop" hidden></div>
   </div>`;

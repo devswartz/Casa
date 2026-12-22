@@ -239,6 +239,13 @@ export class DemoBooks extends Books {
     };
   }
 
+  override async setFinished(user: string, id: string, finished: boolean): Promise<{ ok: true; progress: Progress }> {
+    const b = this.find(id);
+    const p = this.progressOf(user).get(b.slug);
+    this.progressOf(user).set(b.slug, { pos: p?.pos ?? 0, finished, last: this.clock() });
+    return { ok: true, progress: this.shape(user, b).progress };
+  }
+
   private own(user: string, sid: string): DemoBook {
     const s = this.demoSessions.get(sid);
     if (!s || s.user !== user) throw new BooksError(404, 'not_found', 'audiobookshelf', 'no such listening session');

@@ -383,3 +383,21 @@ test('native engine: pause A, close, then a NEW numbered load for B with B\'s me
   assert.equal(p.now().sec, 55);
   assert.deepEqual([...abs.open.values()], ['B']);
 });
+
+test('stop (used before Mark finished) saves and closes the session, and nothing saves after it', async () => {
+  const { p, abs, live } = await setup();
+  await p.start(book); await settle();
+  live().currentTime = 560;
+  assert.equal(await p.stop(), null); await settle();
+  assert.deepEqual(abs.calls.map((c) => c.kind), ['play', 'close']);
+  assert.equal(abs.progress.A, 560);
+  assert.equal(abs.open.size, 0);
+  assert.equal(p.now(), null);
+});
+
+test('stop reports a close that failed', async () => {
+  const { p, abs } = await setup();
+  await p.start(book); await settle();
+  abs.hooks.close = () => 'throw';
+  assert.match((await p.stop()).reason, /Could not reach casa/);
+});
