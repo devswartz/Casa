@@ -19,17 +19,76 @@
  *     read before any branch is deleted, so a branch checked out anywhere else
  *     is left alone (this box's rule, feedback_concurrent_sessions.md).
  */
-import { execFile } from 'node:child_process';
-import { mkdir, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { mkdir, readdir, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
 
-/** Runs git and resolves { code, stdout, stderr }; never rejects on a non-zero exit. */
-export function runGit(args, { cwd, env } = {}) {
+/** A large checkout (LFS, many files) takes minutes: two minutes killed worker starts at 5%. */
+export const DEFAULT_GIT_TIMEOUT_MS = 600_000;
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const KILL_GRACE_MS = 5_000;
+
+/** env CASA_GIT_TIMEOUT_MS: a whole number of ms a timer can hold, else the default. */
+export function gitTimeoutMs(env = process.env) {
+  const n = Number(env.CASA_GIT_TIMEOUT_MS);
+  return Number.isInteger(n) && n > 0 && n <= 2_147_483_647 ? n : DEFAULT_GIT_TIMEOUT_MS;
+}
+
+/**
+ * git and everything it started: `worktree add` checks out in child processes
+ * (and LFS filters under those), which outlive a kill of git alone and go on
+ * filling the worktree. POSIX: the process group. Windows: the pid tree.
+ */
+function killTree(child, signal) {
+  if (process.platform === 'win32') {
+    execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true }, () => {});
+    return;
+  }
+  try { process.kill(-child.pid, signal); } catch { /* already gone */ }
+}
+
+/**
+ * Runs git and resolves { code, stdout, stderr }; never rejects on a non-zero
+ * exit. Past the time limit the whole process tree is killed, and the result
+ * (resolved once it is gone) also carries timedOut: true.
+ */
+export function runGit(args, { cwd, env, timeoutMs = gitTimeoutMs() } = {}) {
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, env, maxBuffer: 16 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
-      resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
-    });
+    const out = { stdout: [], stderr: [] };
+    let bytes = 0;
+    let timedOut = false;
+    let overflow = false;
+    const timers = [];
+    const done = (code) => {
+      for (const t of timers) clearTimeout(t);
+      const stdout = Buffer.concat(out.stdout).toString();
+      let stderr = Buffer.concat(out.stderr).toString();
+      if (timedOut) stderr = `timed out after ${Math.round(timeoutMs / 1000)} s (env CASA_GIT_TIMEOUT_MS)\n${stderr}`;
+      resolve({ code: timedOut || overflow ? code || 1 : code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
+    };
+    let child;
+    try {
+      child = spawn('git', args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    } catch (e) { out.stderr.push(Buffer.from(e.message)); done(1); return; }
+    for (const k of ['stdout', 'stderr']) {
+      child[k].on('data', (d) => {
+        bytes += d.length;
+        if (bytes <= MAX_OUTPUT_BYTES) out[k].push(d);
+        else if (!overflow) { overflow = true; killTree(child, 'SIGKILL'); }
+      });
+    }
+    timers.push(setTimeout(() => {
+      timedOut = true;
+      killTree(child, 'SIGTERM');
+      timers.push(setTimeout(() => {
+        killTree(child, 'SIGKILL');
+        // A process that left the group can still hold the pipes open.
+        timers.push(setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, KILL_GRACE_MS));
+      }, KILL_GRACE_MS));
+    }, timeoutMs));
+    child.on('error', (e) => { out.stderr.push(Buffer.from(e.message)); });
+    child.on('close', (code) => done(typeof code === 'number' && code >= 0 ? code : 1));
   });
 }
 
@@ -92,6 +151,28 @@ export class Worktrees {
     const r = await this.g(cwd, ...args);
     if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
     return r.stdout.trim();
+  }
+
+  /**
+   * `git worktree add <flags> <path> <ref>`. One that timed out leaves a partial
+   * (and locked) checkout; retries would pile up full copies, so it is removed,
+   * with the branch this call made. A path that already held files is not ours.
+   */
+  async addWorktree(top, path, { newBranch = null, ref }) {
+    const occupied = await readdir(path).then((f) => f.length > 0, (e) => e.code !== 'ENOENT');
+    const newRef = newBranch && `refs/heads/${newBranch}`;
+    const hadBranch = newRef ? (await this.g(top, 'rev-parse', '--verify', '--quiet', newRef)).code === 0 : true;
+    const r = await this.g(top, 'worktree', 'add', ...(newBranch ? ['-b', newBranch] : []), path, ref);
+    if (!r.timedOut || occupied) return r;
+    // --force twice: git locks a worktree while it is still being added.
+    await this.g(top, 'worktree', 'remove', '--force', '--force', path);
+    try {
+      await rm(path, { recursive: true, force: true, maxRetries: 3 });
+    } catch (e) {
+      r.stderr = `${r.stderr.trim()}\nthe partial worktree ${path} could not be removed: ${e.message}`;
+    }
+    if (!hadBranch) await this.g(top, 'branch', '-D', newBranch);
+    return r;
   }
 
   /** The repository a directory sits in: { top, sub } or null for a non-git project. */
@@ -194,7 +275,8 @@ export class Worktrees {
     await mkdir(dirname(path), { recursive: true });
     const initial = await this.ensureInitialCommit(top);
     const base = await this.must(top, 'rev-parse', '--verify', `${fromBranch}^{commit}`);
-    await this.must(top, 'worktree', 'add', '-b', branch, path, base);
+    const r = await this.addWorktree(top, path, { newBranch: branch, ref: base });
+    if (r.code !== 0) throw new Error(`git worktree add failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
     return { path, branch, base, initial };
   }
 
@@ -217,7 +299,7 @@ export class Worktrees {
     const has = async (ref) => (await this.g(top, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`)).code === 0;
     const why = [];
     if (await has(`refs/heads/${branch}`)) {
-      const r = await this.g(top, 'worktree', 'add', path, branch);
+      const r = await this.addWorktree(top, path, { ref: branch });
       if (r.code === 0) return { path, branch, how: 'branch', from: branch, base: await this.must(path, 'rev-parse', 'HEAD') };
       // A branch that exists but cannot be checked out (checked out elsewhere): no silent fallback.
       throw new Error(`git worktree add ${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
@@ -233,7 +315,7 @@ export class Worktrees {
       } else why.push('no remote origin');
     }
     if (await has(remote)) {
-      const r = await this.g(top, 'worktree', 'add', '-b', branch, path, remote);
+      const r = await this.addWorktree(top, path, { newBranch: branch, ref: remote });
       if (r.code === 0) return { path, branch, how: 'origin', from: `origin/${branch}`, base: await this.must(path, 'rev-parse', 'HEAD') };
       why.push(`git worktree add from origin/${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
     }
@@ -242,7 +324,7 @@ export class Worktrees {
       tried.push(f);
       if (!(await has(f))) continue;
       const base = await this.must(top, 'rev-parse', '--verify', `${f}^{commit}`);
-      const r = await this.g(top, 'worktree', 'add', '-b', branch, path, base);
+      const r = await this.addWorktree(top, path, { newBranch: branch, ref: base });
       if (r.code === 0) return { path, branch, how: 'fresh', from: f, base };
       why.push(`git worktree add from ${f} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
       break;

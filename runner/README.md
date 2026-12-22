@@ -1162,6 +1162,10 @@ git in `src/worktree.mjs`).
   start whose `scope.paths` overlap a live worker's in the same repo starts
   anyway with a hint naming the other worker (any conflict shows at merge).
   Non-git projects get no worktree, and a warning.
+- **Git time limit:** each git command the runner runs for worktrees and merges
+  gets 10 minutes (env `CASA_GIT_TIMEOUT_MS`, in ms; a bad value means the
+  default). Past it, git and its children are killed, and a half-made worktree
+  and its new branch are removed, so a retry does not add another copy.
 - **Merge:** dry-run with `git merge-tree` first. It refuses, listing the
   files, on conflict, on a dirty target checkout, on a target on another
   branch, or on a worker with uncommitted files. Fast-forward when possible.

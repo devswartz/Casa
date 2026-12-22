@@ -4,9 +4,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { slug, WorktreeLocks } from '../src/worktree.mjs';
+import { slug, WorktreeLocks, Worktrees, runGit, gitTimeoutMs, DEFAULT_GIT_TIMEOUT_MS } from '../src/worktree.mjs';
 
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
 
@@ -184,4 +184,28 @@ test('WorktreeLocks: one at a time per key, other keys free; intents and settle'
   await assert.rejects(L.run('k', () => { throw new Error('x'); }), /x/);
   assert.equal(await L.run('k', () => 7), 7);
   assert.equal(WorktreeLocks.key('C:\\Users\\X\\wt\\'), 'c:/users/x/wt');
+});
+
+test('gitTimeoutMs: CASA_GIT_TIMEOUT_MS when it is a usable number, else 10 minutes', () => {
+  assert.equal(DEFAULT_GIT_TIMEOUT_MS, 600_000);
+  assert.equal(gitTimeoutMs({ CASA_GIT_TIMEOUT_MS: '900000' }), 900_000);
+  for (const v of [undefined, '', 'soon', '0', '-5', '1.5', 'Infinity', '3000000000']) {
+    assert.equal(gitTimeoutMs({ CASA_GIT_TIMEOUT_MS: v }), DEFAULT_GIT_TIMEOUT_MS, String(v));
+  }
+});
+
+test('create: a timed-out checkout is killed with its children and leaves no worktree or branch', { skip: process.platform === 'win32' && 'needs a POSIX hook' }, async () => {
+  const { base, repo } = makeRepo();
+  const late = join(base, 'late');
+  // A post-checkout hook stands in for the slow child of a big checkout.
+  const hook = join(repo, '.git', 'hooks', 'post-checkout');
+  writeFileSync(hook, `#!/bin/sh\nsleep 3\ntouch '${late}'\n`);
+  chmodSync(hook, 0o755);
+  const wt = new Worktrees({ root: join(base, 'worktrees'), env: GIT_ENV, git: (args, o) => runGit(args, { ...o, timeoutMs: 1000 }) });
+  await assert.rejects(wt.create({ top: repo, project: 'p', id: 'slow0001', task: 'slow', fromBranch: 'main' }), /git worktree add failed: timed out after 1 s/);
+  assert.equal(existsSync(join(base, 'worktrees', 'p', 'slow0001')), false);
+  assert.equal((await wt.list(repo)).length, 1);
+  assert.equal(git(repo, 'branch', '--list', 'casa/*'), '');
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.equal(existsSync(late), false, 'the child did not outlive the timeout');
 });
