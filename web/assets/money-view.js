@@ -6,8 +6,8 @@
  * This surface costs a passkey to open. The grant lasts fifteen minutes, so
  * the page is allowed to assume it will be read, not glanced at.
  */
-import { detailHead, esc, rowsHtml, statsHtml } from './parts.js?v=126';
-import { svg } from './icons.js?v=126';
+import { detailHead, esc, rowsHtml, statsHtml } from './parts.js?v=127';
+import { svg } from './icons.js?v=127';
 
 export function moneyHtml(d, m = d.month) {
   return `<div class="hero">
