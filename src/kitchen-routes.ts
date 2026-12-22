@@ -675,6 +675,9 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
 export function registerKitchenShare(app: FastifyInstance): void {
   app.get('/share/kitchen', async (req, reply) => reply.code(303).header('Cache-Control', 'no-store').redirect(shareRedirect((req.query ?? {}) as Record<string, unknown>), 303));
   app.register(async (sub) => {
+    // The demo's sign-in form (server.ts) registers a urlencoded parser app-wide, which
+    // this scope inherits; adding a second one throws at boot. Drop the inherited one here.
+    sub.removeContentTypeParser(['multipart/form-data', 'application/x-www-form-urlencoded']);
     sub.addContentTypeParser(['multipart/form-data', 'application/x-www-form-urlencoded'], { parseAs: 'buffer', bodyLimit: 25 * 1024 * 1024 }, (_req, body, done) => done(null, body));
     sub.post('/share/kitchen', { bodyLimit: 25 * 1024 * 1024 }, async (req, reply) => {
       const { fields, files } = Buffer.isBuffer(req.body) ? formFields(req.body, String(req.headers['content-type'] ?? '')) : { fields: (req.body ?? {}) as Record<string, string>, files: 0 };

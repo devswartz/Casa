@@ -334,3 +334,12 @@ test('web: wiring (Add button, route keeps case, manifest share target, sign-in 
   assert.ok(!safe.test('//evil.example/'));
   assert.ok(!safe.test('https://evil.example/'));
 });
+
+test('share: registers beside an app-wide urlencoded parser (the demo sign-in) without crashing', async () => {
+  const f = Fastify();
+  f.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => done(null, body));
+  registerKitchenShare(f);
+  const r = await f.inject({ method: 'POST', url: '/share/kitchen', payload: 'title=Chili', headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  assert.equal(r.statusCode, 303);
+  await f.close();
+});
