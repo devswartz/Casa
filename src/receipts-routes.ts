@@ -7,6 +7,7 @@ import {
   ReceiptError, Receipts, headerFor, householdView, last4, sha256, sureDuplicateNote, toCents,
   type LineIn, type LineKind, type Receipt, type ReceiptDraft,
 } from './receipts.js';
+import { LimitReached, type LlmSpend } from './llm-spend.js';
 import { extractReceipt, normDate, type ReceiptLlm } from './receipts-extract.js';
 
 const UPLOAD_MAX = 20 * 1024 * 1024;
@@ -50,6 +51,9 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   financeGate: (req: FastifyRequest, reply: FastifyReply) => Principal | null;
   llm: () => ReceiptLlm | null;
   model: string;
+  /** What Claude costs and its limits; who may see and change them. */
+  spend?: LlmSpend;
+  budgetAdmin?: (p: Principal) => boolean;
   /** Sure's transactions in a date range (both ends inclusive), or null when Money is not configured. */
   sureTxns: ((range: { start: string; end: string }) => Promise<SureTxn[]>) | null;
   /** Sure's category names for the budget picker, or null when Money is not configured. */
@@ -95,18 +99,27 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   /** Faults to show above the receipts; what is about bank links only to people with Money access. */
   const notices = (finance: boolean): string[] => {
     const shared = finance ? receipts.sureDuplicates() : [];
-    return shared.length ? [sureDuplicateNote(shared)] : [];
+    return [deps.spend?.notice('receipts'), shared.length ? sureDuplicateNote(shared) : null].filter((n): n is string => !!n);
   };
+
+  /** The Claude limits and what is spent, for admins only. */
+  const budget = (p: Principal) => (deps.spend && deps.budgetAdmin?.(p) ? { budget: deps.spend.caps() } : {});
 
   /* ------------------------------------------------------------- reading */
 
   /** Run an extractor over a stored receipt row; a failure is kept on the row, visibly. */
   const readInto = async (id: number, input: Parameters<typeof extractReceipt>[0], p: Principal, finance: boolean) => {
     try {
-      const ex = await extractReceipt(input, deps.llm(), deps.model);
+      const llm = deps.llm();
+      const ex = await extractReceipt(input, llm && ((i) => llm(i, { receipt_id: id, user: p.user })), deps.model);
       const check = receipts.saveDraft(id, ex.draft, { extractor: ex.extractor, by: p.user });
       return { ok: true as const, extractor: ex.extractor, check };
     } catch (e) {
+      if (e instanceof LimitReached) {
+        const reason = `Not read yet. ${e.message}`;
+        receipts.putOff(id, reason);
+        return { ok: false as const, status: 429, reason, finance };
+      }
       const reason = e instanceof ReceiptError ? e.message : `Reading failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`;
       receipts.fail(id, 'failed', reason);
       return { ok: false as const, status: e instanceof ReceiptError ? e.status : 500, reason, finance };
@@ -126,7 +139,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
       if (!kind) return reply.code(415).send({ error: 'That file is not a photo or a PDF casa can read (JPEG, PNG, WebP, HEIC or PDF).' });
       const sha = sha256(buf);
       const dup = receipts.bySha(sha);
-      if (dup && dup.status !== 'failed') {
+      if (dup && !dup.unread) {
         const seen = load(dup.id, finance);
         return reply.code(409).send({ error: seen ? `This receipt was already added (receipt ${dup.id}).` : 'This receipt was already added.', receipt_id: seen ? dup.id : null });
       }
@@ -185,11 +198,25 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
 
   /* ------------------------------------------------------------- viewing */
 
-  app.get('/api/v1/receipts', guard(async (req, _reply, _p, finance) => {
+  app.get('/api/v1/receipts', guard(async (req, _reply, p, finance) => {
     const month = typeof req.query?.m === 'string' && /^\d{4}-\d{2}$/.test(req.query.m) ? req.query.m : null;
     const list = receipts.list({ finance, month, limit: Number(req.query?.limit) || 100 })
       .map((r) => headerFor(r, finance));
-    return { receipts: list, finance, reader: deps.llm() ? 'claude' : 'parser-only', notices: notices(finance) };
+    return { receipts: list, finance, reader: deps.llm() ? 'claude' : 'parser-only', notices: notices(finance), ...budget(p) };
+  }));
+
+  /** An admin changes a spending limit: {scope, period, cap: "0.50"} in dollars. */
+  app.put('/api/v1/receipts/budget', guard(async (req, reply, p, finance) => {
+    if (!deps.spend || !deps.budgetAdmin?.(p)) return notFound(reply);
+    const { scope, period, cap } = req.body ?? {};
+    const m = /^\s*\$?\s*(\d{1,4}(?:\.\d{1,2})?)\s*$/.exec(String(cap ?? ''));
+    if (!m) return reply.code(400).send({ error: 'Give the limit in dollars, like 0.50.' });
+    try { deps.spend.setCap(String(scope), String(period), Math.round(Number(m[1]) * 100) * 10_000, p.user); } catch (e) {
+      if (e instanceof RangeError) return reply.code(400).send({ error: e.message });
+      throw e;
+    }
+    log(p, 'PUT /api/v1/receipts/budget', `${scope}/${period}`, { cap: m[1] });
+    return { notices: notices(finance), ...budget(p) };
   }));
 
   app.get('/api/v1/receipts/prices', guard(async (req, _reply, _p, finance) => {

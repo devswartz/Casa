@@ -15,8 +15,8 @@
  * "Could not read" with casa's reason and a Retry; nothing turns into an
  * empty receipt quietly.
  */
-import { esc } from './parts.js?v=128';
-import { svg } from './icons.js?v=128';
+import { esc } from './parts.js?v=129';
+import { svg } from './icons.js?v=129';
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -129,7 +129,7 @@ const STATUS = {
 };
 export const statusLabel = (s) => (STATUS[s] || [s, ''])[0];
 const chip = (s) => `<span class="rstat ${(STATUS[s] || ['', ''])[1]}">${esc(statusLabel(s))}</span>`;
-const storeOf = (r) => r.merchant || r.chain || (r.status === 'failed' ? 'Unread receipt' : 'Receipt');
+const storeOf = (r) => r.merchant || r.chain || (unread(r) ? 'Unread receipt' : 'Receipt');
 const dayOf = (iso) => {
   if (!iso) return 'no date';
   const d = new Date(`${String(iso).slice(0, 10)}T12:00:00`);
@@ -138,6 +138,20 @@ const dayOf = (iso) => {
 
 /** Faults a person has to know about, above the list (Kitchen and Money both show them). */
 export const noticesHtml = (list) => (list || []).map((n) => `<p class="kerr" role="alert">${esc(n)}</p>`).join('');
+
+/** Nothing was read off it: the reading failed, or was put off at a spending limit. */
+export const unread = (r) => r.status === 'failed' || (r.status !== 'confirmed' && !!r.error && !r.lines?.length);
+
+/** The Claude limits, for an admin: what is spent and a box to change each. */
+export function budgetHtml(caps) {
+  if (!caps?.length) return '';
+  const name = (c) => `${c.period === 'day' ? 'Today' : c.period === 'month' ? 'This month' : 'Old receipts, one time'}${c.scope === 'all' ? '' : ` (${c.scope})`}`;
+  const usd = (n) => (n / 1e6).toFixed(2);
+  return `<details class="kcard"${caps.some((c) => c.reached) ? ' open' : ''}><summary><b>Claude budget</b></summary>
+    <p class="rsmall">What reading receipts and matching list items may cost. At a limit casa stops asking Claude and says so.</p>
+    ${caps.map((c) => `<form class="krow" data-budget="${esc(c.scope)}|${esc(c.period)}"><label class="kfield grow"><span>${esc(name(c))}: $${usd(c.spent_microusd)} spent${c.reached ? ', limit reached' : ''}${c.proposed ? ' (suggested limit)' : ''}</span><input name="cap" inputmode="decimal" value="${usd(c.cap_microusd)}" required></label><button type="submit" class="kbtn">Save</button></form>`).join('')}
+  </details>`;
+}
 
 /** "Looks like receipt #12": the same store, day and total. A person decides; nothing is merged. */
 export function duplicateHtml(r) {
@@ -182,18 +196,18 @@ export function moneyReceiptsHtml(d, err, busy = false) {
  */
 export function createReceipts({ call, json, say, paint, go, ask }) {
   const R = {
-    list: null, listErr: null, notices: [], reader: null, finance: false,
+    list: null, listErr: null, notices: [], budget: null, reader: null, finance: false,
     cur: null, curErr: null, edit: null, check: null, busy: null, adding: null,
     cands: null, candsErr: null, cats: null,
   };
   const setCur = (r, finance) => {
     R.cur = r; R.finance = !!finance; R.curErr = null;
-    R.edit = r && r.status !== 'confirmed' && r.status !== 'failed' ? editOf(r) : null;
+    R.edit = r && r.status !== 'confirmed' && !unread(r) ? editOf(r) : null;
     R.cands = null; R.candsErr = null;
   };
 
   async function loadList() {
-    try { const d = await call('/api/v1/receipts'); R.list = d.receipts; R.reader = d.reader; R.notices = d.notices || []; R.finance = d.finance; R.listErr = null; } catch (e) { R.listErr = e.message; }
+    try { const d = await call('/api/v1/receipts'); R.list = d.receipts; R.reader = d.reader; R.notices = d.notices || []; R.budget = d.budget || null; R.finance = d.finance; R.listErr = null; } catch (e) { R.listErr = e.message; }
     paint();
   }
   async function loadOne(id) {
@@ -244,7 +258,7 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
     else if (!R.list) body = '<p class="empty">Loading…</p>';
     else if (!R.list.length) body = '<p class="empty">No receipts yet. Add a photo of one, or the PDF from an online order.</p>';
     else body = `<ul class="rlist kcard">${R.list.map(receiptRowHtml).join('')}</ul>`;
-    return noticesHtml(R.notices) + add + body;
+    return noticesHtml(R.notices) + add + body + budgetHtml(R.budget);
   }
 
   const inp = (f, v, attrs = '') => `<input data-rf="${f}" value="${esc(v)}" ${attrs}>`;
@@ -342,16 +356,16 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
     if (!r) return '<p class="empty">Loading…</p>';
     const file = r.file ? `<a class="klink" href="/api/v1/receipts/${r.id}/file" target="_blank" rel="noopener">${svg('attach_file')}<span>Original ${r.file_type === 'application/pdf' ? 'PDF' : 'photo'}</span></a>` : '';
     const top = `<div class="kcard rhead"><div><b>${esc(storeOf(r))}</b><small>${esc(dayOf(r.purchased_at))}${r.location ? ` · ${esc(r.location)}` : ''}</small></div>${chip(r.status)}</div>
-      <div class="krow rmeta">${file}<span class="rsmall">Read by ${esc(r.extractor)}${r.uploaded_by ? `, added by ${esc(r.uploaded_by)}` : ''}${r.confirmed_by ? `, confirmed by ${esc(r.confirmed_by)}` : ''}.</span></div>
+      <div class="krow rmeta">${file}<span class="rsmall">${unread(r) ? 'Not read' : `Read by ${esc(r.extractor)}`}${r.uploaded_by ? `, added by ${esc(r.uploaded_by)}` : ''}${r.confirmed_by ? `, confirmed by ${esc(r.confirmed_by)}` : ''}.</span></div>
       ${r.warnings?.length ? `<div class="kcard kwarn">${r.warnings.map((w) => `<p>${esc(w)}</p>`).join('')}</div>` : ''}
       ${duplicateHtml(r)}`;
-    if (r.status === 'failed') {
-      return `${top}<div class="kerr" role="alert"><b>casa could not read this receipt.</b><p>${esc(r.error || 'No reason was recorded.')}</p></div>
+    if (unread(r)) {
+      return `${top}<div class="kerr" role="alert"><b>${r.status === 'failed' ? 'casa could not read this receipt.' : 'This receipt is not read yet.'}</b><p>${esc(r.error || 'No reason was recorded.')}</p></div>
         <div class="krow end"><button type="button" class="kbtn bad" data-receipt-del>Delete</button>
           ${r.file ? `<button type="button" class="kbtn"${R.busy ? ' disabled' : ''} data-receipt-retry>${svg('replay')}<span>${R.busy === 'retry' ? 'Reading…' : 'Read it again'}</span></button>` : ''}
           <button type="button" class="kbtn pri" data-receipt-typein>Type it in</button></div>`;
     }
-    return top + (r.status === 'confirmed' ? confirmedHtml(r) : editHtml(r, R.edit));
+    return top + (r.error && r.status !== 'confirmed' ? noticesHtml([r.error]) : '') + (r.status === 'confirmed' ? confirmedHtml(r) : editHtml(r, R.edit));
   }
 
   /* -------------------------------------------------------------- events */
@@ -414,7 +428,7 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
     }
     if (t.closest('[data-receipt-typein]')) {
       // A failed read becomes an empty draft to type in by hand (the original stays attached).
-      await act('typein', async () => { R.edit = editOf({ ...r, lines: [] }); R.cur = { ...r, status: 'needs_review' }; });
+      await act('typein', async () => { R.edit = editOf({ ...r, lines: [] }); R.cur = { ...r, status: 'needs_review', error: null }; });
       return true;
     }
     if (t.closest('[data-sure-find]')) {
@@ -439,6 +453,15 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
       ev.preventDefault();
       const text = new FormData(f).get('text');
       await added(call('/api/v1/receipts/text', json('POST', { text, from: 'kitchen' })));
+      return true;
+    }
+    if (f.matches('[data-budget]')) {
+      ev.preventDefault();
+      const [scope, period] = f.dataset.budget.split('|');
+      await act('budget', async () => {
+        const d = await call('/api/v1/receipts/budget', json('PUT', { scope, period, cap: new FormData(f).get('cap') }));
+        R.budget = d.budget; R.notices = d.notices || []; say('Limit saved.');
+      });
       return true;
     }
     if (f.matches('[data-receipt-edit]')) {

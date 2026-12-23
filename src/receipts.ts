@@ -442,8 +442,10 @@ export class Receipts {
     return rows.map((r) => ({ txn: r.txn, receipts: r.ids.split(',').map(Number).sort((a, b) => a - b) }));
   }
 
-  bySha(sha: string): { id: number; status: ReceiptStatus } | null {
-    return (this.db.prepare('SELECT id, status FROM receipts WHERE file_sha256 = ?').get(sha) as { id: number; status: ReceiptStatus }) ?? null;
+  /** The receipt this file is already on. `unread`: the reading failed or was put off, so it may be read again. */
+  bySha(sha: string): { id: number; unread: boolean } | null {
+    const r = this.db.prepare('SELECT id, status, error FROM receipts WHERE file_sha256 = ?').get(sha) as { id: number; status: ReceiptStatus; error: string | null } | undefined;
+    return r ? { id: r.id, unread: r.status === 'failed' || (r.status !== 'confirmed' && r.error !== null) } : null;
   }
 
   /** A new receipt row with no lines yet (status draft until a draft or a failure is written). */
@@ -458,6 +460,11 @@ export class Receipts {
   /** Reading failed: keep the row (and the original) with the reason, visibly. */
   fail(id: number, extractor: string, reason: string): void {
     this.db.prepare("UPDATE receipts SET status = 'failed', extractor = ?, error = ? WHERE id = ? AND status != 'confirmed'").run(extractor, reason, id);
+  }
+
+  /** Not read because of a spending limit: nothing went wrong with the receipt, a person or a later try finishes it. */
+  putOff(id: number, reason: string): void {
+    this.db.prepare("UPDATE receipts SET status = 'needs_review', error = ? WHERE id = ? AND status != 'confirmed'").run(reason, id);
   }
 
   /** Normalise lines from a person or an extractor: numbering, discount targets, scrubbing. */

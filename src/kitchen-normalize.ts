@@ -160,17 +160,19 @@ export async function normalizePending(catalog: KitchenCatalog, llm: NormalizeLl
   };
   if (!llm) return fail('Claude is not set up (ANTHROPIC_API_KEY), so this stays as typed.');
   if (catalog.tokensToday('anthropic', 'normalize') >= opts.dailyTokenCap) return fail("Matching is over today's token budget, so this stays as typed.");
+  const refused = catalog.spend.refuse({ area: 'kitchen-normalize', task: 'normalize', model: opts.model });
+  if (refused) return fail(`${refused} This stays as typed.`);
   const batch = ask.map((l, index) => ({ index, text: l.text, candidates: l.candidates }));
   let res: NormalizeResult;
   try {
     res = await llm(batch);
   } catch (e) {
     const usage = (e as { usage?: { input_tokens: number; output_tokens: number } }).usage;
-    catalog.meter('anthropic', 'normalize', { ...usage, error: true });
+    catalog.meter('anthropic', 'normalize', { ...usage, model: opts.model, error: true });
     return fail(e instanceof KitchenError ? e.message : `Claude could not match the items: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
   out.asked = ask.length;
-  catalog.meter('anthropic', 'normalize', res.usage);
+  catalog.meter('anthropic', 'normalize', { ...res.usage, model: res.model });
   const byIndex = new Map<number, unknown>();
   for (const a of res.answers) if (a && typeof a === 'object' && typeof (a as any).index === 'number') byIndex.set((a as any).index, a);
   ask.forEach((l, index) => {

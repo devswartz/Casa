@@ -32,11 +32,11 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=128';
-import { svg } from './icons.js?v=128';
-import { createReceipts } from './receipts-view.js?v=128';
-import { openLightbox } from './kitchen-lightbox.js?v=128';
-import { openPicker } from './kitchen-pick.js?v=128';
+import { esc } from './parts.js?v=129';
+import { svg } from './icons.js?v=129';
+import { createReceipts } from './receipts-view.js?v=129';
+import { openLightbox } from './kitchen-lightbox.js?v=129';
+import { openPicker } from './kitchen-pick.js?v=129';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -595,7 +595,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     // All view: an item on several store lists is ONE row (each store's entry stays its own, ticked on its chip).
     const rows = S.store ? open.map((i) => [i]) : groupOpen(open);
     const groups = cats.map((c) => [c, rows.filter((g) => g[0].category === c)]).filter(([, l]) => l.length);
-    return `${add}${mirrorHtml()}${matchHtml(asks)}${storesHtml(open)}
+    return `${add}${mirrorHtml()}${S.shop.claude_notice ? `<p class="kerr" role="alert">${esc(S.shop.claude_notice)}</p>` : ''}${matchHtml(asks)}${storesHtml(open)}
       ${open.length ? groups.map(([c, l]) => `<h4 class="kaisle">${esc(c)}</h4><ul class="klist kcard">${l.map((g) => (g.length > 1 ? mergedHtml(g, cats) : itemHtml(g[0], cats))).join('')}</ul>`).join('')
         : `<p class="empty">${S.store ? 'Nothing on the list for this store.' : 'The list is empty.'}</p>`}
       ${done.length ? `<div class="kdone-h"><h4 class="kaisle">In the cart (${done.length})</h4><button type="button" class="klink" data-clear>Clear</button></div>

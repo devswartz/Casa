@@ -16,6 +16,7 @@
  * Shares casa.db with Kitchen. Receipts (another area) write paid prices
  * through `addPrice({kind: 'paid', source: 'receipt', receipt_line_id})`.
  */
+import { LlmSpend, type Tokens } from './llm-spend.js';
 import type Database from 'better-sqlite3';
 import { CATEGORIES, KitchenError, categoryFor, mergeQty, nameKey, parseIngredientLine, type ShoppingItem } from './kitchen.js';
 import type { LineMatcher, PriceSink } from './receipts.js';
@@ -134,7 +135,11 @@ const idOrNull = (v: unknown): number | null => {
 const daysAgo = (iso: string, now: number) => Math.max(0, Math.floor((now - Date.parse(iso)) / 86_400_000));
 
 export class KitchenCatalog {
-  constructor(readonly db: Database.Database, private readonly clock: () => number = Date.now) {
+  /** What the Kitchen and Receipts spend on Claude, and the limits on it. */
+  readonly spend: LlmSpend;
+
+  /** `model`: the Claude model a metered call is priced as when it does not say. */
+  constructor(readonly db: Database.Database, private readonly clock: () => number = Date.now, private readonly model = 'unknown') {
     db.exec(`
       CREATE TABLE IF NOT EXISTS kitchen_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,12 +196,6 @@ export class KitchenCatalog {
         kind TEXT NOT NULL, detail TEXT
       );
       CREATE INDEX IF NOT EXISTS kitchen_shopping_events_item ON kitchen_shopping_events(shopping_id);
-      CREATE TABLE IF NOT EXISTS kitchen_api_usage (
-        day TEXT NOT NULL, provider TEXT NOT NULL, endpoint TEXT NOT NULL DEFAULT '',
-        calls INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0,
-        input_tokens INTEGER, output_tokens INTEGER, limit_calls INTEGER,
-        PRIMARY KEY (day, provider, endpoint)
-      );
       CREATE TABLE IF NOT EXISTS kitchen_llm_cache (
         key TEXT PRIMARY KEY, task TEXT NOT NULL, model TEXT NOT NULL, result TEXT NOT NULL,
         confidence REAL, created_at TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0
@@ -215,6 +214,7 @@ export class KitchenCatalog {
       ['origin', 'TEXT'], ['match_state', 'TEXT'], ['match_info', 'TEXT'], ['updated_at', 'TEXT'],
     ];
     for (const [col, type] of add) if (!have.has(col)) db.exec(`ALTER TABLE kitchen_shopping ADD COLUMN ${col} ${type}`);
+    this.spend = new LlmSpend(db, clock);
     this.priceColumns();
     this.seed();
     this.simpleStores();
@@ -1103,12 +1103,9 @@ export class KitchenCatalog {
 
   /* ------------------------------------------------------------ usage */
 
-  meter(provider: string, endpoint: string, u: { input_tokens?: number; output_tokens?: number; error?: boolean }) {
-    const day = this.now().slice(0, 10);
-    this.db.prepare(`INSERT INTO kitchen_api_usage (day, provider, endpoint, calls, errors, input_tokens, output_tokens) VALUES (?, ?, ?, 1, ?, ?, ?)
-      ON CONFLICT(day, provider, endpoint) DO UPDATE SET calls = calls + 1, errors = errors + excluded.errors,
-        input_tokens = coalesce(input_tokens, 0) + coalesce(excluded.input_tokens, 0), output_tokens = coalesce(output_tokens, 0) + coalesce(excluded.output_tokens, 0)`)
-      .run(day, provider, endpoint, u.error ? 1 : 0, u.input_tokens ?? 0, u.output_tokens ?? 0);
+  /** A Claude call by the Kitchen (llm-spend.ts writes it down, in tokens and dollars). */
+  meter(_provider: 'anthropic', endpoint: string, u: Tokens & { model?: string; error?: boolean }) {
+    this.spend.meter({ area: `kitchen-${endpoint}`, task: endpoint, model: u.model ?? this.model, usage: u, error: u.error });
   }
 
   tokensToday(provider: string, endpoint: string): number {

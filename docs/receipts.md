@@ -123,6 +123,43 @@ About the model:
 - Without a key, Costco text still reads. Photos and PDFs fail visibly with
   a 503 that says so.
 
+### What Claude costs
+
+Every Claude call for a receipt is written down (`src/llm-spend.ts`), also one
+that failed or came back unusable:
+
+- `llm_spend`: one row per call, with the area, model, tokens, cost in
+  millionths of a dollar, the version of the price list, the receipt, the
+  person and the outcome (`ok`, `error` or `refused_cap`).
+- `kitchen_api_usage`: the daily totals, now with `cost_microusd`.
+- A model that is not in the price list is charged as the dearest one.
+
+`llm_budget` holds the limits. casa puts these in once, as a suggestion Devon
+has not confirmed yet; an admin's own amount is never overwritten:
+
+| Limit | Amount | Counts |
+|---|---|---|
+| `all` / `day` | $0.50 | everything today (UTC) |
+| `all` / `month` | $5 | everything this month (UTC) |
+| `all` / `oneoff:backfill` | $3 | area `backfill`, all time; stops only that area |
+
+At a limit:
+
+- Claude is not called, and the refusal is recorded (`refused_cap`, cost 0).
+- The receipt is kept with its file as `needs_review` and says "Not read yet"
+  with the reason. It can be read again (Read again, or the same file added
+  again) once there is room, or typed in.
+- Costco lines that the Costco reader did find are kept, with a warning.
+- A banner shows on Receipts, in Money and on the Kitchen list until the
+  period ends or an admin raises the limit.
+
+The cost of a call is known only afterwards, so the last call before a limit
+can go slightly over it. A call that got no answer (network error, timeout)
+is recorded at cost 0.
+
+Shopping-list matching obeys the same limits. The Crouton rebuild is counted
+but keeps its own token cap. Recipe import is not counted yet.
+
 ## Data
 
 The `receipts` and `receipt_lines` tables live in casa.db. Columns beyond the
@@ -227,6 +264,10 @@ anything. `{txn_id: null}` unlinks.
 | DELETE | `/<id>` | also deletes the original; a receipt linked to the bank only by someone with Money |
 | GET † | `/money/summary?m=YYYY-MM` · `/money/categories` · `/<id>/sure-candidates` | |
 | POST † | `/<id>/link-sure` `{txn_id\|null}` | |
+| PUT | `/budget` `{scope, period, cap: "0.50"}` | admins only (404 for others): change one limit, $0 to $1000 → `{notices, budget}` |
+
+The list also returns `notices` (banners, for everyone) and, for admins,
+`budget` (each limit and what is spent).
 
 ## Open questions / next
 

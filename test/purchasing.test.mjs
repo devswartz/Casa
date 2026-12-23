@@ -7,11 +7,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
+import sharp from 'sharp';
 import { tmpDir } from './tmp.mjs';
 import { Kitchen } from '../dist/kitchen.js';
 import { KitchenCatalog } from '../dist/kitchen-catalog.js';
 import { Receipts, allocateTax, checkReceipt, dedupeKey, householdView } from '../dist/receipts.js';
-import { draftFromModel } from '../dist/receipts-extract.js';
+import { claudeReceiptLlm, draftFromModel, extractReceipt } from '../dist/receipts-extract.js';
+import { LimitReached, PRICE_VERSION, costOf } from '../dist/llm-spend.js';
+import { normalizePending } from '../dist/kitchen-normalize.js';
 import { registerReceiptRoutes } from '../dist/receipts-routes.js';
 
 const OLD_SCHEMA = readFileSync(new URL('./fixtures/purchasing/old-schema.sql', import.meta.url), 'utf8');
@@ -307,4 +310,153 @@ test('a confirmed receipt gives a comparable price with its quantity, and none f
     r.close();
   }
   s.stop();
+});
+
+/* ------------------------------------------------- what Claude may cost */
+
+const DAY = Date.parse('2026-12-20T12:00:00Z');
+const TEXT = 'Corner shop\nBread 3.00\nTotal 3.00';
+const ANSWER = { is_receipt: true, store_name: 'Corner shop', purchased_at: '2026-12-20', total: '3.00', lines: [{ raw: 'Bread 3.00', kind: 'item', description: 'Bread', amount: '3.00' }] };
+/** A pretend Anthropic client: counts calls and answers with this usage. */
+const fakeClient = (usage, over = {}) => { const c = { calls: 0, messages: { create: async () => { c.calls++; if (over.throws) throw over.throws; return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(ANSWER) }], usage, ...over }; } } }; return c; };
+const ledger = (db) => db.prepare('SELECT area, task, model, input_tokens, output_tokens, cost_microusd, ref_kind, ref_id, user, outcome FROM llm_spend ORDER BY id').all().map((r) => ({ ...r }));
+
+/** Receipts read by a pretend Claude, with the real spending limits. */
+async function paid({ usage = { input_tokens: 1000, output_tokens: 2000 }, over, model = 'claude-haiku-5-5' } = {}) {
+  const dir = tmpDir('casa-purchasing-');
+  const clock = { at: DAY };
+  const kitchen = new Kitchen({ dataDir: dir });
+  const cat = new KitchenCatalog(kitchen.db, () => clock.at, model);
+  const receipts = new Receipts({ dataDir: dir });
+  const client = fakeClient(usage, over);
+  const llm = claudeReceiptLlm({ apiKey: '', model, client, spend: cat.spend });
+  const a = await api({ receipts, llm: () => llm, model, spend: cat.spend, budgetAdmin: (p) => p.role === 'admin' });
+  return { ...a, cat, client, clock, db: kitchen.db, spend: cat.spend };
+}
+
+test('prices: per model, the long-prompt rate, rounded up; an unknown model is charged as the dearest, never free', () => {
+  assert.deepEqual(costOf('claude-haiku-5-5', { input_tokens: 1000, output_tokens: 2000 }), { micro: 1100, version: PRICE_VERSION });
+  assert.equal(costOf('claude-haiku-5-5', { input_tokens: 100_001, output_tokens: 1000 }).micro, 52_501);
+  assert.equal(costOf('claude-opus-5-6', { input_tokens: 10, output_tokens: 10, cache_read_input_tokens: 10, cache_creation_input_tokens: 10 }).micro, 40 + 200 + 2 + 80);
+  assert.equal(costOf('claude-haiku-5-5', { input_tokens: 1 }).micro, 1);
+  const odd = costOf('something-new', { input_tokens: 100, output_tokens: 100 });
+  assert.equal(odd.micro, 6000);
+  assert.match(odd.version, /unknown-model/);
+});
+
+test('an old database gets the ledger, the suggested limits and the cost column; an admin limit survives a restart', () => {
+  const dir = oldDb();
+  let s = start(dir);
+  assert.ok(cols(s.db, 'kitchen_api_usage').includes('cost_microusd'));
+  assert.deepEqual(s.cat.spend.caps().map((c) => [c.scope, c.period, c.cap_microusd, c.proposed]), [['all', 'day', 500_000, true], ['all', 'month', 5_000_000, true], ['all', 'oneoff:backfill', 3_000_000, true]]);
+  s.cat.spend.setCap('all', 'day', 250_000, 'devon');
+  s.stop();
+  s = start(dir);
+  assert.deepEqual([s.cat.spend.caps()[0].cap_microusd, s.cat.spend.caps()[0].proposed], [250_000, false]);
+  s.stop();
+});
+
+test('reading a receipt is written down in dollars, also when the answer is no use', async () => {
+  const p = await paid();
+  const r = await p.call('POST', '/text', { text: TEXT });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.deepEqual(ledger(p.db), [{ area: 'receipts', task: 'read-text', model: 'claude-haiku-5-5', input_tokens: 1000, output_tokens: 2000, cost_microusd: 1100, ref_kind: 'receipt', ref_id: r.body.receipt.id, user: 'devon', outcome: 'ok' }]);
+  p.cat.meter('anthropic', 'rebuild', { input_tokens: 1000 });
+  assert.deepEqual(p.cat.usage().map((u) => [u.endpoint, u.calls, u.errors, u.input_tokens, u.output_tokens, u.cost_microusd]), [['rebuild', 1, 0, 1000, 0, 100], ['receipts', 1, 0, 1000, 2000, 1100]]);
+  for (const [over, micro] of [[{ stop_reason: 'refusal' }, 1100], [{ stop_reason: 'max_tokens' }, 1100], [{ content: [] }, 1100], [{ content: [{ type: 'text', text: '{' }] }, 1100], [{ throws: new Error('down') }, 0]]) {
+    const q = await paid({ over });
+    assert.equal((await q.call('POST', '/text', { text: TEXT })).status, 502);
+    assert.deepEqual(ledger(q.db).map((l) => [l.outcome, l.cost_microusd]), [['error', micro]]);
+    assert.equal(q.receipts.get(1).status, 'failed');
+  }
+});
+
+test('at a limit: no call, the refusal recorded, the receipt kept for review, a banner; raised by an admin only, then it reads', async () => {
+  const p = await paid();
+  assert.deepEqual((await p.call('GET', '')).body.notices, []);
+  p.spend.setCap('all', 'day', 1100, 'devon');
+  assert.equal((await p.call('POST', '/text', { text: TEXT })).status, 201, 'below the limit');
+  const png = await sharp({ create: { width: 40, height: 40, channels: 3, background: '#fff' } }).png().toBuffer();
+  const up = (who = 'devon') => p.call('POST', '', png, who, { 'content-type': 'image/png' });
+  let r = await up();
+  assert.equal(r.status, 429);
+  assert.match(r.body.error, /Claude was not asked: today's Claude limit \(\$0\.00\) is used up/);
+  assert.equal(p.client.calls, 1);
+  assert.deepEqual(ledger(p.db).slice(1).map((l) => [l.outcome, l.cost_microusd, l.ref_id]), [['refused_cap', 0, r.body.receipt_id]]);
+  assert.equal(p.cat.usage()[0].calls, 1, 'a refusal is not a call');
+  const kept = p.receipts.get(r.body.receipt_id);
+  assert.deepEqual([kept.status, kept.lines.length, !!kept.file], ['needs_review', 0, true]);
+  assert.match(kept.error, /^Not read yet/);
+  assert.throws(() => p.receipts.confirm(kept.id, 'devon'), /does not add up|no date/);
+  for (const who of ['devon', 'vida']) assert.match((await p.call('GET', '', undefined, who)).body.notices[0], /Claude limit/);
+  assert.match((await p.call('GET', '/money/summary?m=2026-12')).body.notices[0], /Claude limit/);
+  assert.match(p.spend.notice('kitchen-normalize'), /stay as typed/);
+  // Only an admin sees and changes the limits.
+  const vida = await p.call('GET', '', undefined, 'vida');
+  assert.equal(vida.body.budget, undefined);
+  assert.equal((await p.call('PUT', '/budget', { scope: 'all', period: 'day', cap: '1' }, 'vida')).status, 404);
+  for (const bad of [{ scope: 'all', period: 'day', cap: '-1' }, { scope: 'all', period: 'day', cap: 'lots' }, { scope: 'all', period: 'week', cap: '1' }, { scope: 'all', period: 'day', cap: '1001' }]) assert.equal((await p.call('PUT', '/budget', bad)).status, 400);
+  const put = await p.call('PUT', '/budget', { scope: 'all', period: 'day', cap: '0.50' });
+  assert.deepEqual([put.body.notices, put.body.budget[0].cap_microusd, put.body.budget[0].updated_by], [[], 500_000, 'devon']);
+  assert.ok(p.audit.some((e) => e.target === 'all/day' && e.params.cap === '0.50'));
+  // The same photo again is read, not refused as already added.
+  r = await up();
+  assert.deepEqual([r.status, r.body.receipt.id, r.body.receipt.error, r.body.receipt.lines.length], [201, kept.id, null, 1]);
+  assert.equal((await up()).status, 409);
+});
+
+test('limits: a day and a month end by themselves, a one-off holds only its own work, one area can have its own', async () => {
+  const p = await paid();
+  const call = { area: 'receipts', task: 't', model: 'claude-haiku-5-5' };
+  p.spend.setCap('all', 'day', 1000, 'devon');
+  p.spend.setCap('all', 'month', 2000, 'devon');
+  p.spend.meter({ ...call, usage: { input_tokens: 10_000 } });
+  assert.match(p.spend.refuse(call), /today's/);
+  p.clock.at += 86_400_000;
+  assert.equal(p.spend.refuse(call), null);
+  p.spend.meter({ ...call, usage: { input_tokens: 10_000 } });
+  p.clock.at += 86_400_000;
+  assert.match(p.spend.refuse(call), /this month's/);
+  p.clock.at = Date.parse('2027-01-01T00:00:00Z');
+  assert.equal(p.spend.refuse(call), null);
+  p.spend.setCap('all', 'oneoff:backfill', 0, 'devon');
+  assert.equal(p.spend.refuse(call), null);
+  assert.match(p.spend.refuse({ ...call, area: 'backfill' }), /one-off/);
+  p.db.prepare("INSERT INTO llm_budget VALUES ('email', 'day', 0, 'devon', '')").run();
+  assert.equal(p.spend.refuse(call), null);
+  assert.match(p.spend.refuse({ ...call, area: 'email' }), /for email/);
+});
+
+test('at a limit a Costco text that does not add up keeps the lines the Costco reader found', async () => {
+  const text = readFileSync(new URL('./fixtures/receipts/costco-warehouse.txt', import.meta.url), 'utf8');
+  const llm = async () => { throw new LimitReached('Claude was not asked: x.'); };
+  const broken = text.split('\n').filter((l) => !/GROUND BEEF/.test(l)).join('\n');
+  const ex = await extractReceipt({ kind: 'text', text: broken }, llm, 'm');
+  assert.equal(ex.extractor, 'parser:costco');
+  assert.ok(ex.draft.lines.length);
+  assert.match(ex.draft.warnings[0], /does not add up yet.*Claude was not asked/);
+  const r = fresh(); const id = add(r, ex.draft);
+  assert.equal(r.get(id).status, 'needs_review');
+  await assert.rejects(extractReceipt({ kind: 'text', text: TEXT }, llm, 'm'), LimitReached);
+});
+
+test('at a limit list items are not matched by Claude and say why', async () => {
+  const p = await paid();
+  p.spend.setCap('all', 'day', 0, 'devon');
+  p.db.prepare("INSERT INTO kitchen_shopping (name, category, added_by, added_at) VALUES ('zzqx', 'Other', 'devon', '2026-12-20')").run();
+  p.cat.afterAdd('ui', 'devon');
+  let asked = 0;
+  const out = await normalizePending(p.cat, async () => { asked++; return { answers: [], usage: {}, model: 'x' }; }, { model: 'claude-haiku-5-5', dailyTokenCap: 1000 });
+  assert.equal(asked, 0);
+  assert.match(out.error, /Claude was not asked: today's.*stays as typed/);
+  assert.deepEqual(ledger(p.db).map((l) => [l.area, l.outcome]), [['kitchen-normalize', 'refused_cap']]);
+});
+
+test('web: a receipt put off is unread, and the limits show what is spent', async () => {
+  const web = await import('../web/assets/receipts-view.js');
+  assert.equal(web.unread({ status: 'needs_review', error: 'x', lines: [] }), true);
+  assert.equal(web.unread({ status: 'needs_review', error: null, lines: [] }), false);
+  const html = web.budgetHtml([{ scope: 'all', period: 'day', cap_microusd: 500_000, spent_microusd: 500_000, reached: true, proposed: true }]);
+  assert.match(html, /Today: \$0\.50 spent, limit reached \(suggested limit\)/);
+  assert.equal(web.budgetHtml(null), '');
 });

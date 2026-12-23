@@ -1062,7 +1062,7 @@ registerTollRoutes(app, {
    words it cannot place (a person confirms); the Alexa lists are thin
    two-way mirrors, always on while CASA_KITCHEN_ALEXA_TODO (the plain list) or
    CASA_KITCHEN_ALEXA_LISTS (one per store) is set. */
-const kitchenCatalog = new KitchenCatalog(kitchen.db);
+const kitchenCatalog = new KitchenCatalog(kitchen.db, undefined, env.kitchenModel);
 const kitchenNormalizeLlm = claudeNormalizeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
 const kitchenNormalize = (ids?: number[]) => normalizePending(kitchenCatalog, kitchenNormalizeLlm, { model: env.kitchenModel, dailyTokenCap: env.kitchenNormalizeDailyTokenCap, ids });
 const kitchenAskClaude = (ids: number[]) => {
@@ -1120,7 +1120,7 @@ registerKitchenRoutes(app, {
    Kitchen lets in may add and review receipts; the Money side goes through
    the same finance gate as the Money tab. */
 const receipts = new Receipts({ dataDir: env.dataDir, matcher: kitchenCatalog.receiptMatcher(), sink: kitchenCatalog.receiptPriceSink() });
-const receiptsLlm = claudeReceiptLlm({ apiKey: env.anthropicKey, model: env.receiptsModel });
+const receiptsLlm = claudeReceiptLlm({ apiKey: env.anthropicKey, model: env.receiptsModel, spend: kitchenCatalog.spend });
 registerReceiptRoutes(app, {
   receipts, audit,
   surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
@@ -1128,6 +1128,8 @@ registerReceiptRoutes(app, {
   financeGate: (req, reply) => surfaceGate(policy, audit, req, reply, 'finance'),
   llm: () => receiptsLlm,
   model: env.receiptsModel,
+  spend: kitchenCatalog.spend,
+  budgetAdmin: (p) => canSurface(policy, p.role, maintSurface()).allow,
   sureTxns: sure.enabled() ? async (range) => {
     const all = new Map<string, SureTxn>();
     for (let page = 1, pages = 1; page <= Math.min(pages, 10); page++) {
