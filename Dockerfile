@@ -1,8 +1,9 @@
 # Build stage: compiles TypeScript and runs the policy self-tests, so a policy
 # regression fails the build rather than reaching the container.
+# curl: test/machine-lock.test.mjs runs scripts/casa-lock, which calls it.
 FROM node:24-slim AS build
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 make g++ \
+ && apt-get install -y --no-install-recommends python3 make g++ curl \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json tsconfig.json ./
