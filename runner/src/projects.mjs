@@ -162,13 +162,23 @@ export function addProject(configPath, input, o) {
  * at each call, so a change applies to the very next worker.
  */
 export const LIMIT_KEYS = Object.freeze(['maxWorkers', 'selfMax', 'maxDepth', 'budgetMinutes', 'budgetUnits']);
-/** The range each live limit may take (start_worker clamps a budget to the same). */
+/**
+ * The most one budget may be, by the role of who holds it: a sub-manager runs a
+ * whole team, so it gets twice what a plain or deploy worker gets.
+ */
+export const BUDGET_MAX = Object.freeze({
+  manager: Object.freeze({ minutes: 48 * 60, units: 200_000_000 }),
+  worker: Object.freeze({ minutes: 24 * 60, units: 100_000_000 }),
+});
+export const budgetMax = (role) => (role === 'manager' ? BUDGET_MAX.manager : BUDGET_MAX.worker);
+
+/** The range each live limit may take (the budgets' is the manager's; start_worker clamps to the role's BUDGET_MAX). */
 export const LIMIT_RANGE = Object.freeze({
   maxWorkers: { min: 1, max: 50, int: true },
   selfMax: { min: 1, max: 50, int: true },
   maxDepth: { min: 1, max: 6, int: true },
-  budgetMinutes: { min: 1, max: 24 * 60, int: false },
-  budgetUnits: { min: 10_000, max: 100_000_000, int: false },
+  budgetMinutes: { min: 1, max: BUDGET_MAX.manager.minutes, int: false },
+  budgetUnits: { min: 10_000, max: BUDGET_MAX.manager.units, int: false },
 });
 
 /**

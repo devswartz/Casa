@@ -35,7 +35,7 @@ import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 import { FINISHED } from './hygiene.mjs';
-import { APPROVAL_CEILINGS, APPROVAL_HOURS, mergeLimits, workerCaps } from './projects.mjs';
+import { APPROVAL_CEILINGS, APPROVAL_HOURS, budgetMax, mergeLimits, workerCaps } from './projects.mjs';
 import { CONTEXT_DEFAULTS, NUDGE_MARK, ROTATE_MARK, idleCompactMs, kTok, nudgeDecision, nudgeText, rotateDue } from './context.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
@@ -165,8 +165,13 @@ export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
 export const XP_REPLY_MS = 20_000;
 /** How long a refused start_worker call stays kept for `again: true`. */
 export const HELD_START_MS = 30 * 60_000;
-/** start_worker {machine}: how long it waits for casa (waking the machine can take minutes) before saying it is on its way. */
-export const REMOTE_START_MS = 9 * 60_000;
+/**
+ * start_worker {machine}: how long it waits for casa (waking the machine can take
+ * minutes) before saying it is on its way. Above the other runner's git time limit
+ * (src/worktree.mjs DEFAULT_GIT_TIMEOUT_MS, 10 min), so a slow `worktree add`
+ * there answers with its own result or error first.
+ */
+export const REMOTE_START_MS = 12 * 60_000;
 /** message_worker / stop_worker on a worker that runs on another machine: how long it waits for casa. */
 export const REMOTE_OP_MS = 90_000;
 
@@ -1435,12 +1440,13 @@ export class Team {
 
   /**
    * The manager raises a worker's budget (message_worker `budget`): new totals,
-   * never lower than now. A worker in its grace is out of it once under both.
+   * never lower than now, at most its role's BUDGET_MAX. A worker in its grace is out of it once under both.
    */
   raiseBudget(n, b) {
     const cur = n.budget ?? {};
-    const minutes = Number.isFinite(b?.minutes) ? Math.min(24 * 60, Math.max(cur.minutes ?? 0, Math.round(b.minutes))) : cur.minutes;
-    const units = Number.isFinite(b?.units) ? Math.min(100_000_000, Math.max(cur.units ?? 0, Math.round(b.units))) : cur.units;
+    const max = budgetMax(n.role);
+    const minutes = Number.isFinite(b?.minutes) ? Math.max(cur.minutes ?? 0, Math.min(max.minutes, Math.round(b.minutes))) : cur.minutes;
+    const units = Number.isFinite(b?.units) ? Math.max(cur.units ?? 0, Math.min(max.units, Math.round(b.units))) : cur.units;
     n.budget = { ...cur, minutes, units };
     const u = this.budgetUse(n);
     if ((u.units ?? 0) < 1 && (u.time ?? 0) < 1 && n.budgetOver) {
@@ -1766,9 +1772,11 @@ export class Team {
     if (caller.depth > 0 && !within(scope, caller.scope)) throw new Error(`scope ${showScope(scope)} is outside your own scope ${showScope(caller.scope)}: narrow scope.paths to paths inside it, or report blocked and ask your manager to widen yours`);
     const m = { ...DEFAULT_MODELS, ...(this.get(caller.root)?.models ?? {}) };
     const model = String(a.model || (role === 'manager' ? DEFAULT_MANAGER_MODEL : m.standard)).slice(0, 80);
+    // A project's default may be above a plain worker's maximum (it can be a sub-manager's).
+    const max = budgetMax(role);
     const budget = {
-      minutes: clampNum(a.budget?.minutes, 1, 24 * 60, L.budgetMinutes),
-      units: clampNum(a.budget?.units, 10_000, 100_000_000, L.budgetUnits),
+      minutes: clampNum(a.budget?.minutes, 1, max.minutes, Math.min(max.minutes, L.budgetMinutes)),
+      units: clampNum(a.budget?.units, 10_000, max.units, Math.min(max.units, L.budgetUnits)),
     };
     if (role === 'deploy') {
       const top = this.get(caller.root);
@@ -2285,7 +2293,7 @@ export class Team {
           model: z.string().optional().describe('Model alias: light/standard/heavy defaults are in your instructions'),
           model_reason: z.string().optional().describe('Why this model, in a few words (recorded for usage comparison)'),
           scope: z.object({ paths: z.array(z.string()) }).optional().describe('Repo-relative files/directories this worker may change; "." (default) = everything'),
-          budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Optional time/usage budget'),
+          budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Optional time/usage budget. Most: 1440 minutes and 100M units; for role manager 2880 and 200M'),
           role: z.enum(['worker', 'manager', 'deploy']).optional().describe('"manager" = it gets these tools for its own sub-workers; "deploy" = a deploy task'),
           purpose: z.enum(['cleanup']).optional().describe('"cleanup" = a worker that frees disk space: allowed while the disk gate refuses other starts (down to a hard floor), runs with no worktree or branch, cannot be merged; one at a time, even above the team cap'),
           again: z.boolean().optional().describe('Retry your last refused start_worker call (casa kept it); fields given replace its own'),
@@ -2328,7 +2336,7 @@ export class Team {
       ),
       sdk.tool('message_worker', 'Send a worker a message. If it is waiting on a question, this answers it; for a tool approval pass decision allow or deny. Otherwise the text is its next instruction (a finished worker resumes).',
         { id: z.string(), text: z.string(), decision: z.enum(['allow', 'deny']).optional(),
-          budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Raise this worker\'s budget to these new totals (minutes from its start; usage units), e.g. after it says it is running out') },
+          budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Raise this worker\'s budget to these new totals (minutes from its start; usage units; most 1440 and 100M, a sub-manager 2880 and 200M), e.g. after it says it is running out') },
         wrap(async ({ id, text, decision, budget }) => {
           const t = pick(id);
           if (t.parent !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}; message that manager instead`);

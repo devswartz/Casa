@@ -839,7 +839,7 @@ bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/workpc/d
 with `{maxWorkers?, selfMax?, maxDepth?, budgetMinutes?, budgetUnits?}` (admin,
 audited; agents add `from`/`as`) sends op `project_limits {name, limits}`.
 Each value is a number in range (maxWorkers, selfMax 1–50 and maxDepth 1–6, whole;
-budgetMinutes 1–1440; budgetUnits 10 000–100 000 000), or `null` to drop
+budgetMinutes 1–2880; budgetUnits 10 000–200 000 000), or `null` to drop
 that live value. Anything else is refused (casa 400 `bad_limits`, the runner
 says the same reason) and nothing changes.
 
@@ -1185,7 +1185,10 @@ git in `src/worktree.mjs`).
   commit and call `report` now, its row shows `budget used up: finishing …;
   stopped at HH:MM UTC`, and its manager is woken: it may raise the budget with
   `message_worker {id, text, budget: {minutes?, units?}}` (new totals, never
-  lowered; the worker is told). Only past the grace (`BUDGET_GRACE_MS` 15 min
+  lowered; the worker is told). The most a budget can be, at start or raised
+  (`BUDGET_MAX`): 2880 min and 200M units for a sub-manager (role `manager`),
+  1440 min and 100M units for a plain or deploy worker; a project default above
+  its role's maximum is cut to it. Only past the grace (`BUDGET_GRACE_MS` 15 min
   or `BUDGET_GRACE_UNITS` 15 % more units) is it stopped, and the manager is
   told, as before. A worker that reports in time simply finishes. A project entry may carry its
   own `"teamLimits": {maxWorkers, selfMax, maxDepth, budgetMinutes, budgetUnits}`
@@ -1282,7 +1285,8 @@ old behaviour: the worker runs on the manager's own runner.)
   (casa itself, then each relay in `CASA_CLAUDE_WAKE`), waits up to 5 min for
   its runner to connect, then checks it and calls its op
   `start_remote_worker`. The answer comes back as `remote_worker_result`.
-  When casa takes longer than 9 min, `start_worker` answers `pending`, and
+  When casa takes longer than 12 min (`REMOTE_START_MS`, above the 10 min git
+  time limit), `start_worker` answers `pending`, and
   the outcome arrives later as a `[team]` note.
 - **Refused, with the reason**, when the machine:
   - cannot be woken (no wake entry, or each relay's failure);

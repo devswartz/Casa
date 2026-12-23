@@ -692,6 +692,36 @@ test('budget: a warning at 80 %, and the manager can raise it (out of the grace)
   for (const s of h.r.sessions.values()) s.close();
 });
 
+test('budget maximum: a sub-manager 48 h and 200M units, a plain or deploy worker 24 h and 100M, at start and when raised', async () => {
+  const h = setup({ extraConfig: { projectLimitsFile: join(mkdtempSync(join(tmpdir(), 'casa-limits-')), 'project-limits.json') } });
+  await h.startManager();
+  const huge = { minutes: 99_999, units: 999_000_000 };
+  const start = async (role, path, budget = huge) => {
+    const w = await h.call(MGR, 'start_worker', { task: 'hang', role, scope: { paths: [path] }, budget });
+    assert.equal(w.error, null);
+    return { id: w.data.id, n: h.team().get(w.data.sid) };
+  };
+  const mgr = await start('manager', 'a');
+  assert.deepEqual(mgr.n.budget, { minutes: 2880, units: 200_000_000 });
+  for (const [role, path] of [['worker', 'b'], ['deploy', 'c']]) {
+    const w = await start(role, path);
+    assert.deepEqual(w.n.budget, { minutes: 1440, units: 100_000_000 }, role);
+    assert.deepEqual(h.team().raiseBudget(w.n, huge), { minutes: 1440, units: 100_000_000 }, `${role} raised`);
+  }
+  const small = await start('manager', 'd', { minutes: 60, units: 1_000_000 });
+  const r = await h.call(MGR, 'message_worker', { id: small.id, text: 'carry on', budget: huge });
+  assert.equal(r.error, null);
+  assert.deepEqual(small.n.budget, { minutes: 2880, units: 200_000_000 });
+  // The defaults are unchanged; a project default above a plain worker's maximum is cut to it.
+  const dflt = await start('manager', 'e', null);
+  assert.deepEqual(dflt.n.budget, { minutes: 240, units: 12_000_000 });
+  const set = await h.req('project_limits', { name: 'proj', limits: { budgetMinutes: 2880, budgetUnits: 200_000_000 } });
+  assert.equal(set.ok, true);
+  assert.deepEqual((await start('manager', 'f', null)).n.budget, { minutes: 2880, units: 200_000_000 });
+  assert.deepEqual((await start('worker', 'g', null)).n.budget, { minutes: 1440, units: 100_000_000 });
+  for (const s of h.r.sessions.values()) s.close();
+});
+
 // A worker's pause is not its end (AudioBooks, 2026-12-02): it ends turns to
 // wait on background jobs, and the SDK resumes it when one finishes.
 const bgChanged = (...ids) => ({ type: 'system', subtype: 'background_tasks_changed', tasks: ids.map((task_id) => ({ task_id, task_type: 'local_bash', description: 'download' })) });
