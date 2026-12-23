@@ -1099,3 +1099,80 @@ test('receipts hooks: lines match the catalogue; confirming writes paid unit pri
   assert.equal(cat.prices(flour.id).length, 0);
   assert.equal(cat.prices(eggs.id).length, 0);
 });
+
+test('history: what a recipe, the week or a typed line adds into a row already there is recorded', async () => {
+  const s = await app();
+  const K = '/api/v1/kitchen';
+  const post = async (url, payload) => { const r = await s.call('POST', url, payload, 'vida'); assert.ok(r.status < 300, JSON.stringify(r.body)); return r.body; };
+  const merges = (id) => s.cat.history(id).filter((e) => e.kind === 'merged').map((e) => [e.actor, e.origin, e.detail.name, e.detail.qty, e.detail.unit, e.detail.sources.map((x) => x.title)]);
+  const first = await post(`${K}/shopping`, { text: '2 eggs' });
+  const eggs = first.items[0].id;
+  assert.deepEqual(merges(eggs), [], 'a new row has only its added event');
+  assert.equal(first.folds, undefined);
+
+  const rid = s.kitchen.createRecipe({ title: 'Cake', ingredients: ['3 eggs', '1 cup milk'] }, 'devon');
+  const pick = s.kitchen.getRecipe(rid, 'devon').ingredients.map((i, index) => ({ index, raw: i.raw }));
+  const fromRecipe = await post(`${K}/shopping/from-recipe`, { recipe_id: rid, ingredients: pick });
+  assert.deepEqual([fromRecipe.added, fromRecipe.merged, fromRecipe.folds], [1, 1, undefined]);
+  assert.deepEqual(merges(eggs), [['vida', 'recipe', 'eggs', 3, null, ['Cake']]]);
+  const milk = s.kitchen.shopping().find((i) => i.name === 'milk').id;
+  assert.deepEqual(merges(milk), []);
+
+  await post(`${K}/plan`, { date: '2026-12-16', recipe_id: rid });
+  const week = await post(`${K}/plan/to-shopping`, { week: '2026-12-16' });
+  assert.equal(week.folds, undefined);
+  assert.deepEqual(merges(eggs).at(-1), ['vida', 'plan', 'eggs', 3, null, ['Cake']]);
+  assert.deepEqual(merges(milk), [['vida', 'plan', 'milk', 1, 'cup', ['Cake']]]);
+
+  await post(`${K}/shopping`, { text: 'eggs' });
+  assert.deepEqual(merges(eggs).at(-1), ['vida', 'ui', 'eggs', null, null, []]);
+});
+
+test('Move to: the item\'s usual store follows, for open and ticked rows', () => {
+  const { kitchen, cat } = setup();
+  const milk = cat.createItem({ name: 'milk' }, 'devon');
+  const [costco, aldi] = ['Costco', 'Aldi'].map((name) => cat.createStore({ name }, 'devon').id);
+  kitchen.addToShopping([{ name: 'milk', qty: 1, unit: 'gal' }], 'devon');
+  cat.afterAdd('ui', 'devon');
+  const id = kitchen.shopping()[0].id;
+  cat.setStore(id, costco, 'devon');
+  assert.deepEqual(cat.itemStores(milk.id), [costco]);
+  cat.setStore(id, aldi, 'devon');
+  assert.deepEqual(cat.itemStores(milk.id), [aldi]);
+  kitchen.patchItem(id, { checked: true }, 'devon');
+  cat.setStore(id, costco, 'devon');
+  assert.deepEqual(cat.itemStores(milk.id), [costco]);
+  // The next one added goes there.
+  kitchen.addToShopping([{ name: 'milk', qty: 1, unit: 'gal' }], 'devon');
+  cat.afterAdd('ui', 'devon');
+  assert.equal(kitchen.shopping().find((i) => !i.checked).store_id, costco);
+  cat.setStore(id, null, 'devon');
+  assert.deepEqual(cat.itemStores(milk.id), [costco], 'the open row still says Costco');
+});
+
+test('Alexa store list: the same words said twice on Costco are one row and one Alexa item', async () => {
+  const t = twoLists();
+  t.costco.say('Tuna');
+  t.costco.say('tuna');
+  await t.settle();
+  assert.deepEqual(t.view().map(([n, st, c]) => [n.toLowerCase(), st, c]), [['tuna', 'Costco', false]]);
+  assert.equal(t.names(t.costco).length, 1);
+  assert.deepEqual(t.names(t.plain), []);
+  await t.quiet();
+});
+
+test('Alexa store list: deleting on Costco removes only Costco\'s row; deleting on the plain list leaves Costco\'s', async () => {
+  const t = twoLists();
+  t.add('Milk', 'Costco'); t.add('Milk', 'Walmart'); t.add('butter', 'Costco'); t.add('soap');
+  await t.settle();
+  assert.deepEqual([t.names(t.costco), t.names(t.plain)], [['Milk', 'butter'].sort(), ['Milk', 'soap'].sort()]);
+  t.costco.items.splice(t.costco.items.findIndex((i) => i.summary === 'Milk'), 1);
+  await t.settle();
+  assert.deepEqual(t.view(), [['butter', 'Costco', false], ['Milk', 'Walmart', false], ['soap', null, false]]);
+  assert.deepEqual([t.names(t.costco), t.names(t.plain)], [['butter'], ['Milk', 'soap'].sort()]);
+  t.plain.items.splice(t.plain.items.findIndex((i) => i.summary === 'soap'), 1);
+  await t.settle();
+  assert.deepEqual(t.view(), [['butter', 'Costco', false], ['Milk', 'Walmart', false]]);
+  assert.deepEqual(t.names(t.costco), ['butter']);
+  await t.quiet();
+});

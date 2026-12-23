@@ -4,8 +4,8 @@
  * Maps then does the navigation, steered by a few "route points" in the link.
  * FAILS VISIBLY: missing data, an unknown toll price and a route the map app may not follow all say so.
  */
-import { svg } from './icons.js?v=128';
-import { esc } from './parts.js?v=128';
+import { svg } from './icons.js?v=129';
+import { esc } from './parts.js?v=129';
 
 export const money = (cents) => `$${(Math.abs(cents) / 100).toFixed(2)}`;
 export const span = (min) => { const m = Math.max(0, Math.round(min)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`; };

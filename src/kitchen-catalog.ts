@@ -784,11 +784,14 @@ export class KitchenCatalog {
     })();
   }
 
-  /** After a person moves or adds an item: its usual stores are where it now is on the list. */
-  private remember(itemId: number | null) {
+  /**
+   * After a person moves or adds an item: its usual stores are where it now is
+   * on the list, plus `also` (where a ticked row, not an open one, was moved).
+   */
+  private remember(itemId: number | null, also: number | null = null) {
     if (!itemId) return;
     const at = (this.db.prepare('SELECT DISTINCT store_id FROM kitchen_shopping WHERE item_id = ? AND checked = 0 AND store_id IS NOT NULL').all(itemId) as Array<{ store_id: number }>).map((r) => r.store_id);
-    this.setItemStores(itemId, at);
+    this.setItemStores(itemId, also === null ? at : [...at, also]);
   }
 
   /** The open row of the same thing (same item, or same words when free text) on a store's list (null = Anywhere). */
@@ -851,7 +854,7 @@ export class KitchenCatalog {
     this.db.prepare('UPDATE kitchen_shopping SET store_id = ?, store_locked = 1, updated_at = ? WHERE id = ?').run(id, this.now(), shoppingId);
     this.event(shoppingId, user, 'ui', 'assigned', { from: row.store_id, to: id });
     if (!row.checked && !this.foldInto(shoppingId, row.item_id, user)) this.assign(shoppingId);
-    if (!row.checked) this.remember(row.item_id);
+    this.remember(row.item_id, row.checked ? id : null);
   }
 
   /** Put a row on another store's list too: a separate entry there, ticked off on its own. */
