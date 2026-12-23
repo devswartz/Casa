@@ -12,6 +12,7 @@
 import { svg } from './icons.js?v=128';
 import { esc } from './parts.js?v=128';
 import { paceCardHtml } from './pace-view.js?v=128';
+import { locksCardHtml } from './locks-view.js?v=128';
 import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=128';
 import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=128';
 import { agoShort, needsHtml } from './needs-view.js?v=128';
@@ -842,6 +843,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
     ${warn.map((w) => `<div class="cwarn">${w}</div>`).join('')}
     ${paceCardHtml(ov, now)}
     ${needsHtml(ov.needs, now, ui.agents)}
+    ${locksCardHtml(ov, now)}
     ${projSec}
     ${usageSec}
     ${termSec}

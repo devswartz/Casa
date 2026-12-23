@@ -2913,6 +2913,8 @@ function claudeWire(el) {
     if (sessionSheetClick(t)) return;
     if (handoffClick(t)) return;
     if (usageClick(t)) return;
+    const lf = t.closest('[data-lock-free]');
+    if (lf) { lockFreeAsk(lf.dataset.lockFree, lf.dataset.lockWhat); return; }
     if (terminalsClick(t)) return;
     if (t.closest('[data-resume-cancel]')) {
       // Devon's "Don't resume": the runner turns it off; its event repaints the row and the header.
@@ -3421,6 +3423,16 @@ function usageResumeSheet(compactFirst, sendAnyway) {
   const yes = $('sheet-yes');
   const y = yes.onclick;
   yes.onclick = () => { no.textContent = 'Cancel'; y(); };
+}
+
+/** Devon takes a machine lock back from an agent (locks-view.js). The overview frame repaints the card. */
+function lockFreeAsk(key, what) {
+  const i = key.indexOf('/');
+  confirmSheet({ title: 'Free this lock?', body: `${what}. The next in line gets it now. The agent that had it may still be at work there; it is told when it renews.`, yes: 'Free it', onYes: async () => {
+    let r;
+    try { r = await api('/api/v1/locks/release', { method: 'POST', body: JSON.stringify({ machine: key.slice(0, i), sid: key.slice(i + 1) }) }); } catch (e) { banner(`Not freed: ${e.message}`); return; }
+    if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not freed: ${d.reason || d.error || r.status}`); }
+  } });
 }
 
 /** Clicks the usage pieces own. True when handled. */

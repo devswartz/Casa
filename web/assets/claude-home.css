@@ -175,3 +175,13 @@
 .pcrow b{font-weight:500;opacity:.75;white-space:nowrap}.pcrow.nod b{color:#ff8a8a;opacity:1}
 .pchip{display:flex;gap:6px;align-items:baseline;font-size:11px;margin:0 0 6px;padding:3px 8px;border-radius:9px;background:#ffffff10}
 .pchip em{font-style:normal;font-weight:700}.pchip.ramp em{color:#4aa3ff}.pchip.ok em{color:#4cc38a}.pchip.ease em{color:#f5a524}.pchip.nodata em{color:#ff6b6b}
+
+/* machine locks (locks-view.js): who has a shared PC's screen or GPU */
+.lkcard{margin:0 0 12px;padding:10px 12px;border-radius:14px;border:1px solid var(--line,#ffffff22);background:var(--glass,#ffffff10)}
+.lkcard h4{margin:0 0 4px;font-size:15px}
+.lkcard s{text-decoration:none;color:var(--mute);font-weight:400;font-size:12.5px}
+.lkrow{display:flex;gap:10px;align-items:baseline;padding:5px 0;font-size:13px}
+.lkrow em{flex:none;width:86px;font-style:normal;font-weight:650}
+.lkrow p{flex:1;min-width:0;margin:0;overflow-wrap:anywhere}
+.lkrow p s{display:block}.lkrow p .lkwarn{color:#f5a524}
+.lkrow.wait em{font-weight:400;color:var(--mute)}

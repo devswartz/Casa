@@ -70,7 +70,9 @@ casa-lock status  [--machine homepc]
 ```
 
 `run` waits, runs the command, renews while it runs and always releases. If the
-lock is lost meanwhile it stops the command and exits 4. Managers (no shell) and
+lock is lost meanwhile it stops the command and exits 4. Without `--wait` it
+waits up to 30 minutes; if it never got the lock the command is not started
+(exit 1: not given, 3: casa not reachable). Managers (no shell) and
 workers also have the tool `mcp__casa__machine_lock` with the same actions.
 
 ## API
@@ -86,5 +88,7 @@ Claude overview carries `machine_locks`; the Claude page shows it.
 | 409 `busy` | taken, and you did not wait (or the wait ran out); names the holder |
 | 409 `holds_other` | you hold other locks there: release first |
 | 409 `not_held` | you do not hold it (any more): says when and why it ended |
+| 409 `withdrawn` | your waiting request was taken out of the line (released meanwhile) |
+| 409 `own_lock` | on the harness and image routes: you hold `gpu` or `quiet` there, so this job would wait for you |
 | 400 `bad_request`, `unknown_lock` / 404 `unknown_machine` | |
 | 503 `locks_unavailable` | casa cannot read or save its lock file |

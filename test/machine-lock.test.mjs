@@ -8,9 +8,13 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFile } from 'node:child_process';
 import Fastify from 'fastify';
 import { LEASE_TTL_S, MachineLocks, WAITER_GONE_MS, conflicts, parseLocks } from '../dist/machine-lock.js';
 import { isAgentLockPath, registerLockRoutes } from '../dist/machine-lock-routes.js';
+import { LOCK_SCRIPT_SRC, VaultRelay } from '../runner/src/vault.mjs';
+import { locksCardHtml } from '../web/assets/locks-view.js';
+import { listHtml } from '../web/assets/claude-view.js';
 
 const who = (sid, project = sid) => ({ sid: `${sid}-0000000000`, runner: 'homepc', role: 'worker', project, title: null });
 const A = who('aaaaaaaa', 'Game Design'); const B = who('bbbbbbbb', 'Stavro'); const C = who('cccccccc', 'Notivelo');
@@ -334,4 +338,47 @@ test('routes: a caller that hangs up while waiting is not given the lock', async
     assert.equal(h.l.status().machines[0].holds.length, 0);
     assert.equal(h.l.status().machines[0].waiting.length, 1);
   } finally { await app.close(); }
+});
+
+// ------------------------------------------------- the whole way, for real ---
+test('casa-lock through the runner relay to the real server: waits its turn, runs, frees', async () => {
+  const { h, app } = await web();
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const relay = new VaultRelay({ casa: () => ({ base: `http://127.0.0.1:${app.server.address().port}`, auth: 'Bearer pc' }) });
+  await relay.start();
+  const dir = mkdtempSync(join(tmpdir(), 'casa-lock-e2e-'));
+  const cli = (sid, ...args) => new Promise((r) => execFile('bash', [LOCK_SCRIPT_SRC, ...args], { cwd: dir, timeout: 30_000, env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, ...relay.envFor(sid) } }, (e, out, err) => r({ status: e ? e.code : 0, out, err })));
+  try {
+    const a = await cli(A.sid, 'acquire', '--machine', 'homepc', '--lock', 'screen', '--reason', 'ui test');
+    assert.equal(a.status, 0, a.err);
+    const busy = await cli(B.sid, 'acquire', '--machine', 'homepc', '--lock', 'quiet', '--reason', 'audio', '--wait', '0');
+    assert.equal(busy.status, 1, busy.err); assert.match(busy.err, /Game Design/);
+    const run = cli(B.sid, 'run', '--machine', 'homepc', '--lock', 'quiet', '--reason', 'audio', '--', 'sh', '-c', 'echo ran; exit 7');
+    for (let i = 0; i < 500 && !h.l.status().machines[0].waiting.length; i++) await nap(20);
+    assert.equal(h.l.status().machines[0].waiting[0]?.project, 'Stavro');
+    assert.equal(h.l.status().machines[0].holds[0].project, 'Game Design');
+    assert.equal((await cli(A.sid, 'release', '--machine', 'homepc')).status, 0);
+    const r = await run;
+    assert.equal(r.status, 7, r.err); assert.match(r.out, /ran/);
+    assert.deepEqual(h.l.status().machines, [], 'freed after the command');
+  } finally { await relay.stop(); app.server.closeAllConnections(); await app.close(); }
+});
+
+// ------------------------------------------------------ the Claude page ---
+test('Claude page: a card only while a lock is held or awaited; a fault is always shown; text is escaped', async () => {
+  const { l, clock, take } = setup();
+  const at = clock.t;
+  assert.equal(locksCardHtml({}, at), '');
+  assert.equal(locksCardHtml({ machine_locks: l.status() }, at), '');
+  await take({ ...A, title: 'UI <b>' }, 'screen', { reason: 'shots "x"' });
+  const ac = new AbortController();
+  const w = l.acquire(B, { machine: 'homepc', locks: 'quiet', reason: 'render', wait_s: 600 }, ac.signal).catch(() => {});
+  await nap(5);
+  const html = locksCardHtml({ machine_locks: l.status() }, at);
+  assert.match(html, /Home PC/); assert.match(html, /Game Design<\/b> · UI &lt;b&gt;/); assert.match(html, /shots &quot;x&quot;/);
+  assert.ok(html.includes(`data-lock-free="homepc/${A.sid}"`));
+  assert.match(html, /Next[^]*Stavro[^]*waits for Whole PC/);
+  assert.match(listHtml({ runners: [], sessions: [], machine_locks: l.status() }, {}, at), /class="lkcard"/);
+  assert.match(locksCardHtml({ machine_locks: { problem: 'cannot read its lock file', machines: [] } }, at), /cwarn[^]*cannot read/);
+  ac.abort(); await w;
 });

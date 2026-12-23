@@ -145,6 +145,7 @@ homepc casa runner (C:\casa-runner) ──HTTP 127.0.0.1:8189 + local token─�
           127.0.0.1:8188)                 -b --python)
               ▲
 casa imagegen (existing op `comfy`) ── takes a GPU *lease* from harnessd first (§3.3)
+casa machine locks `gpu`, `quiet` ──── hold the same lease (docs/ops/machine-lock.md)
 ```
 
 - **harnessd** is the only stateful part. It owns the job queue, the GPU lock,

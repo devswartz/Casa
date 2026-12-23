@@ -133,6 +133,7 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 | Docs reader (Lab -> Docs) | `docs/docs-reader.md`; publish a file for Devon with `scripts/casa-doc <file> [title]` |
 | Library (Lab -> Library) | `docs/library.md`; save a file for Devon with `scripts/casa-save <file> --project X --title T --note why`; open share links at `/s/<token>` |
 | Vault, read-only for agents | `docs/vault.md`; workers `casa-vault search/get … --field f` (on PATH in team sessions on every runner), managers `mcp__casa__vault_search` (names only); server login only in CT117 `secrets/vault.json`; never print a secret, pipe it into the file/command |
+| Machine locks (screen, gpu, quiet PC) | `docs/ops/machine-lock.md`; workers `casa-lock run --machine homepc --lock screen --reason … -- <cmd>`, managers `mcp__casa__machine_lock`; use it instead of messages between managers |
 
 ## Open items (as of 2026-12-09)
 
