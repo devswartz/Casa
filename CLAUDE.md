@@ -42,6 +42,8 @@ ssh root@192.168.12.151 'bash /opt/casa/scripts/deploy.sh'
 ```
 - `/opt/casa` pulls from GitHub. **Never `tar`/`scp`/`rsync` into it**: that
   silently reverted a week of Money work. The script refuses on a dirty tree.
+- After a healthy deploy it runs `docker builder prune -f` and prints the free
+  disk, warning below 6 GB.
 - Serialise: one deploy at a time; wait for it to finish and verify the site
   before the next.
 - Config and secrets live ONLY on the box: `.env`, `.env.demo`, `.env.idp`,
@@ -71,7 +73,10 @@ calls `request_more_workers {want:15|20, why}`, which asks Devon on his phone
 (Approve 15 or 20, for 4 h or 24 h, or Deny) and, if approved, raises that
 project's cap for that long, then it reverts by itself. 20 is the most. Only
 Devon's answer sets it; agents' PATCH above 10 is refused (403 needs_devon); `{"approved":null}` ends one early
-(runner README "Tiered worker cap"). A runner's
+(runner README "Tiered worker cap"). Per-worker budget:
+default 240 min / 12M units, at most 24 h / 100M units (`start_worker` `budget`;
+a manager raises it with `message_worker`). Each git command a runner runs for
+worktrees and merges gets 10 min (env `CASA_GIT_TIMEOUT_MS`, ms). A runner's
 dependencies live in `runner/.deps/<lockhash>-<id>/`; `runner/node_modules` is
 a junction/symlink to the current one (`node src/deps.mjs ensure|repair|check`;
 runner README "Dependencies").
