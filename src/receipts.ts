@@ -20,6 +20,7 @@
  * hooks below: a LineMatcher that may set item_id / product_id on a line, and
  * a PriceSink that records paid prices from a confirmed receipt.
  */
+import { ensurePurchaseTables } from './purchases.js';
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -413,6 +414,7 @@ export class Receipts {
       for (const [c, type] of Object.entries(cols)) if (!have.has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} ${type}`);
     }
     this.db.exec(EXTRA_INDEXES);
+    ensurePurchaseTables(this.db);
     this.db.exec(`UPDATE receipts SET dedupe_key = chain || '|' || substr(purchased_at, 1, 10) || '|' || total_cents
       WHERE dedupe_key IS NULL AND chain != '' AND purchased_at != '' AND total_cents IS NOT NULL`);
     const shared = this.sureDuplicates();

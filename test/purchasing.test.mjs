@@ -224,3 +224,28 @@ test('web: a refund is typed as a plain amount and counts as money back', async 
   assert.match(web.moneyReceiptsHtml({ summary: { receipts: 1, total_cents: 600, tax_cents: 0, refunds_cents: -400, categories: [] }, receipts: [] }), /after \$4\.00 in refunds/);
   r.close();
 });
+
+/* --------------------------------------------------- orders and documents */
+
+test('orders and documents: made on an old database, each thing recorded once', () => {
+  const s = start(oldDb());
+  const { db } = s;
+  const doc = db.prepare("INSERT INTO source_documents (kind, intake, sha256, message_id, received_at, status) VALUES ('email', 'mail_in', ?, ?, '2026-12-01', 'stored')");
+  doc.run('a', 'm1'); doc.run('b', null); doc.run('c', null);
+  assert.throws(() => doc.run('a', null), /UNIQUE/, 'the same file');
+  assert.throws(() => doc.run('d', 'm1'), /UNIQUE/, 'the same mail');
+  const order = db.prepare("INSERT INTO purchase_orders (chain, order_no) VALUES ('Walmart', '1')");
+  order.run();
+  assert.throws(() => order.run(), /UNIQUE/);
+  assert.deepEqual({ ...db.prepare('SELECT state, visibility FROM purchase_orders').get() }, { state: 'ordered', visibility: 'household' });
+  db.prepare("INSERT INTO purchase_order_lines (order_id, line_key) VALUES (1, 'l1')").run();
+  assert.throws(() => db.prepare("INSERT INTO purchase_order_lines (order_id, line_key) VALUES (1, 'l1')").run(), /UNIQUE/);
+  const ev = db.prepare("INSERT INTO order_events (order_id, document_id, idem_key, kind, occurred_at, precedence, recorded_at) VALUES (1, 1, 'placed:walmart:1:', 'placed', '2026-12-01', 4, '2026-12-01')");
+  ev.run();
+  assert.throws(() => ev.run(), /UNIQUE/);
+  db.pragma('foreign_keys = ON');
+  assert.throws(() => db.prepare('DELETE FROM source_documents WHERE id = 1').run(), /FOREIGN KEY/);
+  db.prepare('DELETE FROM purchase_orders').run();
+  assert.equal(db.prepare('SELECT (SELECT count(*) FROM purchase_order_lines) + (SELECT count(*) FROM order_events) AS n').get().n, 0);
+  s.stop();
+});

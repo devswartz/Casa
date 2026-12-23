@@ -159,6 +159,15 @@ first design are added in place (`EXTRA_COLS`).
     when a draft is saved; until the Kitchen catalogue provides one, lines
     stay unmatched and keep their raw text.
 
+### Orders and documents
+`src/purchases.ts`, tables only: nothing fills them yet.
+- `source_documents`: a file or mail as it came in, once per content
+  (`sha256`) and per mail (`message_id`).
+- `purchase_orders` (one per chain and order number), `purchase_order_lines`
+  and `order_events` (one per `idem_key`, so reading a mail twice changes
+  nothing). Deleting an order deletes its lines and events; a document an
+  event came from cannot be deleted.
+
 Indexes on added columns are made after the columns (`EXTRA_INDEXES`), never
 in `SCHEMA`: on an existing database `SCHEMA` runs before they exist.
 
