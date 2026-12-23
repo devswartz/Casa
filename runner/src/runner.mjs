@@ -13,11 +13,11 @@ import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
 import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
-import { withinProjects } from './config.mjs';
+import { withinProjects, loadConfig } from './config.mjs';
 import { APPROVAL_CEILINGS, APPROVAL_HOURS, addProject, applyLimits, checkLimits, checkProject, loadLimits, mergeLimits, saveLimits } from './projects.mjs';
 import { listDirs, makeDir } from './browse.mjs';
 import { ACTIVE, DEFAULT_MANAGER_MODEL, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
-import { Worktrees, slug as wtSlug } from './worktree.mjs';
+import { Worktrees, slug as wtSlug, gitTimeouts } from './worktree.mjs';
 import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, CLEANUP_DIR, DiskGuard, FINISHED, JANITOR_START_DELAY_MS, Janitor, fmtGB, hygieneTiming, janitorMode, releaseWorktree } from './hygiene.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { HeavyGuard, HeavySlots, heavyConfig } from './heavy.mjs';
@@ -427,6 +427,22 @@ export class Runner {
   }
 
   // ------------------------------------------------------ disk hygiene ---
+  /**
+   * Git's time limits, with the config file read again so a change needs no
+   * restart. A file that no longer parses keeps what this process started
+   * with, and says so.
+   */
+  gitTimeouts() {
+    let config = this.c;
+    if (this.o.configPath) {
+      try { config = loadConfig(this.o.configPath); this.gitTimeoutsError = null; } catch (e) {
+        if (this.gitTimeoutsError !== e.message) this.log(`WARNING git time limits: the config file was not re-read, keeping the ones from start-up: ${e.message}`);
+        this.gitTimeoutsError = e.message;
+      }
+    }
+    return gitTimeouts(this.o.parentEnv, config);
+  }
+
   /** The disk guard and the worktree janitor (src/hygiene.mjs). Measuring starts with startHygiene (main.mjs). */
   makeHygiene() {
     const root = this.worktreeRoot ?? this.c.worktreeRoot ?? join(this.o.parentEnv.HOME ?? homedir(), '.casa-runner', 'worktrees');
@@ -439,7 +455,7 @@ export class Runner {
       statePath: this.o.diskAlertFile !== undefined ? this.o.diskAlertFile : dataDir ? join(dataDir, 'disk-alert.json') : null,
     });
     this.hygieneTiming = hygieneTiming(this.o.parentEnv, (m) => this.log(`WARNING ${m}`));
-    const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) });
+    const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts() });
     this.hygieneWt = wt;
     this.janitor = new Janitor({
       root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, graceMs: this.o.janitorGraceMs,
@@ -562,7 +578,7 @@ export class Runner {
     return new Team({
       sdk: this.o.sdk, z: this.o.z,
       context: this.ctxCfg,
-      wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) }),
+      wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts() }),
       launch: (node, content, { resume, account }) => this.launch(node, content, resume, account),
       live: (sid) => this.live(sid),
       sendDurable: (f) => this.o.link.sendDurable(f),

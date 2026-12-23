@@ -168,9 +168,9 @@ export const XP_REPLY_MS = 20_000;
 export const HELD_START_MS = 30 * 60_000;
 /**
  * start_worker {machine}: how long it waits for casa (waking the machine can take
- * minutes) before saying it is on its way. Above the other runner's git time limit
- * (src/worktree.mjs DEFAULT_GIT_TIMEOUT_MS, 10 min), so a slow `worktree add`
- * there answers with its own result or error first.
+ * minutes) before saying it is on its way. A `worktree add` there may run
+ * longer (src/worktree.mjs DEFAULT_WORKTREE_ADD_TIMEOUT_MS, 30 min): the
+ * manager then gets the result or error as a [team] note.
  */
 export const REMOTE_START_MS = 12 * 60_000;
 /** message_worker / stop_worker on a worker that runs on another machine: how long it waits for casa. */

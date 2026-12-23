@@ -26,13 +26,32 @@ import { dirname, join, relative, isAbsolute } from 'node:path';
 
 /** A large checkout (LFS, many files) takes minutes: two minutes killed worker starts at 5%. */
 export const DEFAULT_GIT_TIMEOUT_MS = 600_000;
+/** `git worktree add` writes the whole checkout: ~6,000 files on a slow Windows disk outlast 10 minutes. */
+export const DEFAULT_WORKTREE_ADD_TIMEOUT_MS = 1_800_000;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const KILL_GRACE_MS = 5_000;
 
-/** env CASA_GIT_TIMEOUT_MS: a whole number of ms a timer can hold, else the default. */
+/** A whole number of ms a timer can hold, else null. */
+function timerMs(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 && n <= 2_147_483_647 ? n : null;
+}
+
+/** env CASA_GIT_TIMEOUT_MS when usable, else the default. */
 export function gitTimeoutMs(env = process.env) {
-  const n = Number(env.CASA_GIT_TIMEOUT_MS);
-  return Number.isInteger(n) && n > 0 && n <= 2_147_483_647 ? n : DEFAULT_GIT_TIMEOUT_MS;
+  return timerMs(env.CASA_GIT_TIMEOUT_MS) ?? DEFAULT_GIT_TIMEOUT_MS;
+}
+
+/**
+ * The two time limits, in ms. env wins over the runner config
+ * (`gitTimeoutSeconds`, `worktreeAddTimeoutSeconds`), which wins over the
+ * default. `worktree add` never defaults to less than the other git commands.
+ */
+export function gitTimeouts(env = process.env, config = {}) {
+  const sec = (v) => (v == null ? null : timerMs(Math.round(v * 1000)));
+  const git = timerMs(env.CASA_GIT_TIMEOUT_MS) ?? sec(config.gitTimeoutSeconds) ?? DEFAULT_GIT_TIMEOUT_MS;
+  const worktreeAdd = timerMs(env.CASA_GIT_WORKTREE_TIMEOUT_MS) ?? sec(config.worktreeAddTimeoutSeconds) ?? Math.max(DEFAULT_WORKTREE_ADD_TIMEOUT_MS, git);
+  return { git, worktreeAdd };
 }
 
 /**
@@ -53,7 +72,7 @@ function killTree(child, signal) {
  * exit. Past the time limit the whole process tree is killed, and the result
  * (resolved once it is gone) also carries timedOut: true.
  */
-export function runGit(args, { cwd, env, timeoutMs = gitTimeoutMs() } = {}) {
+export function runGit(args, { cwd, env, timeoutMs = gitTimeoutMs(), limit = 'env CASA_GIT_TIMEOUT_MS' } = {}) {
   return new Promise((resolve) => {
     const out = { stdout: [], stderr: [] };
     let bytes = 0;
@@ -64,7 +83,7 @@ export function runGit(args, { cwd, env, timeoutMs = gitTimeoutMs() } = {}) {
       for (const t of timers) clearTimeout(t);
       const stdout = Buffer.concat(out.stdout).toString();
       let stderr = Buffer.concat(out.stderr).toString();
-      if (timedOut) stderr = `timed out after ${Math.round(timeoutMs / 1000)} s (env CASA_GIT_TIMEOUT_MS)\n${stderr}`;
+      if (timedOut) stderr = `timed out after ${Math.round(timeoutMs / 1000)} s (${limit})\n${stderr}`;
       resolve({ code: timedOut || overflow ? code || 1 : code, stdout, stderr, ...(timedOut ? { timedOut } : {}) });
     };
     let child;
@@ -136,16 +155,18 @@ export class Worktrees {
   /**
    * @param {object} o
    * @param {string} o.root          where worktrees live (runner-owned)
-   * @param {Function} [o.git]       (args, {cwd, env}) => {code, stdout, stderr}
+   * @param {Function} [o.git]       (args, {cwd, env, timeoutMs, limit}) => {code, stdout, stderr}
+   * @param {Function} [o.timeouts]  () => {git, worktreeAdd} in ms, asked at every call (so a change applies live)
    * @param {Record<string,string>} [o.env]  git's env (no secrets needed; built by the caller)
    */
   constructor(o) {
     this.root = o.root;
     this.git = o.git ?? runGit;
     this.env = o.env;
+    this.timeouts = o.timeouts ?? (() => gitTimeouts());
   }
 
-  async g(cwd, ...args) { return this.git(args, { cwd, env: this.env }); }
+  async g(cwd, ...args) { return this.git(args, { cwd, env: this.env, timeoutMs: this.timeouts().git }); }
 
   async must(cwd, ...args) {
     const r = await this.g(cwd, ...args);
@@ -154,25 +175,53 @@ export class Worktrees {
   }
 
   /**
-   * `git worktree add <flags> <path> <ref>`. One that timed out leaves a partial
-   * (and locked) checkout; retries would pile up full copies, so it is removed,
-   * with the branch this call made. A path that already held files is not ours.
+   * `git worktree add <flags> <path> <ref>`, with its own, longer time limit.
+   * One that timed out leaves a partial (and locked) checkout; retries would
+   * pile up full copies, so it is removed, with the branch this call made. A
+   * path that already held files is not ours. The result's stderr says, right
+   * under the timeout, whether that left anything behind.
+   *
+   * core.fsmonitor=false: a new checkout gains nothing from a file watcher,
+   * and one that stays running can hold the command open. This command only.
    */
   async addWorktree(top, path, { newBranch = null, ref }) {
     const occupied = await readdir(path).then((f) => f.length > 0, (e) => e.code !== 'ENOENT');
     const newRef = newBranch && `refs/heads/${newBranch}`;
     const hadBranch = newRef ? (await this.g(top, 'rev-parse', '--verify', '--quiet', newRef)).code === 0 : true;
-    const r = await this.g(top, 'worktree', 'add', ...(newBranch ? ['-b', newBranch] : []), path, ref);
-    if (!r.timedOut || occupied) return r;
+    const r = await this.git(['-c', 'core.fsmonitor=false', 'worktree', 'add', ...(newBranch ? ['-b', newBranch] : []), path, ref], {
+      cwd: top, env: this.env, timeoutMs: this.timeouts().worktreeAdd,
+      limit: 'runner config worktreeAddTimeoutSeconds, or env CASA_GIT_WORKTREE_TIMEOUT_MS',
+    });
+    if (!r.timedOut) return r;
+    const [first, ...rest] = r.stderr.trim().split('\n');
+    const note = occupied
+      ? `${path} already held files before this call, so it was left as it is`
+      : await this.removeHalfMade(top, path, hadBranch ? null : newBranch).catch((e) => `cleanup was incomplete: ${e.message}`);
+    r.stderr = [first, note, ...rest].join('\n');
+    return r;
+  }
+
+  /** Clears what a killed `worktree add` left; returns the sentence that says how it went. */
+  async removeHalfMade(top, path, branch) {
+    const left = [];
     // --force twice: git locks a worktree while it is still being added.
     await this.g(top, 'worktree', 'remove', '--force', '--force', path);
     try {
-      await rm(path, { recursive: true, force: true, maxRetries: 3 });
+      // Windows lets go of a killed process's files a moment late.
+      await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } catch (e) {
-      r.stderr = `${r.stderr.trim()}\nthe partial worktree ${path} could not be removed: ${e.message}`;
+      left.push(`the partial worktree ${path} could not be removed: ${e.message}`);
     }
-    if (!hadBranch) await this.g(top, 'branch', '-D', newBranch);
-    return r;
+    // git may still list it (and hold its branch) if `remove` refused the half-made directory.
+    if (!left.length && (await this.list(top)).some((w) => samePath(w.path, path))) {
+      await this.g(top, 'worktree', 'unlock', path);
+      await this.g(top, 'worktree', 'prune');
+    }
+    if (branch && (await this.g(top, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).code === 0) {
+      const d = await this.g(top, 'branch', '-D', branch);
+      if (d.code !== 0) left.push(`branch ${branch} could not be deleted: ${d.stderr.trim()}`);
+    }
+    return left.length ? `cleanup was incomplete: ${left.join('; ')}` : 'the half-made worktree was removed, so a retry starts clean';
   }
 
   /** The repository a directory sits in: { top, sub } or null for a non-git project. */
@@ -276,7 +325,7 @@ export class Worktrees {
     const initial = await this.ensureInitialCommit(top);
     const base = await this.must(top, 'rev-parse', '--verify', `${fromBranch}^{commit}`);
     const r = await this.addWorktree(top, path, { newBranch: branch, ref: base });
-    if (r.code !== 0) throw new Error(`git worktree add failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
+    if (r.code !== 0) throw new Error(`git worktree add failed: ${(r.stderr || r.stdout).trim().slice(0, r.timedOut ? 900 : 400)}`);
     return { path, branch, base, initial };
   }
 
@@ -302,7 +351,7 @@ export class Worktrees {
       const r = await this.addWorktree(top, path, { ref: branch });
       if (r.code === 0) return { path, branch, how: 'branch', from: branch, base: await this.must(path, 'rev-parse', 'HEAD') };
       // A branch that exists but cannot be checked out (checked out elsewhere): no silent fallback.
-      throw new Error(`git worktree add ${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
+      throw new Error(`git worktree add ${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, r.timedOut ? 900 : 400)}`);
     }
     why.push(`no local branch ${branch}`);
     let remote = `refs/remotes/origin/${branch}`;
@@ -317,6 +366,8 @@ export class Worktrees {
     if (await has(remote)) {
       const r = await this.addWorktree(top, path, { newBranch: branch, ref: remote });
       if (r.code === 0) return { path, branch, how: 'origin', from: `origin/${branch}`, base: await this.must(path, 'rev-parse', 'HEAD') };
+      // Too slow is not "origin's copy is unusable": a fresh branch would leave its work behind.
+      if (r.timedOut) throw new Error(`git worktree add from origin/${branch} failed: ${r.stderr.trim().slice(0, 900)}`);
       why.push(`git worktree add from origin/${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
     }
     const tried = [];

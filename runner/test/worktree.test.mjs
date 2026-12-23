@@ -4,9 +4,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { slug, WorktreeLocks, Worktrees, runGit, gitTimeoutMs, DEFAULT_GIT_TIMEOUT_MS } from '../src/worktree.mjs';
+import { slug, WorktreeLocks, Worktrees, runGit, gitTimeoutMs, gitTimeouts, DEFAULT_GIT_TIMEOUT_MS } from '../src/worktree.mjs';
 
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
 
@@ -208,4 +208,64 @@ test('create: a timed-out checkout is killed with its children and leaves no wor
   assert.equal(git(repo, 'branch', '--list', 'casa/*'), '');
   await new Promise((r) => setTimeout(r, 2500));
   assert.equal(existsSync(late), false, 'the child did not outlive the timeout');
+});
+
+test('gitTimeouts: worktree add gets 30 minutes; env wins over config, config over the default', () => {
+  assert.deepEqual(gitTimeouts({}, {}), { git: 600_000, worktreeAdd: 1_800_000 });
+  const config = { gitTimeoutSeconds: 700, worktreeAddTimeoutSeconds: 2400 };
+  assert.deepEqual(gitTimeouts({}, config), { git: 700_000, worktreeAdd: 2_400_000 });
+  assert.deepEqual(gitTimeouts({ CASA_GIT_TIMEOUT_MS: '5000', CASA_GIT_WORKTREE_TIMEOUT_MS: '9000' }, config), { git: 5000, worktreeAdd: 9000 });
+  assert.deepEqual(gitTimeouts({ CASA_GIT_WORKTREE_TIMEOUT_MS: 'soon' }, config), { git: 700_000, worktreeAdd: 2_400_000 });
+  // A raised general limit also raises the add's default.
+  assert.equal(gitTimeouts({ CASA_GIT_TIMEOUT_MS: '3600000' }).worktreeAdd, 3_600_000);
+});
+
+test('worktree add runs with its own limit, asked at each call, and fsmonitor off', async () => {
+  const { base, repo } = makeRepo();
+  const calls = [];
+  const limits = { git: 111_000, worktreeAdd: 222_000 };
+  const wt = new Worktrees({ root: join(base, 'worktrees'), env: GIT_ENV, timeouts: () => limits, git: (args, o) => { calls.push({ args, o }); return runGit(args, o); } });
+  const adds = () => calls.filter((c) => c.args.includes('add') && c.args.includes('worktree'));
+  await wt.create({ top: repo, project: 'p', id: 'lim00001', task: 'one', fromBranch: 'main' });
+  limits.worktreeAdd = 333_000;
+  await wt.create({ top: repo, project: 'p', id: 'lim00002', task: 'two', fromBranch: 'main' });
+  assert.deepEqual(adds().map((c) => c.o.timeoutMs), [222_000, 333_000]);
+  assert.deepEqual(adds()[0].args.slice(0, 4), ['-c', 'core.fsmonitor=false', 'worktree', 'add']);
+  assert.ok(calls.filter((c) => !adds().includes(c)).every((c) => c.o.timeoutMs === 111_000));
+});
+
+test('a timed-out add that leaves a locked half-made checkout is cleared; a retry starts clean', async () => {
+  const { base, repo } = makeRepo();
+  const root = join(base, 'worktrees');
+  let fail = true;
+  // What a force-killed add leaves (Windows taskkill: git cleans nothing up): locked, with its branch.
+  const fake = async (args, o) => {
+    const r = await runGit(args, o);
+    if (!fail || !args.includes('add')) return r;
+    const [path] = args.slice(-2);
+    await runGit(['worktree', 'lock', path], o);
+    rmSync(join(path, '.git'));
+    return { code: 1, stdout: '', stderr: `timed out after 1800 s (${o.limit})\nUpdating files:  40%`, timedOut: true };
+  };
+  const wt = new Worktrees({ root, env: GIT_ENV, git: fake });
+  await assert.rejects(
+    wt.create({ top: repo, project: 'p', id: 'half0001', task: 'half', fromBranch: 'main' }),
+    /timed out after 1800 s \(runner config worktreeAddTimeoutSeconds, or env CASA_GIT_WORKTREE_TIMEOUT_MS\)\nthe half-made worktree was removed, so a retry starts clean/,
+  );
+  assert.equal(existsSync(join(root, 'p', 'half0001')), false);
+  assert.equal((await wt.list(repo)).length, 1);
+  assert.equal(git(repo, 'branch', '--list', 'casa/*'), '');
+  fail = false;
+  const w = await wt.create({ top: repo, project: 'p', id: 'half0001', task: 'half', fromBranch: 'main' });
+  assert.ok(existsSync(w.path));
+});
+
+test('restore: a timed-out checkout of origin\'s branch does not fall back to a fresh one', async () => {
+  const { base, repo } = makeRepo();
+  const root = join(base, 'worktrees');
+  git(repo, 'update-ref', 'refs/remotes/origin/casa/gone', 'main');
+  let adds = 0;
+  const wt = new Worktrees({ root, env: GIT_ENV, git: (args, o) => (args.includes('add') ? (adds++, { code: 1, stdout: '', stderr: 'timed out after 1800 s', timedOut: true }) : runGit(args, o)) });
+  await assert.rejects(wt.restore({ top: repo, path: join(root, 'p', 'gone'), branch: 'casa/gone', fallback: ['main'] }), /from origin\/casa\/gone failed: timed out/);
+  assert.equal(adds, 1);
 });

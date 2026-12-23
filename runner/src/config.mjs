@@ -87,6 +87,9 @@ export function parseConfig(text) {
     worktreeRoot: c.worktreeRoot ? normalize(String(c.worktreeRoot)) : null,
     teamStateFile: c.teamStateFile ? String(c.teamStateFile) : null,
     teamLimits: teamLimits(c.teamLimits),
+    // Git time limits (src/worktree.mjs gitTimeouts): re-read from the file at each git call, so no restart. null = default.
+    gitTimeoutSeconds: seconds(c, 'gitTimeoutSeconds'),
+    worktreeAddTimeoutSeconds: seconds(c, 'worktreeAddTimeoutSeconds'),
     // Per-project overrides of teamLimits (a project entry's own "teamLimits"), by project name. Kept off the project objects: those are advertised to casa.
     projectLimits,
     // LIVE per-project limits set from casa (op project_limits, src/projects.mjs): their own file, never this one. Default beside it (main.mjs).
@@ -167,6 +170,14 @@ function checkAccounts(list) {
     if (files.has(a.tokenFile)) throw new Error(`runner config: two accounts share the token file ${a.tokenFile}`);
     names.add(a.name); files.add(a.tokenFile);
   }
+}
+
+/** An optional time limit in seconds a timer can hold; a bad one fails loudly. */
+function seconds(c, key) {
+  const v = c[key];
+  if (v == null) return null;
+  if (!Number.isFinite(v) || v < 1 || v > 2_147_483) throw new Error(`runner config: "${key}" must be a number of seconds from 1 to 2147483`);
+  return v;
 }
 
 /** Only known, positive, finite numbers; anything else falls back to the default. A project's own block must be an object (a typo fails loudly). */
