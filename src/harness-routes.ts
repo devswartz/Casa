@@ -54,6 +54,7 @@ export interface HarnessRouteDeps {
   canView: (req: FastifyRequest) => boolean;
   runnerFor: (authorization: string | undefined) => string | null;
   session: (sid: string) => AgentSession | null;
+  gpuJobProblem?: (sid: string, runner: string) => string | null;
 }
 
 const bodyOf = (req: FastifyRequest) => (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
@@ -93,9 +94,11 @@ export function registerHarnessRoutes(app: FastifyInstance, d: HarnessRouteDeps)
     return r;
   };
 
+  /** A session holding the machine's gpu or quiet lock would wait for itself (src/machine-lock.ts). */
+  const ownLock = (b: Record<string, unknown>) => { const why = d.gpuJobProblem?.(String(b.sid), h.runner); if (why) throw new HarnessError(409, 'own_lock', why); };
   app.post(`${HARNESS_AGENT}/capabilities`, agent('capabilities', async (_w, _s, b) => h.capabilities(b.refresh === true)));
-  app.post(`${HARNESS_AGENT}/run`, { bodyLimit: SUBMIT_BODY_LIMIT }, agent('run', logged('run', async (who, _s, b, _r, reply) => reply.code(201).send(await h.run(b, who)))));
-  app.post(`${HARNESS_AGENT}/script`, { bodyLimit: SUBMIT_BODY_LIMIT }, agent('script', logged('script', async (who, _s, b, _r, reply) => reply.code(201).send(await h.script(b, who)))));
+  app.post(`${HARNESS_AGENT}/run`, { bodyLimit: SUBMIT_BODY_LIMIT }, agent('run', logged('run', async (who, _s, b, _r, reply) => { ownLock(b); return reply.code(201).send(await h.run(b, who)); })));
+  app.post(`${HARNESS_AGENT}/script`, { bodyLimit: SUBMIT_BODY_LIMIT }, agent('script', logged('script', async (who, _s, b, _r, reply) => { ownLock(b); return reply.code(201).send(await h.script(b, who)); })));
   app.post(`${HARNESS_AGENT}/job`, agent('job', async (who, _s, b) => h.view(b.id, who, b.action)));
   app.post(`${HARNESS_AGENT}/jobs`, agent('jobs', async (who, _s, b) => h.jobs(who, b)));
   app.post(`${HARNESS_AGENT}/cancel`, agent('cancel', logged('cancel', async (who, _s, b) => h.cancel(b.id, who))));

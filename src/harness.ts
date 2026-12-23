@@ -22,6 +22,7 @@
  * asked (asleep, old runner, daemon down or absent), and says why in the log:
  * imagegen then goes ahead exactly as before.
  */
+import type { GpuLease } from './machine-lock.js';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { Readable } from 'node:stream';
@@ -640,6 +641,20 @@ export class Harness {
     renew: (holder: string, ttl_s: number): Promise<LeaseView | null> => this.leaseCall('renew', { holder, ttl_s }),
     release: async (holder: string): Promise<void> => { await this.leaseCall('release', { holder }); },
   };
+
+  /** For src/machine-lock.ts: the same lease, but a failure carries its reason, since the holder is shown it. */
+  gpuLease(): GpuLease {
+    return {
+      runner: this.runner,
+      acquire: async (holder, ttl_s) => {
+        try {
+          const v = await this.call<LeaseView>('POST', '/v1/lock/acquire', { holder, ttl_s }, {}, 20_000);
+          return { ok: true, granted: v.granted === true, ahead: v.holder_ahead ?? null };
+        } catch (e) { return { ok: false, reason: (e as Error).message }; }
+      },
+      release: async (holder) => { await this.call('POST', '/v1/lock/release', { holder }, {}, 20_000); },
+    };
+  }
 
   private async leaseCall(what: string, body: Record<string, unknown>): Promise<LeaseView | null> {
     try {
