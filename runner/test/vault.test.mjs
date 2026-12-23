@@ -386,7 +386,7 @@ test('runner: startVault starts the relay and installs casa-vault beside the con
   await r.startVault();
   closers.push(() => r.vault.stop());
   assert.equal(r.vaultBin, join(root, 'bin'));
-  assert.deepEqual(readdirSync(r.vaultBin), ['casa-vault']);
+  assert.deepEqual(readdirSync(r.vaultBin).sort(), ['casa-lock', 'casa-vault']);
   r.team.nodes.set('wkr00000', { sid: 'wkr00000', role: 'worker', project: 'proj', cwd: root, parent: 'mgr00000', depth: 1, usage: {} });
   const env = r.makeEnv('work', 0, 'wkr00000');
   assert.match(env.CASA_VAULT_URL, /^http:\/\/127\.0\.0\.1:\d+$/);

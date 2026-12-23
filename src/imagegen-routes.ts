@@ -42,6 +42,7 @@ export interface ImagegenRouteDeps {
   canView: (req: FastifyRequest) => boolean;
   runnerFor: (authorization: string | undefined) => string | null;
   session: (sid: string) => AgentSession | null;
+  gpuJobProblem?: (sid: string, runner: string) => string | null;
 }
 
 const fail = (status: number, code: string, reason: string) => new ImagegenError(status, code, reason);
@@ -100,12 +101,16 @@ export function registerImagegenRoutes(app: FastifyInstance, d: ImagegenRouteDep
   };
   const whoAgent = (runner: string, s: AgentSession, sid: string) => ({ owner: `runner:${runner}/${sid.slice(0, 8)}`, saved_by: savedByFor(s, sid), project: s.project });
 
+  /** A session holding the machine's gpu or quiet lock would wait for itself (src/machine-lock.ts). */
+  const ownLock = (sid: string) => { const why = d.gpuJobProblem?.(sid, gen.runner); if (why) throw fail(409, 'own_lock', why); };
   app.post(`${IMAGEGEN_AGENT}/generate`, agent('generate', async (runner, s, sid, b, reply) => {
+    ownLock(sid);
     const j = await gen.generate(b, whoAgent(runner, s, sid));
     audit(`runner:${runner}`, 'runner', `POST ${IMAGEGEN_AGENT}/generate`, { sid: sid.slice(0, 8), ...summary(b, j) });
     return reply.code(201).send(jobView(j));
   }));
   app.post(`${IMAGEGEN_AGENT}/run`, { bodyLimit: RUN_BODY_LIMIT }, agent('run', async (runner, s, sid, b, reply) => {
+    ownLock(sid);
     const j = await gen.runWorkflow(b, await inputsOf(b), whoAgent(runner, s, sid));
     audit(`runner:${runner}`, 'runner', `POST ${IMAGEGEN_AGENT}/run`, { sid: sid.slice(0, 8), ...summary(b, j) });
     return reply.code(201).send(jobView(j));

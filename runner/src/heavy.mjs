@@ -186,6 +186,13 @@ function judgeWords(seg, depth, opts = {}) {
   return null;
 }
 
+/** `casa-lock run ... -- <command>`: the command counts; a machine lock is no way around the slots. */
+function underLock(seg) {
+  const i = seg.findIndex((t, k) => base(t) === 'casa-lock' && seg[k + 1] === 'run');
+  const j = i < 0 ? -1 : seg.indexOf('--', i);
+  return j < 0 ? seg : seg.slice(j + 1);
+}
+
 /**
  * Is this shell command a known heavy, long run? { kind: 'test'|'build'|'dev'|'media', what } or null.
  * The first heavy segment wins (`cd app && npm test` is npm test). With no
@@ -199,7 +206,7 @@ function judgeWords(seg, depth, opts = {}) {
 export function classify(cmd, depth = 0, opts = {}) {
   if (depth > 4 || typeof cmd !== 'string') return null;
   let pipes;
-  try { pipes = tokenize(cmd); } catch { return null; }
+  try { pipes = tokenize(cmd).map((pipe) => pipe.map(underLock)); } catch { return null; }
   for (const pipe of pipes) for (const seg of pipe) {
     const r = judgeWords(seg, depth, opts);
     if (r) return r.kind === 'test' && targeted(seg) ? { ...r, targeted: true } : r;

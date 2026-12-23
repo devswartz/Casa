@@ -32,12 +32,13 @@ import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { probeHost, sendWake } from './wake.mjs';
 import { comfyCall, generateImage, runWorkflow, imageStatus } from './comfy.mjs';
 import { wakePc } from './wakepc.mjs';
+import { machineLock } from './machine-lock.mjs';
 import { harnessCall, HARNESS_TOOLS } from './harness.mjs';
 import { LONG_HOLD_MS, sessionWork } from './awake.mjs';
 import { compactAtFor, compactEnv, contextConfig, kTok, kindOf } from './context.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
-import { VaultRelay, installCli, sessionVaultEnv, vaultAdd, vaultSearch } from './vault.mjs';
+import { LOCK_SCRIPT_SRC, VaultRelay, installCli, sessionVaultEnv, vaultAdd, vaultSearch } from './vault.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -608,6 +609,8 @@ export class Runner {
         .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
       // wake_pc: casa's Wake path (src/wake-agent.ts), then watch the machine come up.
       wakePc: this.o.wakePc ?? (this.o.casaHttp ? (node, args, signal) => wakePc({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
+      // machine_lock (src/machine-lock.mjs): a PC's screen, GPU or the whole quiet PC; casa keeps the line.
+      machineLock: this.o.machineLock ?? (this.o.casaHttp ? (node, args, signal) => machineLock({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
       // vault_search (src/vault.mjs): managers only; names and ids, never values.
       vaultSearch: this.o.vaultSearch ?? (this.o.casaHttp ? (node, args, signal) => vaultSearch({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
       // vault_add: managers only; casa generates the password (no secret in the transcript).
@@ -653,13 +656,14 @@ export class Runner {
     return sid && this.vault && this.team?.get(sid) ? sessionVaultEnv(env, this.vault.envFor(sid), { binDir: this.vaultBin }) : env;
   }
 
-  /** The casa-vault relay; a failure is logged and leaves sessions without casa-vault (it says so), never stops the runner. */
+  /** The relay of casa-vault and casa-lock; a failure is logged and leaves sessions without casa-vault (it says so), never stops the runner. */
   async startVault() {
     if (!this.vault) return;
     try { await this.vault.start(); } catch (e) { this.log(`casa-vault relay did not start: ${String(e?.message ?? e)}`); return; }
     // The script, alone, beside the runner's config (or in the temp dir): <dir>/bin/casa-vault, first on team sessions' PATH.
     const dir = join(this.o.configPath ? dirname(this.o.configPath) : join(tmpdir(), `casa-runner-${this.c.runner}`), 'bin');
     try { this.vaultBin = await installCli(dir); } catch (e) { this.log(`casa-vault not installed in ${dir}: ${String(e?.message ?? e)}`); }
+    try { this.vaultBin = await installCli(dir, { src: LOCK_SCRIPT_SRC, name: 'casa-lock' }); } catch (e) { this.log(`casa-lock not installed in ${dir}: ${String(e?.message ?? e)}`); }
   }
 
   /**

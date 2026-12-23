@@ -180,7 +180,7 @@ async function server(o = {}) {
     gen: m.gen, library: m.library, audit: { log: (e) => audit.push(e) },
     canView: (req) => req.principal?.role === 'admin',
     runnerFor: (h) => (h === GOOD ? 'ct105' : h === OTHER ? 'workpc' : null),
-    session: (sid) => SESSIONS[sid] ?? null,
+    session: (sid) => SESSIONS[sid] ?? null, gpuJobProblem: o.gpuJobProblem,
   });
   await f.listen({ port: 0, host: '127.0.0.1' });
   return { ...m, f, audit, base: `http://127.0.0.1:${f.server.address().port}` };
@@ -252,4 +252,17 @@ esac
   assert.deepEqual(JSON.parse((await import('node:fs')).readFileSync(join(dir, 'body'), 'utf8')), { prompt: 'oak leaves', project: 'Cribbage board', seed: 7, width: 768, bw: false, wake: true });
   const bad = spawnSync('bash', ['scripts/casa-image', 'asleep', '--project', 'P'], { env: { ...process.env, CASA_API: api }, encoding: 'utf8' });
   assert.equal(bad.status, 1); assert.match(bad.stderr, /refused: Home PC \(homepc\) is asleep or offline: nothing was queued \(imagegen_offline\)/);
+});
+
+test('a session holding the GPU lock itself is refused an image job (own_lock); Devon is not', async () => {
+  const s = await server({ gpuJobProblem: () => 'you hold gpu there' });
+  try {
+    for (const a of ['generate', 'run']) {
+      const r = await s.f.inject({ method: 'POST', url: `/api/v1/imagegen/agent/${a}`, headers: { authorization: GOOD }, payload: { sid: 'wkr-1111', prompt: 'x' } });
+      assert.equal(r.statusCode, 409, a); assert.equal(r.json().error, 'own_lock');
+    }
+    assert.equal(s.hub.calls.length, 0);
+    const d = await s.f.inject({ method: 'POST', url: '/api/v1/imagegen/generate', headers: { cookie: 'admin' }, payload: { prompt: 'x', project: 'P' } });
+    assert.equal(d.statusCode, 201); await settle(s.gen, d.json().id);
+  } finally { await s.f.close(); }
 });

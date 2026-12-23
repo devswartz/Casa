@@ -1571,6 +1571,20 @@ credential is ever on a runner: casa on CT117 holds the only login.
   password, ambiguous name with the candidates). A relay that did not start is
   logged; `casa-vault` then says it is not available in that session.
 
+## Machine locks (`casa-lock`, `machine_lock`)
+
+Who has a shared PC's `screen`, `gpu` or all of it (`quiet`), with a waiting
+line and a time limit. casa's server keeps them; design, rules and API: casa
+`docs/ops/machine-lock.md`.
+
+- **Workers:** `casa-lock run --machine homepc --lock screen --reason "UI test"
+  -- <command>` (waits, renews, always releases), or `acquire` / `renew` /
+  `release` / `status`. `startVault()` installs it next to `casa-vault`; it uses
+  the same relay and session token (`POST /lock/<action>`).
+- **Managers and workers:** `mcp__casa__machine_lock` (`src/machine-lock.mjs`),
+  same actions.
+- A command inside `casa-lock run -- ...` still counts for the heavy slots.
+
 ## Image generator (`comfy1`, `generate_image`, `comfy_run`)
 
 casa's image generator (casa `docs/image-gen.md`): ComfyUI + FLUX on homepc,

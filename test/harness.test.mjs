@@ -200,7 +200,7 @@ async function server(o = {}) {
     harness, audit: { log: (e) => audit.push(e) },
     canView: (req) => req.principal?.role === 'admin',
     runnerFor: (h) => (h === GOOD ? 'ct105' : h === OTHER ? 'workpc' : null),
-    session: (sid) => SESSIONS[sid] ?? null,
+    session: (sid) => SESSIONS[sid] ?? null, gpuJobProblem: o.gpuJobProblem,
   });
   await f.listen({ port: 0, host: '127.0.0.1' });
   const base = `http://127.0.0.1:${f.server.address().port}`;
@@ -423,4 +423,17 @@ test('imagegen and the GPU lease: waits visibly behind a harness job, then runs 
     assert.ok(logs.some((m) => m.includes(`job ${k.id} goes ahead without the harness GPU lease`)));
     assert.ok(s.logs.some((m) => /GPU lease acquire for imagegen:[0-9a-f]+ skipped: the harness on Home PC is not answering: harnessd is not running/.test(m)));
   } finally { s.harness.close(); await s.f.close(); }
+});
+
+test('a session holding the GPU lock itself is refused a job (own_lock) before anything reaches the PC', async () => {
+  const asked = [];
+  const s = await server({ gpuJobProblem: (sid, runner) => { asked.push([sid, runner]); return 'you hold gpu there'; } });
+  try {
+    for (const a of ['run', 'script']) {
+      const r = await post(s, a, { sid: SID, workflow: 'x', engine: 'x' });
+      assert.equal(r.statusCode, 409, a); assert.equal(r.json().error, 'own_lock'); assert.match(r.json().reason, /you hold gpu/);
+    }
+    assert.deepEqual(asked, [[SID, 'homepc'], [SID, 'homepc']]);
+    assert.equal(s.daemon.st.jobs.size, 0);
+  } finally { await s.close(); }
 });

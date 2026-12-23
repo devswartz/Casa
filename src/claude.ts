@@ -2618,6 +2618,9 @@ export class ClaudeHub {
     for (const p of this.phones) if (p.ws.readyState === 1) p.ws.send(f);
   }
 
+  /** Machine locks for the overview (src/machine-lock.ts, set by server.ts). */
+  locksView: (() => unknown) | null = null;
+
   runnerList() {
     return this.entries.map((en) => {
       const c = this.runners.get(en.id);
@@ -2681,6 +2684,7 @@ export class ClaudeHub {
       project_leads: projectLeads(this.store.db),
       rejected: this.rejected.slice(0, 5),
       wake_problems: this.deps.wakeProblems ?? [],
+      machine_locks: this.locksView?.() ?? null,
       push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },
       files: this.deps.signingSecret !== '',
       // origin/main's head as of casa's own deploy (src/build-info.ts).

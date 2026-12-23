@@ -37,6 +37,8 @@ import { isAgentImagegenPath, registerImagegenRoutes } from './imagegen-routes.j
 import { Harness } from './harness.js';
 import { isAgentHarnessPath, registerHarnessRoutes } from './harness-routes.js';
 import { isAgentWakePath, registerWakeAgentRoutes } from './wake-agent.js';
+import { MachineLocks } from './machine-lock.js';
+import { isAgentLockPath, registerLockRoutes } from './machine-lock-routes.js';
 import { isAgentVaultPath, registerVaultRoutes } from './vault-routes.js';
 import { parseVaultConfig, Vault } from './vault.js';
 import { VaultOwned } from './vault-owned.js';
@@ -702,6 +704,8 @@ app.addHook('preHandler', async (req, reply) => {
   if (isAgentHarnessPath(req.method, req.url)) return;
   // And wake_pc's (src/wake-agent.ts).
   if (isAgentWakePath(req.method, req.url)) return;
+  // And machine locks (src/machine-lock-routes.ts).
+  if (isAgentLockPath(req.method, req.url)) return;
   // And casa-vault's read-only lookups (src/vault-routes.ts).
   if (isAgentVaultPath(req.method, req.url)) return;
   // Apple build events carry their own credential (bearer, signed webhook or
@@ -1263,8 +1267,31 @@ if (claude) {
     lease: harness.lease,
     library, publicBase: env.publicBase, runner: process.env.CASA_IMAGEGEN_RUNNER?.trim() || undefined, log: (m) => app.log.info(m),
   });
+  /* Machine locks (src/machine-lock.ts, docs/ops/machine-lock.md): screen, gpu
+     and quiet per machine; gpu and quiet share the harness's own GPU line. */
+  const locks = new MachineLocks({
+    file: `${env.dataDir}/machine-locks.json`,
+    machines: () => claude.entries.map((e) => ({ id: e.id, name: claude.machineName(e.id) })),
+    gpu: harness.gpuLease(),
+    changed: () => claude.broadcastOverview(),
+    audit: (what, e) => audit.log({ user: e.user, role: 'runner', source: 'system', method: `locks.${what}`, target: e.machine, params: e.params, decision: 'allow' }),
+    log: (m) => app.log.warn(m),
+  });
+  claude.locksView = () => locks.status();
+  locks.start();
+  app.addHook('onClose', async () => { locks.stop(); });
+  registerLockRoutes(app, {
+    locks, audit,
+    canView: (req) => {
+      const p = (req as any).principal as Principal | undefined;
+      return !!p && canSurface(policy, p.role, maintSurface()).allow;
+    },
+    runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
+    session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
+  });
+  const gpuJobProblem = (sid: string, runner: string) => locks.gpuJobProblem(sid, runner);
   registerImagegenRoutes(app, {
-    gen, library, audit,
+    gen, library, audit, gpuJobProblem,
     canView: (req) => {
       const p = (req as any).principal as Principal | undefined;
       return !!p && canSurface(policy, p.role, maintSurface()).allow;
@@ -1318,7 +1345,7 @@ if (claude) {
     session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
   });
   registerHarnessRoutes(app, {
-    harness, audit,
+    harness, audit, gpuJobProblem,
     canView: (req) => {
       const p = (req as any).principal as Principal | undefined;
       return !!p && canSurface(policy, p.role, maintSurface()).allow;

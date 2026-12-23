@@ -27,6 +27,7 @@ const POSITIVE = {
   vite: 'dev', 'npx vite': 'dev', 'vite dev --port 5173': 'dev', 'vite preview': 'dev', 'vite build': 'build', 'next dev': 'dev', 'next build': 'build',
   'webpack serve': 'dev', 'webpack-dev-server': 'dev', 'storybook dev -p 6006': 'dev', 'ng serve': 'dev', 'ng test': 'test',
   'cd web && npm test': 'test', 'FOO=1 CI=true npm test': 'test', 'timeout 600 npm test': 'test', 'nice npm run build': 'build',
+  'casa-lock run --machine homepc --lock quiet --reason "perf" -- npm test': 'test', 'timeout 900 casa-lock run --lock gpu --reason x -- npm run build': 'build',
   'bash -c "npm run build"': 'build', 'cmd /c npm run dev': 'dev', 'powershell -Command npm test': 'test', 'npm ci && npm run build': 'build',
   'npm run build 2>&1 | tail -20': 'build', 'cross-env NODE_ENV=test jest': 'test', 'turbo run build': 'build', 'nx test web': 'test',
 };
@@ -35,7 +36,7 @@ const NEGATIVE = [
   'echo npm test', 'node scripts/build-index.mjs', 'node -e "1"', 'npm install', 'npm ci', 'npm run lint', 'npm run typecheck', 'npx tsc --noEmit',
   'tsc --build', 'npm --version', 'vitest --help', 'cargo fmt', 'cargo check', 'go build ./...', 'go vet ./...', 'dotnet restore', 'pip install -r r.txt',
   'yarn install', 'pnpm add -D vitest', 'npx prettier --write .', 'python script.py', 'docker ps', 'curl -s http://localhost:5173', 'gh pr view',
-  'npm view vite version', 'find . -name "*.test.ts"', 'git diff -- test/x.test.mjs', '',
+  'npm view vite version', 'casa-lock status', 'casa-lock run --lock screen --reason "npm test" -- ./shot.sh', 'casa-lock acquire --lock screen --reason "npm test"', 'find . -name "*.test.ts"', 'git diff -- test/x.test.mjs', '',
 ];
 // What a busy machine tells the model to do instead: targeted runs never wait.
 const TARGETED = [
