@@ -145,6 +145,9 @@ export class Push {
     const client = connect(host);
     try {
       return await new Promise((resolve, reject) => {
+        // A failed connection (DNS, refused, reset) is an 'error' on the SESSION;
+        // with no listener it is uncaught and takes the whole server down.
+        client.on('error', reject);
         const req = client.request({
           [constants.HTTP2_HEADER_METHOD]: 'POST',
           [constants.HTTP2_HEADER_PATH]: `/3/device/${deviceToken}`,
