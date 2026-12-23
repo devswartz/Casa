@@ -39,10 +39,10 @@ existing `home` surface (admin + member, so Devon and Vida). Closed = 404
 | `kitchen_stores` | `id`, `name`, `chain` (`costco`/`kroger`/`walmart`/`amazon`/`aldi`/`target`/`other`), `channel` (`in_store`/`pickup`/`delivery`/`ship`/`same_day`), `location_ref`, `active`, `sort` |
 | `kitchen_products` | `id`, `item_id`, `chain`, `label` (our words, e.g. "Kirkland AP flour 2x10 lb"), `brand`, `pack_count`, `size_qty`, `size_unit`, `total_base` (g, ml or pieces); unique per chain + label |
 | `kitchen_product_prefs` | `item_id`, `store_id` → preferred `product_id` |
-| `kitchen_price_obs` | `id`, `item_id`, `product_id`, `store_id`, `price_cents`, `kind` (`paid`/`shelf`/`listed`/`estimate`), `source` (`manual`/`receipt`/`checkoff`/…), `unit_price_micro` (integer: millionths of a cent per g, ml or piece), `unit_dim`, `observed_at`, `receipt_line_id` (soft link to the receipts tables, no FK), `observed_by` |
+| `kitchen_price_obs` | `id`, `item_id`, `product_id`, `store_id`, `price_cents`, `kind` (`paid`/`shelf`/`listed`/`estimate`), `source` (`manual`/`receipt`/`checkoff`/…), `unit_price_micro` (integer: millionths of a cent per g, ml or piece), `unit_dim`, `observed_at`, `receipt_line_id` (soft link to the receipts tables, no FK), `observed_by`; the pack as it was (`size_qty`, `size_unit`, `pack_count`) and `qty` bought; `data_use`/`policy_ref` (see Price sources); not filled yet: `seller`, `seller_kind`, `channel`, `regular_price_cents`, `promo_terms`, `valid_until`, `order_line_id`, `idem_key` (unique) |
 | `kitchen_shopping_events` | per-row history: `shopping_id`, `at`, `actor` (a person, `casa` or `alexa`), `origin`, `kind` (`added`/`matched`/`assigned`/`checked`/`unchecked`/`edited`/`qty`/`merged`/`removed`/`product`), `detail` (JSON) |
 | `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since`, `done_at` (when both sides agreed it is ticked; housekeeping counts its grace period from here) |
-| `kitchen_api_usage` | per day, provider and endpoint: `calls`, `errors`, `input_tokens`, `output_tokens` |
+| `kitchen_api_usage` | per day, provider and endpoint: `calls`, `errors`, `input_tokens`, `output_tokens`, `cost_microusd` |
 | `kitchen_llm_cache` | Claude answers by hash of (prompt version, model, words, candidates) |
 | `kitchen_settings` | `key` → `value` (`catalog_seeded`; `store_named:<name>`: the store an Alexa list is for; the old `alexa_mirror` on/off flag is deleted at start-up) |
 | `kitchen_plan` | `id`, `date` (YYYY-MM-DD), `slot` (`breakfast`/`lunch`/`dinner`/`other`), `recipe_id` (null for free text), `text`, `servings`, `added_by`, `created_at` |
@@ -283,6 +283,14 @@ resolve through names and aliases when they reach the list.
   listing someone copied), `estimate`. Prices older than 180 days do not place
   rows but still show in the item's history. casa never calls retailer APIs,
   scrapes or buys anything.
+- **Price sources**: `dataUse(source)` decides what a price may be used for;
+  a caller cannot. The household's own data (`receipt`, `checkoff`, `manual`,
+  `user_capture`) is `compare`. Everything else (`order_email`, any
+  `adapter:<name>`) is `display_only`: in the item's history with "shown only,
+  not compared", never in an offer, an estimate or a store total. A source
+  joins the comparison only when its terms have been read and it is added
+  there. A row with no `data_use` counts as display only. `adapter:kroger_api`
+  is refused outright; `no_store` marks a row that should not exist.
 - **Receipts** (`docs/receipts.md`; it owns `receipts`/`receipt_lines`) are
   wired in `server.ts` through two hooks on the catalogue:
   `catalog.receiptMatcher()` sets a line's product (same chain, label equal to
@@ -336,7 +344,8 @@ the list shows a "Check these" card ("did you mean green onions? 93%",
 the other candidates, "New item: …", "Keep as typed") and nothing changes
 until a person taps. Answers are cached; tokens are metered in
 `kitchen_api_usage` and capped per day
-(`CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP`). With no key, over the cap or on
+(`CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP`) and by the dollar limits
+(`docs/receipts.md`, "What Claude costs"). With no key, over a cap or on
 an error the row stays as typed and the card says why.
 
 ## Alexa list mirror (two-way, always on)
@@ -504,7 +513,7 @@ routes); the More page shows the Kitchen link only when it is true.
 | POST DELETE | `/prices[/:id]` | `{item_id | product_id, store_id, price | price_cents, kind?, size_qty?, size_unit?, observed_at?}`; `paid` is refused here |
 | GET | `/alexa` | mirror status (404 when not set up) |
 | POST | `/alexa/sync` | sync now, for ops and tests (409 not set up, 502 with the reason) |
-| GET | `/usage` | Claude calls and tokens per day |
+| GET | `/usage` | Claude calls, tokens and cost per day |
 | GET | `/plan?week=YYYY-MM-DD` | the 7 days from that Monday |
 | POST | `/plan` | `{date, slot, recipe_id | text, servings?}` |
 | DELETE | `/plan/:id` | remove |
@@ -625,7 +634,7 @@ look right" (`sane`). Commit takes `{choices:{file:'rebuilt'|'original'}, accept
   (`kitchen_crouton_seen`), even if the title changed.
 - **Budget**: Claude calls are metered (endpoint `rebuild`) against
   `CASA_KITCHEN_REBUILD_DAILY_TOKEN_CAP` (default: the normalize cap, 200k tokens
-  a day). Over budget, Claude steps fail visibly; JSON-LD links still work.
+  a day). Their cost is recorded too, but the dollar limits do not stop them. Over budget, Claude steps fail visibly; JSON-LD links still work.
   Without `ANTHROPIC_API_KEY` the Rebuild says so.
 - **Picture type**: each photo is classified first (one cheap vision call on a
   640 px copy → `dish_photo` or `recipe_text` + confidence; cached by picture).

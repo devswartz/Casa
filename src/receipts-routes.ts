@@ -4,9 +4,10 @@ import { join } from 'node:path';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import {
-  ReceiptError, Receipts, householdView, last4, sha256, toCents,
+  ReceiptError, Receipts, headerFor, householdView, last4, sha256, sureDuplicateNote, toCents,
   type LineIn, type LineKind, type Receipt, type ReceiptDraft,
 } from './receipts.js';
+import { LimitReached, type LlmSpend } from './llm-spend.js';
 import { extractReceipt, normDate, type ReceiptLlm } from './receipts-extract.js';
 
 const UPLOAD_MAX = 20 * 1024 * 1024;
@@ -50,6 +51,9 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   financeGate: (req: FastifyRequest, reply: FastifyReply) => Principal | null;
   llm: () => ReceiptLlm | null;
   model: string;
+  /** What Claude costs and its limits; who may see and change them. */
+  spend?: LlmSpend;
+  budgetAdmin?: (p: Principal) => boolean;
   /** Sure's transactions in a date range (both ends inclusive), or null when Money is not configured. */
   sureTxns: ((range: { start: string; end: string }) => Promise<SureTxn[]>) | null;
   /** Sure's category names for the budget picker, or null when Money is not configured. */
@@ -86,21 +90,36 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   /** The receipt as this person may see it; null when it is hidden from them. */
   const view = (r: Receipt | null, finance: boolean): Receipt | null => {
     if (!r) return null;
-    if (finance) return r;
+    if (finance) return headerFor(r, true);
     return r.visibility === 'finance' ? null : householdView(r);
   };
   const load = (id: number | null, finance: boolean) => (id ? view(receipts.get(id), finance) : null);
   const out = (r: Receipt, finance: boolean, extra: Record<string, unknown> = {}) => ({ receipt: view(r, finance), finance, ...extra });
+
+  /** Faults to show above the receipts; what is about bank links only to people with Money access. */
+  const notices = (finance: boolean): string[] => {
+    const shared = finance ? receipts.sureDuplicates() : [];
+    return [deps.spend?.notice('receipts'), shared.length ? sureDuplicateNote(shared) : null].filter((n): n is string => !!n);
+  };
+
+  /** The Claude limits and what is spent, for admins only. */
+  const budget = (p: Principal) => (deps.spend && deps.budgetAdmin?.(p) ? { budget: deps.spend.caps() } : {});
 
   /* ------------------------------------------------------------- reading */
 
   /** Run an extractor over a stored receipt row; a failure is kept on the row, visibly. */
   const readInto = async (id: number, input: Parameters<typeof extractReceipt>[0], p: Principal, finance: boolean) => {
     try {
-      const ex = await extractReceipt(input, deps.llm(), deps.model);
+      const llm = deps.llm();
+      const ex = await extractReceipt(input, llm && ((i) => llm(i, { receipt_id: id, user: p.user })), deps.model);
       const check = receipts.saveDraft(id, ex.draft, { extractor: ex.extractor, by: p.user });
       return { ok: true as const, extractor: ex.extractor, check };
     } catch (e) {
+      if (e instanceof LimitReached) {
+        const reason = `Not read yet. ${e.message}`;
+        receipts.putOff(id, reason);
+        return { ok: false as const, status: 429, reason, finance };
+      }
       const reason = e instanceof ReceiptError ? e.message : `Reading failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`;
       receipts.fail(id, 'failed', reason);
       return { ok: false as const, status: e instanceof ReceiptError ? e.status : 500, reason, finance };
@@ -120,7 +139,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
       if (!kind) return reply.code(415).send({ error: 'That file is not a photo or a PDF casa can read (JPEG, PNG, WebP, HEIC or PDF).' });
       const sha = sha256(buf);
       const dup = receipts.bySha(sha);
-      if (dup && dup.status !== 'failed') {
+      if (dup && !dup.unread) {
         const seen = load(dup.id, finance);
         return reply.code(409).send({ error: seen ? `This receipt was already added (receipt ${dup.id}).` : 'This receipt was already added.', receipt_id: seen ? dup.id : null });
       }
@@ -179,11 +198,25 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
 
   /* ------------------------------------------------------------- viewing */
 
-  app.get('/api/v1/receipts', guard(async (req, _reply, _p, finance) => {
+  app.get('/api/v1/receipts', guard(async (req, _reply, p, finance) => {
     const month = typeof req.query?.m === 'string' && /^\d{4}-\d{2}$/.test(req.query.m) ? req.query.m : null;
     const list = receipts.list({ finance, month, limit: Number(req.query?.limit) || 100 })
-      .map((r: any) => (finance ? r : { ...r, payment_last4: null, payment_method: null, sure_txn_id: null, sure_txn: null }));
-    return { receipts: list, finance, reader: deps.llm() ? 'claude' : 'parser-only' };
+      .map((r) => headerFor(r, finance));
+    return { receipts: list, finance, reader: deps.llm() ? 'claude' : 'parser-only', notices: notices(finance), ...budget(p) };
+  }));
+
+  /** An admin changes a spending limit: {scope, period, cap: "0.50"} in dollars. */
+  app.put('/api/v1/receipts/budget', guard(async (req, reply, p, finance) => {
+    if (!deps.spend || !deps.budgetAdmin?.(p)) return notFound(reply);
+    const { scope, period, cap } = req.body ?? {};
+    const m = /^\s*\$?\s*(\d{1,4}(?:\.\d{1,2})?)\s*$/.exec(String(cap ?? ''));
+    if (!m) return reply.code(400).send({ error: 'Give the limit in dollars, like 0.50.' });
+    try { deps.spend.setCap(String(scope), String(period), Math.round(Number(m[1]) * 100) * 10_000, p.user); } catch (e) {
+      if (e instanceof RangeError) return reply.code(400).send({ error: e.message });
+      throw e;
+    }
+    log(p, 'PUT /api/v1/receipts/budget', `${scope}/${period}`, { cap: m[1] });
+    return { notices: notices(finance), ...budget(p) };
   }));
 
   app.get('/api/v1/receipts/prices', guard(async (req, _reply, _p, finance) => {
@@ -276,7 +309,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
 
   app.get('/api/v1/receipts/money/summary', fguard(async (req, reply) => {
     const m = typeof req.query?.m === 'string' && /^\d{4}-\d{2}$/.test(req.query.m) ? req.query.m : new Date().toISOString().slice(0, 7);
-    return { summary: receipts.monthSummary(m), receipts: receipts.list({ finance: true, month: m, limit: 200 }) };
+    return { summary: receipts.monthSummary(m), receipts: receipts.list({ finance: true, month: m, limit: 200 }).map((r) => headerFor(r, true)), notices: notices(true) };
   }));
 
   app.get('/api/v1/receipts/money/categories', fguard(async (_req, reply) => {
@@ -287,8 +320,8 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   }));
 
   /**
-   * Bank transactions this receipt could be: an expense of exactly the
-   * receipt's total, from the day before to four days after the purchase
+   * Bank transactions this receipt could be: money out of exactly the
+   * receipt's total (money in, when the receipt gives money back), from the day before to four days after the purchase
    * (cards post late). Best first: closest date, then a merchant name match.
    */
   const candidates = async (r: Receipt): Promise<(SureTxn & { days: number; linked_to: number | null })[]> => {
@@ -303,7 +336,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     const linked = receipts.linkedTxnIds();
     const words = (r.chain ?? r.merchant ?? '').toLowerCase().split(/\W+/).filter((w) => w.length > 2);
     return txns
-      .filter((t) => t.classification !== 'income' && Math.abs(t.signed_amount_cents ?? t.amount_cents) === Math.abs(r.total_cents!))
+      .filter((t) => (t.classification === 'income') === (r.total_cents! < 0) && Math.abs(t.signed_amount_cents ?? t.amount_cents) === Math.abs(r.total_cents!))
       .map((t) => ({ ...t, days: Math.round((Date.parse(`${t.date}T12:00:00Z`) - Date.parse(`${day}T12:00:00Z`)) / 86_400_000), linked_to: linked.get(t.id) ?? null }))
       .filter((t) => t.linked_to == null || t.linked_to === r.id)
       .sort((a, b) => {
@@ -359,12 +392,13 @@ export function draftFromBody(b: Record<string, any>, cur: Receipt, finance: boo
   const pick = <T>(k: string, f: (v: unknown) => T, keep: T): T => (has(k) ? f(b[k]) : keep);
   const rawLines: Record<string, any>[] = Array.isArray(b.lines) ? b.lines.slice(0, 400) : cur.lines;
   const lines: LineIn[] = rawLines.map((l, i) => {
-    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' ? l.kind : 'item';
+    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' || l.kind === 'refund' ? l.kind : 'item';
     const label = `Line ${i + 1}`;
     const qty = l.qty === null || l.qty === undefined || l.qty === '' ? null : Number(l.qty);
     if (qty !== null && (!Number.isFinite(qty) || qty <= 0)) throw new ReceiptError(400, `${label}: the quantity must be a positive number.`);
     const description = text(l.description, 200);
     return {
+      id: Number.isInteger(l.id) ? l.id : null, // only honoured when it is a line of this receipt
       raw: text(l.raw, 500) ?? description ?? '',
       kind,
       item_code: text(l.item_code, 40), code_kind: text(l.code_kind, 20) ?? (text(l.item_code, 40) ? (/costco/i.test(cur.chain ?? b.chain ?? '') ? 'costco_item' : 'store_sku') : null),

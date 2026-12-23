@@ -518,13 +518,17 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       const d = S.detail?.item?.id === i.item_id ? S.detail : null;
       if (S.detailErr) offers = `<p class="kerr" role="alert">${esc(S.detailErr)}</p>`;
       else if (!d) offers = '<p class="empty sm">loading prices…</p>';
-      else if (!d.offers.length) offers = `<p class="empty sm">No prices for ${esc(d.item.name)} yet.</p>`;
+      else if (!d.offers.length) offers = `<p class="empty sm">No prices ${d.prices?.length ? 'to compare ' : ''}for ${esc(d.item.name)} yet.</p>`;
       else {
         offers = `<ul class="koffers">${d.offers.map((o) => {
           const on = o.store_id === i.store_id && (!i.product_id || o.product_id === i.product_id);
           return `<li${on ? ' class="on"' : ''}><span><b>${esc(o.store ?? '?')}</b> ${esc(o.label ?? '')}<small>${esc([money(o.price_cents), o.kind, ago(o.observed_at)].filter(Boolean).join(' · '))}</small></span>
             <span class="kup">${esc(o.unit_price)}</span>${on ? '<span class="ktag">on list</span>' : `<button type="button" class="kbtn ghost sm" data-use="${i.id}:${o.store_id}:${o.product_id ?? ''}">Use</button>`}</li>`;
         }).join('')}</ul>`;
+      }
+      const only = (d?.prices || []).filter((o) => o.not_compared);
+      if (only.length) {
+        offers += `<ul class="koffers">${only.map((o) => `<li><span><b>${esc(o.store ?? '?')}</b> ${esc(o.label ?? '')}<small>${esc([money(o.price_cents), o.kind, ago(o.observed_at), o.not_compared].filter(Boolean).join(' · '))}</small></span></li>`).join('')}</ul>`;
       }
       if (stores.length) {
         offers += `<form class="krow kprice-add" data-price-add="${i.item_id}">
@@ -591,7 +595,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     // All view: an item on several store lists is ONE row (each store's entry stays its own, ticked on its chip).
     const rows = S.store ? open.map((i) => [i]) : groupOpen(open);
     const groups = cats.map((c) => [c, rows.filter((g) => g[0].category === c)]).filter(([, l]) => l.length);
-    return `${add}${mirrorHtml()}${matchHtml(asks)}${storesHtml(open)}
+    return `${add}${mirrorHtml()}${S.shop.claude_notice ? `<p class="kerr" role="alert">${esc(S.shop.claude_notice)}</p>` : ''}${matchHtml(asks)}${storesHtml(open)}
       ${open.length ? groups.map(([c, l]) => `<h4 class="kaisle">${esc(c)}</h4><ul class="klist kcard">${l.map((g) => (g.length > 1 ? mergedHtml(g, cats) : itemHtml(g[0], cats))).join('')}</ul>`).join('')
         : `<p class="empty">${S.store ? 'Nothing on the list for this store.' : 'The list is empty.'}</p>`}
       ${done.length ? `<div class="kdone-h"><h4 class="kaisle">In the cart (${done.length})</h4><button type="button" class="klink" data-clear>Clear</button></div>

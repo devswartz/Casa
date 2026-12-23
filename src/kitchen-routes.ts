@@ -528,6 +528,7 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     return {
       items: cat.decorate(raw), categories: CATEGORIES,
       stores: cat.stores(), totals: cat.storeTotals(raw as any), mirror: deps.mirror?.state() ?? null,
+      claude_notice: cat.spend.notice('kitchen-normalize'),
     };
   };
   /** Rows were added: stamp their origin, match them, place them; then Claude and Alexa (in the background). */

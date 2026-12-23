@@ -56,8 +56,8 @@ export const DEFAULT_WEIGHTS: readonly Weight[] = Object.freeze([
   { model: 'claude-haiku-4-5', input: 1, output: 5, cache_read: 0.1, write_5m: 1.25, write_1h: 2 },
 ]);
 
-export function weightFor(model: string, table: readonly Weight[]): Weight | null {
-  let best: Weight | null = null;
+export function weightFor<W extends { model: string }>(model: string, table: readonly W[]): W | null {
+  let best: W | null = null;
   for (const w of table) if (model.startsWith(w.model) && (!best || w.model.length > best.model.length)) best = w;
   return best;
 }

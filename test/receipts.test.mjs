@@ -292,7 +292,7 @@ async function app({ llm = null, closed = false, sure = SURE, priceTable = false
   if (priceTable) {
     // Stand-in for the Kitchen catalogue's table (owned by another module).
     const db = new Database(join(dir, 'casa.db'));
-    db.exec(`CREATE TABLE kitchen_price_obs (id INTEGER PRIMARY KEY, product_id INTEGER, item_id INTEGER, store_id INTEGER, price_cents INTEGER,
+    db.exec(`CREATE TABLE kitchen_price_obs (id INTEGER PRIMARY KEY, product_id INTEGER, item_id INTEGER, store_id INTEGER, price_cents INTEGER, qty REAL, data_use TEXT, policy_ref TEXT,
       unit_price_micro INTEGER, kind TEXT, source TEXT, receipt_line_id INTEGER, observed_at TEXT, observed_by TEXT)`);
     db.close();
   }

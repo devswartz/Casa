@@ -16,6 +16,7 @@
  * Shares casa.db with Kitchen. Receipts (another area) write paid prices
  * through `addPrice({kind: 'paid', source: 'receipt', receipt_line_id})`.
  */
+import { LlmSpend, type Tokens } from './llm-spend.js';
 import type Database from 'better-sqlite3';
 import { CATEGORIES, KitchenError, categoryFor, mergeQty, nameKey, parseIngredientLine, type ShoppingItem } from './kitchen.js';
 import type { LineMatcher, PriceSink } from './receipts.js';
@@ -90,12 +91,29 @@ export interface Item { id: number; name: string; name_key: string; category: st
 /** A store is just a name ("Costco", "Walmart"). */
 export interface Store { id: number; name: string; active: number; sort: number }
 export interface Product { id: number; item_id: number; chain: string; label: string; brand: string | null; variant: string | null; size_qty: number | null; size_unit: string | null; pack_count: number; source: string }
-export interface PriceObs { id: number; product_id: number | null; item_id: number; store_id: number | null; price_cents: number; promo: number; unit_price_micro: number | null; unit_dim: PackDim | null; kind: string; source: string; receipt_line_id: number | null; observed_at: string; observed_by: string | null }
+export interface PriceObs { id: number; product_id: number | null; item_id: number; store_id: number | null; price_cents: number; promo: number; unit_price_micro: number | null; unit_dim: PackDim | null; kind: string; source: string; receipt_line_id: number | null; observed_at: string; observed_by: string | null; size_qty: number | null; size_unit: string | null; pack_count: number | null; qty: number | null; data_use: string | null; policy_ref: string | null }
 export interface Offer { store_id: number; product_id: number | null; unit_price_micro: number; dim: PackDim; price_cents: number; kind: string; observed_at: string; label: string | null }
 
 export const PRICE_KINDS = ['paid', 'shelf', 'listed', 'estimate'] as const;
 export const ORIGINS = ['ui', 'recipe', 'plan', 'alexa', 'receipt', 'api'] as const;
 export const CHAINS = ['costco', 'kroger', 'walmart', 'amazon', 'aldi', 'target', 'other'] as const;
+
+/**
+ * What a source's prices may be used for, decided by the source alone and
+ * never by the caller. Only the household's own data (receipts, check-offs,
+ * what a person typed or captured) is compared; any other source is shown and
+ * no more until its terms have been read and it is added here. null = casa may
+ * not keep prices from it at all.
+ */
+export function dataUse(source: string): { data_use: 'compare' | 'display_only'; policy_ref: string } | null {
+  if (source === 'adapter:kroger_api') return null;
+  return ['receipt', 'checkoff', 'manual', 'user_capture'].includes(source)
+    ? { data_use: 'compare', policy_ref: 'own-data' } : { data_use: 'display_only', policy_ref: 'not-reviewed' };
+}
+
+/** Why a recorded price is not compared, or null when it is. No data_use counts as display only. */
+export const notCompared = (use: string | null): string | null =>
+  use === 'compare' ? null : use === 'no_store' ? 'not compared: this source may not be kept' : 'shown only, not compared';
 
 /** Prices older than this give no estimate (they still show, with their age). */
 export const FRESH_DAYS = 180;
@@ -117,7 +135,11 @@ const idOrNull = (v: unknown): number | null => {
 const daysAgo = (iso: string, now: number) => Math.max(0, Math.floor((now - Date.parse(iso)) / 86_400_000));
 
 export class KitchenCatalog {
-  constructor(readonly db: Database.Database, private readonly clock: () => number = Date.now) {
+  /** What the Kitchen and Receipts spend on Claude, and the limits on it. */
+  readonly spend: LlmSpend;
+
+  /** `model`: the Claude model a metered call is priced as when it does not say. */
+  constructor(readonly db: Database.Database, private readonly clock: () => number = Date.now, private readonly model = 'unknown') {
     db.exec(`
       CREATE TABLE IF NOT EXISTS kitchen_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,12 +196,6 @@ export class KitchenCatalog {
         kind TEXT NOT NULL, detail TEXT
       );
       CREATE INDEX IF NOT EXISTS kitchen_shopping_events_item ON kitchen_shopping_events(shopping_id);
-      CREATE TABLE IF NOT EXISTS kitchen_api_usage (
-        day TEXT NOT NULL, provider TEXT NOT NULL, endpoint TEXT NOT NULL DEFAULT '',
-        calls INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0,
-        input_tokens INTEGER, output_tokens INTEGER, limit_calls INTEGER,
-        PRIMARY KEY (day, provider, endpoint)
-      );
       CREATE TABLE IF NOT EXISTS kitchen_llm_cache (
         key TEXT PRIMARY KEY, task TEXT NOT NULL, model TEXT NOT NULL, result TEXT NOT NULL,
         confidence REAL, created_at TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0
@@ -198,8 +214,35 @@ export class KitchenCatalog {
       ['origin', 'TEXT'], ['match_state', 'TEXT'], ['match_info', 'TEXT'], ['updated_at', 'TEXT'],
     ];
     for (const [col, type] of add) if (!have.has(col)) db.exec(`ALTER TABLE kitchen_shopping ADD COLUMN ${col} ${type}`);
+    this.spend = new LlmSpend(db, clock);
+    this.priceColumns();
     this.seed();
     this.simpleStores();
+  }
+
+  /**
+   * Later columns of kitchen_price_obs. When they are first added, the
+   * household's own prices are marked comparable and each linked price keeps
+   * the pack size it has now. Once only: a row without data_use that turns up
+   * later stays out of comparisons.
+   */
+  private priceColumns() {
+    const have = new Set((this.db.prepare('PRAGMA table_info(kitchen_price_obs)').all() as Array<{ name: string }>).map((c) => c.name));
+    const add: Array<[string, string]> = [
+      ['size_qty', 'REAL'], ['size_unit', 'TEXT'], ['pack_count', 'INTEGER'], ['qty', 'REAL'],
+      ['seller', 'TEXT'], ['seller_kind', 'TEXT'], ['channel', 'TEXT'], ['regular_price_cents', 'INTEGER'], ['promo_terms', 'TEXT'], ['valid_until', 'TEXT'],
+      ['data_use', 'TEXT'], ['policy_ref', 'TEXT'], ['order_line_id', 'INTEGER'], ['idem_key', 'TEXT'],
+    ];
+    this.db.transaction(() => {
+      for (const [col, type] of add) if (!have.has(col)) this.db.exec(`ALTER TABLE kitchen_price_obs ADD COLUMN ${col} ${type}`);
+      if (!have.has('data_use')) {
+        this.db.exec(`UPDATE kitchen_price_obs SET data_use = 'compare', policy_ref = 'own-data' WHERE data_use IS NULL AND source IN ('receipt', 'checkoff', 'manual');
+          UPDATE kitchen_price_obs SET (size_qty, size_unit, pack_count) =
+            (SELECT p.size_qty, p.size_unit, p.pack_count FROM kitchen_products p WHERE p.id = kitchen_price_obs.product_id AND p.size_qty IS NOT NULL)
+            WHERE size_qty IS NULL AND product_id IS NOT NULL;`);
+      }
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS kitchen_price_obs_idem ON kitchen_price_obs(idem_key) WHERE idem_key IS NOT NULL');
+    })();
   }
 
   /**
@@ -453,7 +496,7 @@ export class KitchenCatalog {
           this.forgetReceiptLines(usable.map((o) => o.receipt_line_id));
           for (const o of usable) {
             try {
-              this.addPrice({ product_id: o.product_id, item_id: o.item_id, store_id: storeFor(o.store_id), price_cents: o.price_cents, kind: 'paid', source: 'receipt', receipt_line_id: o.receipt_line_id, observed_at: o.observed_at }, o.observed_by);
+              this.addPrice({ product_id: o.product_id, item_id: o.item_id, store_id: storeFor(o.store_id), price_cents: o.price_cents, kind: 'paid', source: 'receipt', receipt_line_id: o.receipt_line_id, observed_at: o.observed_at, qty: o.qty }, o.observed_by);
               written++;
             } catch (e) { failed.push(String((e as Error).message).slice(0, 120)); }
           }
@@ -644,9 +687,10 @@ export class KitchenCatalog {
    * Record a price. `kind`: paid (a confirmed receipt line only), shelf (seen
    * or typed in), listed (an adapter), estimate (derived). The unit price is
    * computed from the product's pack size, or from size fields given here.
-   * Open list rows of the item are placed again (unless locked).
+   * The pack is kept with the price, so a later change of the product does not
+   * rewrite it. Open list rows of the item are placed again (unless locked).
    */
-  addPrice(b: { product_id?: unknown; item_id?: unknown; store_id?: unknown; price_cents?: unknown; price?: unknown; kind?: unknown; source?: unknown; promo?: unknown; receipt_line_id?: unknown; observed_at?: unknown; size_qty?: unknown; size_unit?: unknown; pack_count?: unknown }, user: string | null): PriceObs {
+  addPrice(b: { product_id?: unknown; item_id?: unknown; store_id?: unknown; price_cents?: unknown; price?: unknown; kind?: unknown; source?: unknown; promo?: unknown; receipt_line_id?: unknown; observed_at?: unknown; size_qty?: unknown; size_unit?: unknown; pack_count?: unknown; qty?: unknown }, user: string | null): PriceObs {
     const productId = idOrNull(b.product_id);
     const product = productId ? this.product(productId) : null;
     if (productId && !product) throw new KitchenError(404, 'No such product.');
@@ -661,7 +705,9 @@ export class KitchenCatalog {
     const kind = String(b.kind ?? 'shelf');
     if (!(PRICE_KINDS as readonly string[]).includes(kind)) throw new KitchenError(400, `kind must be one of: ${PRICE_KINDS.join(', ')}`);
     const source = String(b.source ?? 'manual');
-    if (!/^(receipt|checkoff|manual|adapter:[a-z0-9_-]+)$/.test(source)) throw new KitchenError(400, 'source must be receipt, checkoff, manual or adapter:<name>');
+    if (!/^(receipt|checkoff|manual|user_capture|order_email|adapter:[a-z0-9_-]+)$/.test(source)) throw new KitchenError(400, 'source must be receipt, checkoff, manual, user_capture, order_email or adapter:<name>');
+    const use = dataUse(source);
+    if (!use) throw new KitchenError(403, `Prices from ${source} may not be kept.`);
     if (kind === 'paid' && source !== 'receipt' && source !== 'checkoff') throw new KitchenError(400, 'A paid price comes only from a receipt or a check-off.');
     const at = b.observed_at === undefined || b.observed_at === null ? this.now() : String(b.observed_at);
     if (Number.isNaN(Date.parse(at))) throw new KitchenError(400, 'observed_at must be an ISO date');
@@ -669,18 +715,20 @@ export class KitchenCatalog {
       ? packFrom(b.size_qty, b.size_unit, b.pack_count)
       : product ? packFrom(product.size_qty, product.size_unit, product.pack_count) : null;
     const micro = pack ? unitPriceMicro(cents, pack.total_base) : null;
-    const r = this.db.prepare(`INSERT INTO kitchen_price_obs (product_id, item_id, store_id, price_cents, promo, unit_price_micro, unit_dim, kind, source, receipt_line_id, observed_at, observed_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(productId, itemId, storeId, cents, b.promo ? 1 : 0, micro, pack?.dim ?? null, kind, source, idOrNull(b.receipt_line_id), new Date(at).toISOString(), user);
+    const r = this.db.prepare(`INSERT INTO kitchen_price_obs (product_id, item_id, store_id, price_cents, promo, unit_price_micro, unit_dim, kind, source, receipt_line_id, observed_at, observed_by, size_qty, size_unit, pack_count, qty, data_use, policy_ref)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(productId, itemId, storeId, cents, b.promo ? 1 : 0, micro, pack?.dim ?? null, kind, source, idOrNull(b.receipt_line_id), new Date(at).toISOString(), user,
+        pack?.size_qty ?? null, pack?.size_unit ?? null, pack?.count ?? null, Number(b.qty) > 0 ? Number(b.qty) : null, use.data_use, use.policy_ref);
     if (pack && !this.item(itemId)!.dimension) this.db.prepare('UPDATE kitchen_items SET dimension = ? WHERE id = ?').run(pack.dim, itemId);
     this.reassignItem(itemId);
     return this.db.prepare('SELECT * FROM kitchen_price_obs WHERE id = ?').get(Number(r.lastInsertRowid)) as PriceObs;
   }
 
-  prices(itemId: number, limit = 50): Array<PriceObs & { store: string | null; label: string | null; unit_price: string; age_days: number }> {
+  /** An item's price history, newest first: every row, the ones not compared with the reason. */
+  prices(itemId: number, limit = 50): Array<PriceObs & { store: string | null; label: string | null; unit_price: string; age_days: number; not_compared: string | null }> {
     const now = this.clock();
     return (this.db.prepare(`SELECT o.*, s.name AS store, p.label FROM kitchen_price_obs o LEFT JOIN kitchen_stores s ON s.id = o.store_id
       LEFT JOIN kitchen_products p ON p.id = o.product_id WHERE o.item_id = ? ORDER BY o.observed_at DESC LIMIT ?`).all(itemId, limit) as any[])
-      .map((o) => ({ ...o, unit_price: formatUnitPrice(o.unit_price_micro, o.unit_dim), age_days: daysAgo(o.observed_at, now) }));
+      .map((o) => ({ ...o, unit_price: formatUnitPrice(o.unit_price_micro, o.unit_dim), age_days: daysAgo(o.observed_at, now), not_compared: notCompared(o.data_use) }));
   }
 
   deletePrice(id: number): boolean {
@@ -693,7 +741,7 @@ export class KitchenCatalog {
 
   /**
    * The newest price per (store, product) of an item, as unit prices in the
-   * item's dimension. Fresh only unless `includeStale`. Prices with no pack
+   * item's dimension. Only prices casa may compare (dataUse). Fresh only unless `includeStale`. Prices with no pack
    * size cannot be compared and are left out.
    */
   offers(itemId: number, includeStale = false): Offer[] {
@@ -701,7 +749,7 @@ export class KitchenCatalog {
     if (!it) return [];
     const cutoff = new Date(this.clock() - FRESH_DAYS * 86_400_000).toISOString();
     const rows = this.db.prepare(`SELECT o.*, p.label FROM kitchen_price_obs o LEFT JOIN kitchen_products p ON p.id = o.product_id
-      WHERE o.item_id = ? AND o.store_id IS NOT NULL AND o.unit_price_micro IS NOT NULL AND (? OR o.observed_at >= ?)
+      WHERE o.item_id = ? AND o.data_use = 'compare' AND o.store_id IS NOT NULL AND o.unit_price_micro IS NOT NULL AND (? OR o.observed_at >= ?)
       ORDER BY o.observed_at DESC, o.id DESC`).all(itemId, includeStale ? 1 : 0, cutoff) as Array<PriceObs & { label: string | null }>;
     const active = new Set(this.stores().map((s) => s.id));
     const seen = new Set<string>(); const out: Offer[] = [];
@@ -1055,12 +1103,9 @@ export class KitchenCatalog {
 
   /* ------------------------------------------------------------ usage */
 
-  meter(provider: string, endpoint: string, u: { input_tokens?: number; output_tokens?: number; error?: boolean }) {
-    const day = this.now().slice(0, 10);
-    this.db.prepare(`INSERT INTO kitchen_api_usage (day, provider, endpoint, calls, errors, input_tokens, output_tokens) VALUES (?, ?, ?, 1, ?, ?, ?)
-      ON CONFLICT(day, provider, endpoint) DO UPDATE SET calls = calls + 1, errors = errors + excluded.errors,
-        input_tokens = coalesce(input_tokens, 0) + coalesce(excluded.input_tokens, 0), output_tokens = coalesce(output_tokens, 0) + coalesce(excluded.output_tokens, 0)`)
-      .run(day, provider, endpoint, u.error ? 1 : 0, u.input_tokens ?? 0, u.output_tokens ?? 0);
+  /** A Claude call by the Kitchen (llm-spend.ts writes it down, in tokens and dollars). */
+  meter(_provider: 'anthropic', endpoint: string, u: Tokens & { model?: string; error?: boolean }) {
+    this.spend.meter({ area: `kitchen-${endpoint}`, task: endpoint, model: u.model ?? this.model, usage: u, error: u.error });
   }
 
   tokensToday(provider: string, endpoint: string): number {

@@ -18,6 +18,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import sharp from 'sharp';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { LimitReached, type LlmSpend } from './llm-spend.js';
 import { claudeErrorReason } from './kitchen-import.js';
 import { ReceiptError, checkReceipt, last4, scrubRaw, toCents, type LineIn, type LineKind, type ReceiptDraft } from './receipts.js';
 
@@ -27,7 +28,7 @@ export type ReceiptLlmInput =
   | { kind: 'images'; images: { data: string; media_type: 'image/jpeg' }[] };
 
 /** Returns the model's JSON (RECEIPT_SCHEMA) or throws a ReceiptError with the reason. */
-export type ReceiptLlm = (input: ReceiptLlmInput) => Promise<unknown>;
+export type ReceiptLlm = (input: ReceiptLlmInput, about?: { receipt_id: number; user: string }) => Promise<unknown>;
 
 const nullable = (type: string) => ({ anyOf: [{ type }, { type: 'null' }] });
 
@@ -59,7 +60,7 @@ export const RECEIPT_SCHEMA = {
         required: ['raw', 'kind', 'item_code', 'description', 'qty', 'qty_unit', 'unit_price', 'amount', 'taxable', 'applies_to_code'],
         properties: {
           raw: { type: 'string' },
-          kind: { type: 'string', enum: ['item', 'discount', 'fee'] },
+          kind: { type: 'string', enum: ['item', 'discount', 'fee', 'refund'] },
           item_code: nullable('string'),
           description: nullable('string'),
           qty: nullable('number'),
@@ -79,6 +80,7 @@ const SYSTEM = `You read shopping receipts into structured data for a household'
 Rules:
 - One entry in "lines" per printed purchase line, in printed order. Copy the printed text of the line into "raw".
 - "amount" is the line's printed money amount exactly as printed (e.g. "12.99"). A discount, coupon or instant saving is kind "discount" with a positive amount; set "applies_to_code" to the item number it reduces when the receipt shows it.
+- Something the customer RETURNED, that gives its price back, is kind "refund" with a positive amount. Never use "refund" for a coupon or a saving.
 - Deposits, bag fees, bottle fees and similar are kind "fee".
 - A quantity line such as "3 @ 4.99" or a weight such as "1.52 lb @ 3.99/lb" is not its own line: put qty (and qty_unit "lb"/"kg" for weight) and unit_price on the item it belongs to.
 - Do not list subtotal, tax, total, payment, change or loyalty-summary lines as lines; put them in subtotal / tax / total.
@@ -88,11 +90,18 @@ Rules:
 - If the image is not a receipt, set is_receipt false and leave lines empty.
 - Never invent a line or an amount you cannot read; leave what you cannot read out and say so in "notes".`;
 
-/** The Anthropic-backed ReceiptLlm, or null when no key is configured. */
-export function claudeReceiptLlm(opts: { apiKey: string; model: string; client?: Anthropic }): ReceiptLlm | null {
+/**
+ * The Anthropic-backed ReceiptLlm, or null when no key is configured. Every
+ * call asks `spend` first (LimitReached instead of a call at a limit) and is
+ * written down after, whatever came back.
+ */
+export function claudeReceiptLlm(opts: { apiKey: string; model: string; spend: LlmSpend; client?: Anthropic }): ReceiptLlm | null {
   if (!opts.apiKey && !opts.client) return null;
   const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey, maxRetries: 1, timeout: 120_000 });
-  return async (input) => {
+  return async (input, about) => {
+    const call = { area: 'receipts', task: `read-${input.kind}`, model: opts.model, ref_kind: 'receipt', ref_id: about?.receipt_id ?? null, user: about?.user ?? null };
+    const refused = opts.spend.refuse(call);
+    if (refused) throw new LimitReached(refused);
     let content: Anthropic.ContentBlockParam[];
     if (input.kind === 'text') {
       content = [{ type: 'text', text: `Receipt text:\n\n<receipt>\n${input.text}\n</receipt>\n\nRead this receipt.` }];
@@ -120,13 +129,18 @@ export function claudeReceiptLlm(opts: { apiKey: string; model: string; client?:
         messages: [{ role: 'user', content }],
       });
     } catch (e) {
+      opts.spend.meter({ ...call, error: true });
       throw new ReceiptError(502, `Claude could not read the receipt: ${claudeErrorReason(e).replace('CASA_KITCHEN_MODEL', 'CASA_RECEIPTS_MODEL')}`);
     }
+    const text = msg.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text;
+    let answer: unknown;
+    try { answer = msg.stop_reason === 'refusal' || msg.stop_reason === 'max_tokens' ? undefined : JSON.parse(text ?? ''); } catch { /* said below */ }
+    opts.spend.meter({ ...call, usage: msg.usage, error: answer === undefined });
     if (msg.stop_reason === 'refusal') throw new ReceiptError(502, 'Claude could not read the receipt: it declined this content.');
     if (msg.stop_reason === 'max_tokens') throw new ReceiptError(502, 'Claude could not read the receipt: the answer was cut off (the receipt is too long).');
-    const text = msg.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text;
     if (!text) throw new ReceiptError(502, 'Claude could not read the receipt: it returned no answer.');
-    try { return JSON.parse(text); } catch { throw new ReceiptError(502, 'Claude could not read the receipt: its answer was not valid JSON.'); }
+    if (answer === undefined) throw new ReceiptError(502, 'Claude could not read the receipt: its answer was not valid JSON.');
+    return answer;
   };
 }
 
@@ -165,10 +179,10 @@ export function draftFromModel(obj: unknown): ReceiptDraft {
   const lines: LineIn[] = [];
   const pendingTargets: { idx: number; code: string }[] = [];
   for (const l of raws) {
-    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' ? l.kind : 'item';
+    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' || l.kind === 'refund' ? l.kind : 'item';
     let cents = toCents(l.amount);
     if (cents == null) { warnings.push(`Could not read the amount of "${str(l.raw, 80) ?? '?'}"; it was left out.`); continue; }
-    if (kind === 'discount') cents = -Math.abs(cents);
+    if (kind === 'discount' || kind === 'refund') cents = -Math.abs(cents);
     const qty = num(l.qty);
     const unit = str(l.qty_unit, 10);
     lines.push({
@@ -301,7 +315,7 @@ export function parseCostco(text: string): ReceiptDraft | null {
         qty: null, qty_unit: null, unit_price_cents: null, line_cents: neg ? -cents : cents, applies_to: null,
         taxable: flag === 'Y' || flag === 'T' || flag === 'A' ? true : flag === 'N' ? false : null,
       };
-      if (neg) { warnings.push(`"${row}" is a negative line (a return or a coupon without an item number); check it.`); }
+      if (neg) { warnings.push(`"${row}" is a negative line (a return or a coupon without an item number); check it, and set it to Refund if something was returned.`); }
       if (pendingQty && fits(pendingQty, l)) { applyQty(pendingQty, l); pendingQty = null; }
       lines.push(l);
       continue;
@@ -397,6 +411,16 @@ export interface Extracted { draft: ReceiptDraft; extractor: string }
 
 const needKey = () => new ReceiptError(503, 'Reading this receipt needs Claude, and no Anthropic key (ANTHROPIC_API_KEY) is set on the server. Paste the receipt text instead, or ask Devon to add the key.');
 
+const KEPT = Symbol('kept');
+/** Claude's answer; at a spending limit, KEPT when the Costco reader has lines to go on with (they say why Claude did not check them). */
+async function askOrKeep(answer: Promise<unknown>, draft: ReceiptDraft | null): Promise<unknown> {
+  try { return await answer; } catch (e) {
+    if (!(e instanceof LimitReached) || !draft) throw e;
+    draft.warnings.unshift(`Read by the Costco reader only, and it does not add up yet, so check the lines. ${e.message}`);
+    return KEPT;
+  }
+}
+
 /** Read a receipt file or text into a draft. `model` only labels the extractor. */
 export async function extractReceipt(input: { kind: 'pdf' | 'image'; buf: Buffer } | { kind: 'text'; text: string }, llm: ReceiptLlm | null, model: string): Promise<Extracted> {
   if (input.kind === 'text') {
@@ -404,7 +428,10 @@ export async function extractReceipt(input: { kind: 'pdf' | 'image'; buf: Buffer
     const parsed = parseCostco(text);
     if (parsed && parsed.lines.length && checkReceipt(parsed).ok) return { draft: parsed, extractor: 'parser:costco' };
     if (llm) {
-      const d = draftFromModel(await llm({ kind: 'text', text: scrubRaw(text) }));
+      const kept = parsed?.lines.length ? parsed : null;
+      const answer = await askOrKeep(llm({ kind: 'text', text: scrubRaw(text) }), kept);
+      if (answer === KEPT) return { draft: kept!, extractor: 'parser:costco' };
+      const d = draftFromModel(answer);
       if (parsed) d.warnings.unshift('The Costco reader did not add up on this text, so Claude read it instead.');
       return { draft: d, extractor: `claude-text:${model}` };
     }
@@ -417,7 +444,10 @@ export async function extractReceipt(input: { kind: 'pdf' | 'image'; buf: Buffer
     const parsed = text ? parseCostco(text) : null;
     if (parsed && parsed.lines.length && checkReceipt(parsed).ok) return { draft: parsed, extractor: 'parser:costco' };
     if (llm) {
-      const d = draftFromModel(await llm({ kind: 'pdf', data: input.buf.toString('base64') }));
+      const kept = parsed?.lines.length ? parsed : null;
+      const answer = await askOrKeep(llm({ kind: 'pdf', data: input.buf.toString('base64') }), kept);
+      if (answer === KEPT) return { draft: kept!, extractor: 'parser:costco' };
+      const d = draftFromModel(answer);
       if (parsed) d.warnings.unshift('The Costco reader did not add up on this PDF, so Claude read it instead.');
       return { draft: d, extractor: `claude-pdf:${model}` };
     }
