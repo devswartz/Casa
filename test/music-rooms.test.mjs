@@ -34,7 +34,7 @@ function fakeSpotify({ linked = ['devon'], devices = SP_DEVICES } = {}) {
       sp.calls.push(['play', u, o]);
       if (sp.failPlay) throw sp.failPlay;
       const p = sp.player(u);
-      if (o.device_id && !sp.list.some((d) => d.id === o.device_id)) throw new SpotifyError(404, 'spotify_not_found', 'Spotify could not find that.');
+      if (o.device_id && !sp.list.some((d) => d.id === o.device_id)) throw new SpotifyError(404, 'device_not_found', 'Spotify cannot reach that speaker.');
       if (o.device_id) p.device = o.device_id;
       if (o.context_uri || o.uris) { p.item = { ...ITEM, uri: o.uris?.[0] ?? ITEM.uri }; p.progress = 0; }
       p.playing = true;
@@ -444,7 +444,7 @@ test('errors are in room words: a wake that fails, an offline room, no group cov
   });
   // Spotify losing the device mid-play, and the wake not bringing it back.
   const l = make();
-  l.spotify.failPlay = new SpotifyError(404, 'spotify_not_found', 'Spotify could not find Kitchen Alexa.');
+  l.spotify.failPlay = new SpotifyError(404, 'device_not_found', 'Spotify cannot reach Kitchen Alexa.');
   await assert.rejects(l.rooms.play('devon', { context_uri: 'spotify:playlist:p1' }, ['kitchen']), (e) => e.code === 'wake_failed' && /^Kitchen/.test(e.message) && !DEVICE_WORDS.test(e.message));
   // Unknown room.
   await assert.rejects(l.rooms.setRooms('devon', ['garage']), (e) => e.status === 404 && e.code === 'no_such_room');
@@ -570,7 +570,7 @@ test('play: Spotify lists the room but cannot reach it (asleep): casa wakes it t
   const r = new MusicRooms({ zones: m.zones, spotify: m.spotify, holds: m.holds, prefs: m.prefs, now: () => m.clock.t, sleep: async (ms) => { m.clock.t += ms; }, rewakeTries: 3, rewakeEveryMs: 1000 });
   const play = m.spotify.play;
   let misses = 2;
-  m.spotify.play = async (u, o) => { if (misses > 0) { misses--; m.spotify.calls.push(['play-miss', u, o]); throw new SpotifyError(404, 'spotify_not_found', 'Device not found'); } return play(u, o); };
+  m.spotify.play = async (u, o) => { if (misses > 0) { misses--; m.spotify.calls.push(['play-miss', u, o]); throw new SpotifyError(404, 'device_not_found', 'Device not found'); } return play(u, o); };
   const s = await r.play('devon', { context_uri: 'spotify:playlist:p' }, ['office']);
   const wake = m.ha.calls.find((c) => c.service === 'play_media');
   assert.equal(wake.data.media_content_id, WAKE_PHRASE);
@@ -582,7 +582,7 @@ test('play: Spotify lists the room but cannot reach it (asleep): casa wakes it t
 test('play: a room that stays unreachable after the wake: the wake is paused, the reason names the room, nothing else plays', async () => {
   const m = make({ spotify: { devices: [...SP_DEVICES, { id: 'off', name: 'Office Echo Dot', type: 'Speaker', is_active: false, restricted: false }] } });
   const r = new MusicRooms({ zones: m.zones, spotify: m.spotify, holds: m.holds, prefs: m.prefs, now: () => m.clock.t, sleep: async (ms) => { m.clock.t += ms; }, rewakeTries: 2, rewakeEveryMs: 1000 });
-  m.spotify.play = async () => { throw new SpotifyError(404, 'spotify_not_found', 'Device not found'); };
+  m.spotify.play = async () => { throw new SpotifyError(404, 'device_not_found', 'Device not found'); };
   await assert.rejects(r.play('devon', { context_uri: 'spotify:playlist:p' }, ['office']), (e) => e.code === 'wake_failed' && /^Office/.test(e.message) && !DEVICE_WORDS.test(e.message));
   assert.ok(m.ha.calls.some((c) => c.service === 'media_pause' && c.data.entity_id === 'media_player.office_echo_dot'));
 });

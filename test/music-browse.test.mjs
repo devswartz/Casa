@@ -199,7 +199,7 @@ test('not set up / not linked / gate: one clear answer', async () => {
   assert.equal(r.body.error, 'not_configured');
   a = await app({ linked: { devon: true } });
   r = await a.call('GET', `${B}/library`, undefined, 'vida');
-  assert.equal(r.status, 401);
+  assert.equal(r.status, 409);
   assert.equal(r.body.error, 'not_linked');
   assert.match(r.body.reason, /not linked/);
   a = await app({ closed: true });

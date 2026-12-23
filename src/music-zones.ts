@@ -200,6 +200,8 @@ export class MusicZones {
   private topoJob: Promise<Topo> | null = null;
   private spot = new Map<string, { at: number; devices: Awaited<ReturnType<ZoneSpotify['devices']>> | null; now: any; reason: string | null }>();
   private now: () => number;
+  /** Counts touches: a read that began before one must not refill the cache with what was true before it. */
+  private gen = new Map<string, number>();
   /** One wake at a time per person and zone: a second play waits for the first wake. */
   private waking = new Map<string, Promise<{ id: string; woke: string[] }>>();
   constructor(private deps: MusicZonesDeps) { this.now = deps.now ?? Date.now; }
@@ -282,6 +284,7 @@ export class MusicZones {
   private async spotifyOf(user: string, fresh = false) {
     const c = this.spot.get(user);
     if (c && !fresh && this.now() - c.at < SPOTIFY_TTL_MS) return c;
+    const gen = this.gen.get(user);
     const st = this.deps.spotify.status(user);
     let out: { at: number; devices: any[] | null; now: any; reason: string | null };
     if (!st.configured || !st.linked) out = { at: this.now(), devices: null, now: null, reason: st.reason ?? 'Your Spotify is not linked yet.' };
@@ -296,12 +299,12 @@ export class MusicZones {
         out = { at: this.now(), devices: null, now: null, reason: e instanceof SpotifyError ? e.message : `Spotify could not be asked (${(e as Error)?.message ?? e}).` };
       }
     }
-    this.spot.set(user, out);
+    if (this.gen.get(user) === gen) this.spot.set(user, out);
     return out;
   }
 
   /** Forget cached Spotify state for this person (after a play, so the next read is real). */
-  touch(user: string): void { this.spot.delete(user); }
+  touch(user: string): void { this.spot.delete(user); this.gen.set(user, (this.gen.get(user) ?? 0) + 1); }
 
   /** `fresh` re-reads Spotify and (unless `topo: false`) HA's registries; states are always live. */
   async zones(user: string, opts: { fresh?: boolean; topo?: boolean } = {}): Promise<ZonesResult> {
@@ -431,8 +434,8 @@ export class MusicZones {
       device = w.id;
       note = `${z.name} had dropped off Spotify's speaker list; casa woke ${w.woke.join(' and ')} through Alexa first.`;
     }
-    await this.deps.spotify.play(user, { device_id: device, context_uri: o.context_uri, uris: o.uris, offset_uri: o.offset_uri });
-    this.touch(user);
+    try { await this.deps.spotify.play(user, { device_id: device, context_uri: o.context_uri, uris: o.uris, offset_uri: o.offset_uri }); }
+    catch (e) { if (note) await this.unwake(z, all); throw e; } finally { this.touch(user); }
     return { ok: true, by: 'spotify', note, volume_note, ...(note ? { woke: true } : {}) };
   }
 
@@ -446,6 +449,16 @@ export class MusicZones {
     return job;
   }
 
+  private wakeTargets(z: Zone, all: ZonesResult): Zone[] {
+    return z.wake.map((id) => [...all.rooms, ...all.groups].find((x) => x.id === id)).filter((x): x is Zone => !!x);
+  }
+  /** Stop what a wake started: nobody asked for it. Answers the speakers it could not pause. */
+  async unwake(z: Zone, all: ZonesResult): Promise<string[]> {
+    const failed: string[] = [];
+    await Promise.all(this.wakeTargets(z, all).map((t) => this.service('media_pause', { entity_id: t.entity_id }, `pause ${t.name}`).catch(() => failed.push(t.name))));
+    return failed;
+  }
+
   /**
    * Wake the speakers of a zone Spotify does not list: HA play_media "Spotify"
    * on each, then ask Spotify for its devices until the zone itself is listed.
@@ -453,13 +466,12 @@ export class MusicZones {
    * the play fails with the reason (never a different speaker, never a guess).
    */
   private async wake(user: string, z: Zone, all: ZonesResult): Promise<{ id: string; woke: string[] }> {
-    const byId = new Map([...all.rooms, ...all.groups].map((x) => [x.id, x]));
-    const targets = z.wake.map((id) => byId.get(id)).filter((x): x is Zone => !!x);
+    const targets = this.wakeTargets(z, all);
     if (!targets.length) throw new MusicError(409, 'not_on_spotify', z.reason ?? `${z.name} is not on Spotify's speaker list.`, { can_search: z.can_search });
     const names = targets.map((t) => t.name);
-    for (const t of targets) {
-      await this.service('play_media', { entity_id: t.entity_id, media_content_id: WAKE_PHRASE, media_content_type: 'SPOTIFY' }, `wake ${t.name} (play "${WAKE_PHRASE}" through Alexa) before playing on ${z.name}`);
-    }
+    try {
+      for (const t of targets) await this.service('play_media', { entity_id: t.entity_id, media_content_id: WAKE_PHRASE, media_content_type: 'SPOTIFY' }, `wake ${t.name} (play "${WAKE_PHRASE}" through Alexa) before playing on ${z.name}`);
+    } catch (e) { await this.unwake(z, all); throw e; } // the ones already woken must not play on
     const wait = this.deps.wakeWaitMs ?? WAKE_WAIT_MS;
     const every = this.deps.wakePollMs ?? WAKE_POLL_MS;
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -482,8 +494,7 @@ export class MusicZones {
     }
     this.touch(user);
     // Stop what the wake started: nobody asked for it, and nothing exact replaces it.
-    const unpaused: string[] = [];
-    await Promise.all(targets.map((t) => this.service('media_pause', { entity_id: t.entity_id }, `pause ${t.name}`).catch(() => unpaused.push(t.name))));
+    const unpaused = await this.unwake(z, all);
     const secs = Math.round(wait / 1000);
     const still = targets.filter((t) => t.id !== z.id && !listed.has(norm(t.name))).map((t) => t.name);
     const why = lastErr ? ` Spotify could not be asked: ${lastErr}`
@@ -491,7 +502,7 @@ export class MusicZones {
       : still.length ? ` ${still.join(' and ')} ${still.length === 1 ? 'is' : 'are'} still not on it.` : '';
     throw new MusicError(409, 'wake_failed',
       `casa asked Alexa to wake ${names.join(' and ')} (play "${WAKE_PHRASE}"), but ${z.name} did not appear on Spotify's speaker list within ${secs} seconds, so nothing was played.${why} ${unpaused.length ? `casa could not pause ${unpaused.join(', ')} again, so the wake may still be playing there.` : 'casa paused the wake again.'} Try again, or say "Alexa, play Spotify" on ${names.length === 1 ? 'it' : 'them'}.`,
-      { can_search: z.can_search });
+      { can_search: z.can_search, ...(lastErr ? { cause: lastErr } : {}) });
   }
 
   /** Default volumes for the rooms a starting zone covers. Best effort, but a failure is reported. */

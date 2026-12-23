@@ -222,7 +222,7 @@ export function fakeHousehold(SpotifyError, { linked = ['devon', 'vida'], lists 
     async play(u, o) {
       sp.calls.push(['play', u, o]);
       const p = sp.player(u);
-      if (o.device_id && !(sp.lists[u] ?? []).some((d) => d.id === o.device_id)) throw new SpotifyError(404, 'spotify_not_found', 'Spotify could not find that.');
+      if (o.device_id && !(sp.lists[u] ?? []).some((d) => d.id === o.device_id)) throw new SpotifyError(404, 'device_not_found', 'Spotify cannot reach that speaker.');
       if (o.device_id) p.device = o.device_id;
       if (o.context_uri || o.uris) p.item = { ...HH_ITEM, uri: o.uris?.[0] ?? HH_ITEM.uri };
       p.playing = true;

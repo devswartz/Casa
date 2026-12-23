@@ -290,6 +290,36 @@ Both accounts were commanding the same Echo and nothing ended up playing.
 With one pipe, a second account never commands a speaker, and polling
 `/state` only reads Spotify (no play, transfer, pause or wake).
 
+## When something fails
+
+Every failed play, room change or control answers
+`{error, reason, what, room, account, by, detail}`: the plain reason, and one
+line saying what was tried, in which room, on whose Spotify and who asked
+("Tried to play · Kitchen · on Devon's Spotify · asked by you"). The page
+shows both, and the audit log records the failure (`music failed: <code>`).
+The pipe's reasons are never worded as the viewer's own.
+
+- **Accepted but silent.** Spotify can say yes and play nothing. If the music
+  is not playing 8 s after a play, `/state` carries a `problem` and the page
+  shows it. It goes away when the music plays.
+- **Nothing half done.** When a play fails, rooms casa had just made quiet get
+  their volume back and a wake is paused. The exception: Spotify did not
+  answer the play itself, so it may be playing; the quiet rooms wait until
+  Spotify says.
+- **Never on a guess.** When Spotify cannot be read, All off and room changes
+  answer 502 `spotify_unreadable` and change nothing. An unreadable speaker
+  list is not an empty one, so it never moves the pipe to the other account.
+- **The pipe's link ended or was removed**: 409 `no_pipe` naming whose it was;
+  the other account does not take over the speakers silently.
+- **One change at a time.** Changes for the pipe wait for each other, and a
+  page that reads during one never undoes it.
+- **All off pauses only music that is in the rooms**, never someone's phone.
+- **The page is out of date**: when a refresh fails, a line says that what is
+  shown may be old, until one works again.
+
+Tests: `test/music-errors.test.mjs`. All of this ran against fakes, not real
+speakers.
+
 ## Waking a speaker Spotify dropped
 
 An idle Echo drops off Spotify's Connect list, and with it every Alexa group

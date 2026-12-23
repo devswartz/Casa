@@ -29,9 +29,9 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
-import { SpotifyError } from './spotify.js';
+import { sendFailure } from './music-fail.js';
 import { URI } from './spotify-routes.js';
-import { MusicError, type MusicZones, type Prefs, type Transport } from './music-zones.js';
+import { type MusicZones, type Prefs, type Transport } from './music-zones.js';
 import type { MusicRooms } from './music-rooms.js';
 
 export interface MusicRouteDeps {
@@ -57,9 +57,7 @@ export function registerMusicRoutes(app: FastifyInstance, deps: MusicRouteDeps):
     if (req.params?.id !== undefined && !ZONE.test(String(req.params.id))) return bad(reply, 'Not a room id.');
     try { return await fn(req, reply, p); }
     catch (e) {
-      if (e instanceof MusicError || e instanceof SpotifyError) return reply.code(e.status).send(e.toJSON());
-      if (typeof (e as any)?.status === 'number' && typeof (e as any)?.toJSON === 'function') return reply.code((e as any).status).send((e as any).toJSON()); // BrowseError from resolving a pick
-      throw e;
+      return sendFailure(audit, p, req, reply, e);
     }
   };
 

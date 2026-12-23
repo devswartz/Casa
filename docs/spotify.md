@@ -142,15 +142,17 @@ access).
   inside the container), mode 0600, keyed by casa person. `data/` is
   gitignored. Tokens are never sent to the browser, logged or printed. Access
   tokens are refreshed a minute before they expire (one refresh at a time per
-  person); a refresh Spotify rejects (`invalid_grant`, e.g. access removed)
-  drops the link and Music says "Link Spotify again".
+  person); a refresh Spotify rejects (`invalid_grant`: access removed, or the
+  link is older than Spotify's 6 months) ends the link. The reason is kept, so
+  Music says why it stopped and "Link Spotify again" until the person does.
 - **The callback** is the one route with no casa credential: Spotify's
   redirect carries a `state` that casa minted, single-use and valid for 10
   minutes, for the signed-in person who pressed Link. `src/server.ts` exempts
   exactly `GET /api/v1/spotify/callback` from the auth hook.
 - Scopes: `user-read-private` (Premium or not), `user-read-playback-state`,
   `user-modify-playback-state`, `user-read-currently-playing`,
-  `playlist-read-private`, `playlist-read-collaborative`.
+  `playlist-read-private`, `playlist-read-collaborative`,
+  `user-read-recently-played`, `user-library-read`, `user-follow-read`.
 
 ### API (`/api/v1/spotify`)
 
@@ -179,23 +181,22 @@ the Music page shows a plain note. Unlinking and linking again grants them.
 Nothing else needs them.
 
 Errors are `{ error, service: "spotify", reason }` with a plain reason:
-`not_configured` 503, `not_linked` 401, `premium_required` 403,
+`not_configured` 503, `not_linked` 409 (never 401: that would read as a casa
+sign-in problem; its reason says when Spotify ended the link), `already_linked` 409, `premium_required` 403,
 `not_allowlisted` 403 (development mode, person not on the user list),
-`no_active_device` 409, `spotify_unreachable` 502, `spotify_error` 502,
-`rate_limited` 429, `token_store_unreadable` 500.
+`no_active_device` 409, `device_not_found` 404 (the speaker left Spotify's list),
+`relink_needed` 409 (a permission is missing), `spotify_unreachable` 502, `spotify_error` 502,
+`rate_limited` 429, `quota_exceeded` 429, `token_store_unreadable` 500.
+
+After a 429 casa asks that Spotify service nothing more until its
+`Retry-After` is over, and the reason says how long that is.
 
 ## Not verified yet
 
-Built and tested against a mocked Spotify only. Not yet checked for real:
-
-- that the Echo Dots appear in `/me/player/devices` for Devon's account once
-  Spotify is linked in Alexa, and that a transfer to a Dot starts it (Spotify
-  sometimes lists an idle Echo only after it was used once by voice);
-- that Vida's separately linked Spotify sees the Dots through her Alexa
-  voice profile;
-- that the CasaHub iOS app's web view completes the Spotify sign-in and comes
-  back (it should, as the page navigates within the same origin; if it opens
-  in Safari instead, link from Safari);
-- that nothing in front of home.devswartz.com blocks the callback URL;
-- Spotify's current development-mode rules (user limit, any requirement on
-  the app owner's account) — follow the dashboard if it asks for more.
+- **Real audio.** The failure handling (2026-12-23) was tested against a
+  mocked Spotify and fake speakers only: no play, wake or failure was tried on
+  a real Echo.
+- That the CasaHub iOS app's web view completes the Spotify sign-in and comes
+  back (if it opens in Safari instead, link from Safari).
+- Spotify ends every link 6 months after it was made. casa says so when it
+  happens, but gives no warning before.
