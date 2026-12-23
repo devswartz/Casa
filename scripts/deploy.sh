@@ -93,5 +93,24 @@ done
 echo "  healthz: $(curl -fsS localhost:3200/healthz)"
 echo "  assets:  $(curl -fsS localhost:3200/ | grep -o 'app.js?v=[0-9a-f]*' | head -1)"
 echo "  build:   $(docker exec casa-api node -e "const b=require('/app/build-info.json');console.log(b.commit?b.commit.slice(0,7):'UNKNOWN (built without CASA_COMMIT)')" 2>/dev/null || echo 'build-info.json missing')"
+# ----------------------------------------------------------------- tidy up ---
+# Every build leaves cache behind on a small disk. Only after a healthy deploy,
+# and never fatal: the new version is already running by now.
+if curl -fsS localhost:3200/healthz >/dev/null 2>&1; then
+  say "Pruning the Docker build cache"
+  docker builder prune -f | tail -n 1 || echo "  WARNING: docker builder prune failed (the deploy itself is fine)" >&2
+else
+  echo "  WARNING: healthz is not answering, so the build cache was NOT pruned" >&2
+fi
+free_kb=$(df -Pk / | awk 'NR==2 {print $4}') || free_kb=""
+if [ -z "$free_kb" ]; then
+  echo "  WARNING: could not read the free disk space" >&2
+else
+  echo "  free disk: $(awk -v k="$free_kb" 'BEGIN {printf "%.1f", k/1048576}') GB"
+  if [ "$free_kb" -lt $((6 * 1048576)) ]; then
+    printf '\n\033[1;31mWARNING: LOW DISK: less than 6 GB free on this box.\033[0m\n' >&2
+  fi
+fi
+
 echo
 echo "Deployed $(git rev-parse --short HEAD). Run scripts/verify_full.sh (needs the Pocket ID admin API key) for the full 104."

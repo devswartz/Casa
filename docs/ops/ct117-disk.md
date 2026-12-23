@@ -130,7 +130,8 @@ after 14 days (these are ~97% of the volume). Pick a number; the backups then pl
 
 1930 records / 7.1 GB accumulated across the recent deploys (about two weeks). Cheap guard so this does not return
 to 74%: add to `scripts/deploy.sh` after a successful deploy `docker builder prune -f --filter until=72h`
-(keeps the recent layers that make the next deploy fast, drops the rest), or a weekly cron on CT117. Not applied.
+(keeps the recent layers that make the next deploy fast, drops the rest), or a weekly cron on CT117.
+Applied in `deploy.sh`, without the age filter.
 
 ## 6. Action list
 
@@ -140,5 +141,5 @@ to 74%: add to `scripts/deploy.sh` after a successful deploy `docker builder pru
 | 2 | Remove the 3 `.bak-*` (or keep newest, gzipped) | Devon | low |
 | 3 | Backup cron should run the repo script (maint.db is unbacked-up) | manager/Devon on box | low |
 | 4 | Event retention (A), 60 days | manager, ~3 h | medium: deletes history shown in the chat view |
-| 5 | `builder prune --filter until=72h` in deploy.sh | manager | none |
+| 5 | Done: `scripts/deploy.sh` runs `docker builder prune -f` (no age filter) after a healthy deploy and warns below 6 GB free | worker | none |
 | 6 | Integrity-check fix in the backup script | manager | low |
