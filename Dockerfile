@@ -26,6 +26,9 @@ COPY runner/src/harness.mjs ./runner/src/
 # test/usage.test.mjs checks the casa and runner weight tables are identical
 # (runner/src/allowance.mjs). Build stage only.
 COPY runner/src/allowance.mjs ./runner/src/
+# test/machine-lock.test.mjs drives scripts/casa-lock through the runner's relay
+# (vault.mjs, machine-lock.mjs) against the real routes. Build stage only.
+COPY runner/src/vault.mjs runner/src/machine-lock.mjs ./runner/src/
 # The image generator's workflow (src/imagegen.ts reads ../workflows/ beside
 # dist/). Tests read it here; the runtime stage copies it again below.
 COPY workflows ./workflows
@@ -35,8 +38,8 @@ COPY Dockerfile ./
 # test/runner-update.test.mjs reads deploy.sh to assert it still hands this
 # build the CASA_COMMIT/CASA_HISTORY args, in the format src/build-info.ts
 # parses. Build stage only. test/library.test.mjs runs scripts/casa-save,
-# test/imagegen.test.mjs runs scripts/casa-image.
-COPY scripts/deploy.sh scripts/casa-doc scripts/casa-save scripts/casa-image ./scripts/
+# test/imagegen.test.mjs runs scripts/casa-image, test/machine-lock.test.mjs scripts/casa-lock.
+COPY scripts/deploy.sh scripts/casa-doc scripts/casa-save scripts/casa-image scripts/casa-lock ./scripts/
 # test/avatars.test.mjs imports the photo-avatar seed tool. Build stage only (the
 # runtime image mounts tools/ when it is run, see the tool header).
 COPY tools/seed-avatars.mjs ./tools/
