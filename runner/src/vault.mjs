@@ -26,10 +26,13 @@ import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { call } from './library-save.mjs';
+import { relayLock } from './machine-lock.mjs';
 
 export const VAULT_PATH = '/api/v1/vault/agent';
 /** The checkout's scripts/casa-vault: the source of the copy installCli() puts on team sessions' PATH. */
 export const SCRIPT_SRC = fileURLToPath(new URL('../../scripts/casa-vault', import.meta.url));
+/** scripts/casa-lock (src/machine-lock.mjs) uses the same relay, token and directory. */
+export const LOCK_SCRIPT_SRC = fileURLToPath(new URL('../../scripts/casa-lock', import.meta.url));
 const TIMEOUT_MS = 60_000;
 
 export const VAULT_SEARCH_DESCRIPTION =
@@ -111,6 +114,7 @@ export async function vaultSearch(o) {
  *                         newline is dropped from password (so `echo pw |` works).
  *                         The answer names the item (id, name, what changed),
  *                         never a value.
+ *   POST /lock/<action>   casa-lock (src/machine-lock.mjs relayLock)
  * Errors: casa's status code and its reason as the body. Every reply is
  * text/plain and `cache-control: no-store`.
  */
@@ -167,13 +171,23 @@ export class VaultRelay {
   async handle(req, res) {
     const u = new URL(req.url ?? '/', 'http://relay');
     const write = u.pathname === '/add' || u.pathname === '/set';
-    if (req.method !== (write ? 'POST' : 'GET')) return this.send(res, 405, write ? 'casa-vault add/set: POST only\n' : 'casa-vault lookups: GET only\n');
+    const lock = /^\/lock\/(acquire|renew|release|status)$/.exec(u.pathname)?.[1];
+    if (lock ? req.method !== 'POST' : req.method !== (write ? 'POST' : 'GET')) return this.send(res, 405, lock ? 'casa-lock: POST only\n' : write ? 'casa-vault add/set: POST only\n' : 'casa-vault lookups: GET only\n');
     const m = /^Bearer ([0-9a-f]{48})$/.exec(String(req.headers.authorization ?? ''));
     const sid = m ? this.tokens.get(m[1]) : undefined;
-    if (!sid) return this.send(res, 401, 'casa-vault: this session\'s vault token is not valid (the session ended, or the runner restarted since it started)\n');
+    if (!sid) return this.send(res, 401, `${lock ? '' : 'casa-vault: '}this session's ${lock ? '' : 'vault '}token is not valid (the session ended, or the runner restarted since it started)\n`);
     const { base, auth } = this.o.casa();
     const o = { base, auth, sid, call: this.o.call };
     const fail = (r) => this.send(res, r.status >= 400 ? r.status : 502, `${reasonOf(r)}\n`);
+    if (lock) {
+      const raw = await readBody(req, WRITE_BODY_MAX);
+      if (raw === null) return this.send(res, 413, `the request is larger than ${WRITE_BODY_MAX / 1024} KB\n`);
+      // The script was stopped: hang up on casa too, so nothing is given to a caller that is gone.
+      const gone = new AbortController();
+      res.on('close', () => { if (!res.writableEnded) gone.abort(); });
+      const r = await relayLock({ ...o, signal: gone.signal }, lock, new URLSearchParams(raw));
+      return this.send(res, r.status, r.text);
+    }
     if (write) {
       const raw = await readBody(req, WRITE_BODY_MAX);
       if (raw === null) return this.send(res, 413, `casa-vault: the request is larger than ${WRITE_BODY_MAX / 1024} KB\n`);
@@ -265,15 +279,15 @@ export function writeFields(form) {
 }
 
 /**
- * Copy scripts/casa-vault into `dir` (alone, so nothing else of scripts/ lands
+ * Copy scripts/casa-vault (or `src`) into `dir` (alone, so nothing else of scripts/ lands
  * on PATH) with LF line endings: Git for Windows checks text out as CRLF by
  * default, which bash cannot run. Refreshed at every runner start, so an
  * update's new script is what sessions get. Returns the directory.
  */
-export async function installCli(dir, { src = SCRIPT_SRC } = {}) {
+export async function installCli(dir, { src = SCRIPT_SRC, name = 'casa-vault' } = {}) {
   const text = (await readFile(src, 'utf8')).replace(/\r\n/g, '\n');
   await mkdir(dir, { recursive: true });
-  const dest = join(dir, 'casa-vault');
+  const dest = join(dir, name);
   const tmp = `${dest}.${process.pid}.tmp`;
   await writeFile(tmp, text, { mode: 0o755 });
   await chmod(tmp, 0o755);

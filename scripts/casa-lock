@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# casa-lock: take a shared PC's screen, GPU or the whole quiet PC (docs/ops/machine-lock.md).
+#
+#   casa-lock run --lock <l> --reason <why> [--machine m] [--wait 30m] -- <command...>
+#        waits in line, runs the command, renews while it runs, always gives the lock back.
+#        Exit: the command's own; 4 if the lock was lost meanwhile (the command is stopped);
+#        1 if the lock was not given (the command is not started).
+#   casa-lock acquire --lock <l> --reason <why> [--machine m] [--wait 20m] [--ttl 15m]
+#        without --wait it is refused at once when taken. YOU must renew and release.
+#   casa-lock renew   [--machine m] [--ttl 15m]
+#   casa-lock release [--machine m]          (also leaves the line)
+#   casa-lock status  [--machine m]          who holds what, who waits
+#
+#   --lock     screen (windows, mouse, keyboard, screenshots), gpu, quiet (the whole PC alone);
+#              several at once: --lock screen,gpu (all or none)
+#   --machine  homepc, workpc, ct105 or the PC's name (default: the machine this runs on)
+#   --wait, --ttl   90 (seconds), 90s, 20m or 2h. ttl: 1m to 2h. wait: up to 4h.
+#
+# First come, first served. A lock ends by itself at its time limit; only you, Devon or that
+# limit frees it. Do not take gpu for harness or image jobs: those queue by themselves.
+# One session has one hold per machine: a `run` inside a lock you already hold keeps it at
+# the end, and two `run`s at the same time share the first one's lock, which ends with it.
+#
+# Works only inside a casa team session on a runner (the relay of casa-vault).
+# Exit: 0 done, 1 refused/taken/unreachable (reason on stderr), 2 usage, 3 not available here, 4 lock lost.
+set -u
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
+say() { echo "casa-lock: $1" >&2; }
+die() { say "$1"; exit "${2:-2}"; }
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in -h|--help|help) usage 0 ;; '') usage 2 ;; run|acquire|renew|release|status) ;; *) die "unknown command: $cmd (run, acquire, renew, release, status)" ;; esac
+
+secs() { # <text> <option>: seconds
+  [[ "$1" =~ ^([0-9]{1,6})(s|m|h)?$ ]] || die "$2 takes seconds, or a number with s, m or h (e.g. 20m)"
+  case "${BASH_REMATCH[2]}" in m) echo $((10#${BASH_REMATCH[1]} * 60)) ;; h) echo $((10#${BASH_REMATCH[1]} * 3600)) ;; *) echo $((10#${BASH_REMATCH[1]})) ;; esac
+}
+machine=""; locks=""; reason=""; wait_s=""; ttl_s=""; sep=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --) sep=1; shift; break ;;
+    --machine|--lock|--locks|--reason|--wait|--ttl) [ $# -ge 2 ] || die "$1 needs a value"; k=$1; v=$2; shift 2 ;;
+    --machine=*|--lock=*|--locks=*|--reason=*|--wait=*|--ttl=*) k=${1%%=*}; v=${1#*=}; shift ;;
+    *) die "unexpected argument: $1$([ "$cmd" = run ] && echo ' (the command goes after --)')" ;;
+  esac
+  case "$k" in
+    --machine) machine=$v ;;
+    --lock|--locks) locks=${locks:+$locks,}$v ;;
+    --reason) reason=$v ;;
+    --wait) wait_s=$(secs "$v" --wait) || exit 2 ;;
+    --ttl) ttl_s=$(secs "$v" --ttl) || exit 2 ;;
+  esac
+done
+case "$cmd" in
+  run|acquire) [ -n "$locks" ] || die "which lock? --lock screen, gpu or quiet"; [ -n "$reason" ] || die "--reason is required: the others see it while they wait" ;;
+esac
+if [ "$cmd" = run ]; then
+  [ $sep = 1 ] && [ $# -gt 0 ] || die "run what? casa-lock run --lock screen --reason why -- <command...>"
+  [ -z "$ttl_s" ] || die "run takes no --ttl: it renews by itself"
+  ttl_s=180; wait_s=${wait_s:-1800}
+elif [ $# -gt 0 ]; then die "unexpected argument: $1 (only run takes a command)"; fi
+
+url=${CASA_VAULT_URL:-}; tok=${CASA_VAULT_TOKEN:-}
+[ -n "$url" ] && [ -n "$tok" ] || die "not available in this shell (no CASA_VAULT_URL/CASA_VAULT_TOKEN): it works only inside a casa team session started by a runner; see docs/ops/machine-lock.md" 3
+command -v curl >/dev/null 2>&1 || die "curl is not installed on this machine" 3
+tmp=$(mktemp -d) || die "cannot make a temporary directory" 1
+
+# One request to the relay. Sets code (000: no answer) and body. It runs in the
+# background so a signal is handled at once, not when casa has answered. The
+# session token goes to curl on stdin, never on its command line.
+ask() { # <action> [seconds to wait in line] [seconds for the answer]
+  local out="$tmp/$1"
+  printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sS --max-time "${3:-150}" -K - -o "$out" -w '%{http_code}' \
+    --data-urlencode "machine=$machine" --data-urlencode "locks=$locks" --data-urlencode "reason=$reason" \
+    --data-urlencode "wait_s=${2:-}" --data-urlencode "ttl_s=$ttl_s" "$url/lock/$1" >"$out.code" 2>"$out.err" &
+  wait $!
+  code=$(cat "$out.code" 2>/dev/null); [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+  if [ "$code" = 000 ]; then body="the runner's relay did not answer ($url): $(head -c 300 "$out.err" 2>/dev/null)"
+  else body=$(cat "$out" 2>/dev/null); fi
+}
+
+mine=0; child=""; renewer=""
+stop_child() { # the command and everything it started
+  local p=$1 w=""
+  [ -r "/proc/$p/winpid" ] && w=$(cat "/proc/$p/winpid")   # Git Bash: Windows programs do not get signals
+  [ -n "$w" ] && MSYS_NO_PATHCONV=1 taskkill /T /F /PID "$w" >/dev/null 2>&1
+  kill -TERM -- "-$p" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$p" 2>/dev/null || return 0; sleep 0.5; done
+  kill -KILL -- "-$p" 2>/dev/null
+}
+finish() { # give back what this call took or asked for
+  trap '' INT TERM HUP
+  [ -n "$renewer" ] && kill -KILL -- "-$renewer" 2>/dev/null
+  [ -n "$child" ] && stop_child "$child"
+  if [ $mine = 1 ]; then
+    ask release
+    if [ "$code" = 200 ]; then say "$body"
+    elif [ "$code" != 409 ]; then say "casa could not be told to take it back (it ends at its time limit): $body"; fi
+  fi
+  rm -rf "$tmp"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+take() { # stand in line until held, refused or out of time
+  local end=$((SECONDS + ${wait_s:-0})) left state text last="" down="" inline=0
+  while :; do
+    left=$((end - SECONDS)); [ $left -gt 0 ] || left=0
+    mine=1                                      # from here a stop must leave the line
+    ask acquire "$left"
+    if [ "$code" = 200 ]; then
+      down=""; state=${body%%$'\n'*}; text=${body#*$'\n'}
+      case "$state" in
+        waiting) inline=1; [ "$text" = "$last" ] || say "$text"; last=$text; continue ;;
+        already) [ $inline = 1 ] || mine=0 ;;   # held before this call: not ours to give back
+        held) ;;
+        *) die "the relay sent an answer this script does not understand" 1 ;;
+      esac
+      say "holding $text"; return 0
+    fi
+    if [ $inline = 1 ] && { [ "$code" = 000 ] || [ "$code" -ge 500 ]; }; then
+      down=${down:-$SECONDS}                    # casa may be restarting; the place in line is kept
+      if [ $((SECONDS - down)) -lt 90 ] && [ $SECONDS -lt $end ]; then sleep 3 & wait $!; continue; fi
+    fi
+    # Refused: nothing was taken. No answer at the first try: nothing to take back either (and a
+    # lock this session held before must stay).
+    [ $inline = 1 ] && { [ "$code" = 000 ] || [ "$code" -ge 500 ]; } || mine=0
+    die "$body" 1
+  done
+}
+
+case "$cmd" in
+  acquire) take; mine=0; exit 0 ;;
+  renew|release|status) ask "$cmd"; [ "$code" = 200 ] || die "$body" 1; printf '%s\n' "$body"; exit 0 ;;
+esac
+
+take
+# The command and the renewer each in their own process group, so all of either can be stopped.
+every=${CASA_LOCK_RENEW_S:-45}
+set -m
+"$@" <&0 &
+child=$!
+(
+  trap - EXIT INT TERM HUP
+  ok=$SECONDS
+  pause=$every
+  while sleep "$pause"; do
+    ask renew "" 20
+    if [ "$code" = 200 ]; then ok=$SECONDS; pause=$every; continue; fi
+    [ "$every" = 45 ] && pause=10
+    # Gone for certain, or casa could not be asked until our time ran out: then it may be somebody else's.
+    if [ "$code" = 409 ] || [ $((SECONDS - ok)) -ge $((ttl_s - 50)) ]; then printf '%s' "$body" >"$tmp/lost"; stop_child "$child"; exit 0; fi
+  done
+) </dev/null >/dev/null 2>&1 &
+renewer=$!
+disown "$renewer"   # no "Killed" notice when it is stopped
+set +m
+wait "$child"; rc=$?
+if [ -s "$tmp/lost" ]; then
+  say "LOST THE LOCK, the command was stopped: $(cat "$tmp/lost")"
+  mine=0; stop_child "$child"; child=""
+  exit 4
+fi
+child=""
+exit $rc

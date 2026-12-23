@@ -43,6 +43,7 @@ import {
 } from './library-save.mjs';
 import { IMAGE_DESCRIPTION, imageShape, RUN_DESCRIPTION, runShape, STATUS_DESCRIPTION } from './comfy.mjs';
 import { WAKE_PC_DESCRIPTION, wakePcShape } from './wakepc.mjs';
+import { MACHINE_LOCK_DESCRIPTION, machineLockShape } from './machine-lock.mjs';
 import { VAULT_ADD_DESCRIPTION, VAULT_SEARCH_DESCRIPTION, vaultAddShape, vaultSearchShape } from './vault.mjs';
 import { DESCRIPTIONS as HARNESS_DESCRIPTIONS, shapes as harnessShapes } from './harness.mjs';
 
@@ -465,6 +466,7 @@ export function managerPrompt(n, o) {
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
+    o.machineLock ? 'Several teams share the PCs (above all homepc). Work there that needs the screen, the GPU or a quiet PC runs under a machine lock, not under an agreement by message: tell the worker to use `casa-lock run --machine homepc --lock screen --reason "..." -- <command>`; mcp__casa__machine_lock {action:"status"} shows who holds and who waits. harness_* and image jobs queue by themselves.' : '',
     o.vaultSearch ? 'Devon\'s vault (whole vault): mcp__casa__vault_search finds items (ids, names, usernames; never values). A worker reads a value with `casa-vault get <id> --field password` in its shell. Never put a secret in chat, a report or a brief: tell workers to pipe it straight into the file or command that needs it.' : '',
     o.vaultAdd ? 'mcp__casa__vault_add creates a vault login with a password casa generates (never shown). A worker stores an existing secret with `casa-vault add --name X --username U --password-stdin` and changes items casa-vault created with `casa-vault set`; neither ever touches items humans made.' : '',
     sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
@@ -505,6 +507,7 @@ export function workerPrompt(n, o) {
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
+    o.machineLock ? 'The PCs are shared with other teams. For work that needs the screen (UI automation, screenshots), the GPU, or a quiet PC, take a machine lock first: `casa-lock run --machine homepc --lock screen|gpu|quiet --reason "..." [--wait 30m] -- <command>` waits in line, runs it and gives the lock back (`casa-lock help`); mcp__casa__machine_lock does the same step by step (acquire, renew, release, status). harness_* and image jobs queue for the GPU by themselves: no lock for those.' : '',
     o.vaultSearch ? 'Devon\'s vault: `casa-vault search <words>`, `casa-vault get <name-or-id> [--field password|username|notes|totp|uri|<custom>]` in your shell; `casa-vault add --name X [--username U] [--uri U] --password-stdin|--password-file F|--password-env VAR|--generate` stores a new login, `casa-vault set <id> ...` changes only items casa-vault created (`casa-vault help`). Never print a secret in chat or a report, and never put one on a command line: pipe it (e.g. `casa-vault get <id> --field password > file`, `printf %s "$PW" | casa-vault add --name X --password-stdin`).' : '',
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
@@ -800,6 +803,7 @@ export class Team {
     if (this.o.imageOps) tools.push(...this.imageOpTools(n));
     if (this.o.harnessOps) tools.push(...this.harnessTools(n));
     if (this.o.wakePc) tools.push(this.wakePcTool(n));
+    if (this.o.machineLock) tools.push(this.machineLockTool(n));
     if (isMgr && this.o.vaultSearch) tools.push(this.vaultSearchTool(n));
     if (isMgr && this.o.vaultAdd) tools.push(this.vaultAddTool(n));
     return {
@@ -2717,6 +2721,17 @@ export class Team {
         const r = await this.o.wakePc(n, args ?? {}, extra?.signal);
         return { content: [{ type: 'text', text: r.text }] };
       } catch (e) { return err(`Not woken: ${String(e?.message ?? e)}`); }
+    });
+  }
+
+  /** machine_lock (src/machine-lock.mjs): every manager and worker, on any runner. */
+  machineLockTool(n) {
+    const { sdk, z } = this.o;
+    return sdk.tool('machine_lock', MACHINE_LOCK_DESCRIPTION, machineLockShape(z), async (args, extra) => {
+      try {
+        const r = await this.o.machineLock(n, args ?? {}, extra?.signal);
+        return { content: [{ type: 'text', text: r.text }] };
+      } catch (e) { return err(`Machine lock: ${String(e?.message ?? e)}`); }
     });
   }
 
