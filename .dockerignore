@@ -2,3 +2,7 @@ node_modules
 dist
 data
 .git
+backups
+idp-data
+demo-data
+secrets
