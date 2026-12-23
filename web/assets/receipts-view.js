@@ -40,10 +40,11 @@ export function parseDollars(v) {
 }
 
 /**
- * The self-check on what is on screen: items and fees add, discounts
+ * The self-check on what is on screen: items and fees add, discounts and refunds
  * subtract (whatever sign was typed), plus tax must equal the total; a printed
  * subtotal must equal the lines. Same rule as the server, which re-checks.
  */
+const givesBack = (kind) => kind === 'discount' || kind === 'refund';
 export function liveCheck(e) {
   const notes = [];
   let sum = 0;
@@ -51,7 +52,7 @@ export function liveCheck(e) {
   for (const l of e.lines) {
     const c = parseDollars(l.amount);
     if (c == null || Number.isNaN(c)) { bad++; continue; }
-    sum += l.kind === 'discount' ? -Math.abs(c) : c;
+    sum += givesBack(l.kind) ? -Math.abs(c) : c;
   }
   if (bad) notes.push(`${bad} line${bad === 1 ? ' has' : 's have'} no amount.`);
   if (!e.lines.length) notes.push('There are no lines.');
@@ -80,9 +81,9 @@ export function editOf(r) {
     items_sold: r.items_sold == null ? '' : String(r.items_sold),
     payment_last4: r.payment_last4 || '', payment_method: r.payment_method || '', visibility: r.visibility || 'household',
     lines: (r.lines || []).map((l) => ({
-      raw: l.raw || '', kind: l.kind || 'item', item_code: l.item_code || '', description: l.description || l.raw || '',
+      id: l.id ?? null, raw: l.raw || '', kind: l.kind || 'item', item_code: l.item_code || '', description: l.description || l.raw || '',
       qty: l.qty == null ? '' : String(l.qty), qty_unit: l.qty_unit || '',
-      amount: toDollars(l.kind === 'discount' ? Math.abs(l.line_cents) : l.line_cents),
+      amount: toDollars(givesBack(l.kind) ? Math.abs(l.line_cents) : l.line_cents),
       unit_price: toDollars(l.unit_price_cents),
       applies_to: l.applies_to == null ? '' : String(l.applies_to),
       budget_category: l.budget_category || '', item_id: l.item_id ?? null, product_id: l.product_id ?? null,
@@ -98,7 +99,7 @@ export function bodyOf(e, finance) {
     purchased_at: e.date ? `${e.date}${e.time ? `T${e.time.slice(0, 5)}` : ''}` : null,
     subtotal_cents: e.subtotal, tax_cents: e.tax, total_cents: e.total, items_sold: e.items_sold,
     lines: e.lines.map((l) => ({
-      raw: l.raw || l.description, kind: l.kind, item_code: l.item_code, description: l.description,
+      id: l.id ?? null, raw: l.raw || l.description, kind: l.kind, item_code: l.item_code, description: l.description,
       qty: l.qty, qty_unit: l.qty_unit, unit_price: l.unit_price, amount: l.amount,
       applies_to: l.kind === 'discount' ? l.applies_to : null,
       ...(finance ? { budget_category: l.budget_category } : {}),
@@ -135,6 +136,16 @@ const dayOf = (iso) => {
   return Number.isNaN(+d) ? String(iso) : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 };
 
+/** Faults a person has to know about, above the list (Kitchen and Money both show them). */
+export const noticesHtml = (list) => (list || []).map((n) => `<p class="kerr" role="alert">${esc(n)}</p>`).join('');
+
+/** "Looks like receipt #12": the same store, day and total. A person decides; nothing is merged. */
+export function duplicateHtml(r) {
+  if (r.status !== 'needs_review' || !r.duplicate_of?.length) return '';
+  const open = r.duplicate_of.map((d) => `<button type="button" class="kbtn ghost" data-go="kitchen/receipts/${d.id}">Open receipt #${d.id}</button>`).join('');
+  return `<div class="kcard kwarn"><p><b>Looks like receipt ${r.duplicate_of.map((d) => `#${d.id}`).join(' and ')}</b>: same store, day and total. If it is the same one, delete this one. If you really bought twice, confirm it.</p><div class="krow">${open}</div></div>`;
+}
+
 /** One row of a receipts list (Kitchen and Money both use it). */
 export function receiptRowHtml(r) {
   return `<li><button type="button" class="rrow" data-go="kitchen/receipts/${r.id}">
@@ -156,7 +167,8 @@ export function moneyReceiptsHtml(d, err, busy = false) {
   const cats = (s.categories || []).map((c) => `<li class="rx-cat"><span>${esc(c.category || 'No category yet')}</span><b>${money(c.cents)}</b></li>`).join('');
   const open = (d.receipts || []).filter((r) => r.status !== 'confirmed').length;
   return `<h3>Receipts ${add}</h3>
-    ${s.receipts ? `<p class="note">${s.receipts} confirmed receipt${s.receipts === 1 ? '' : 's'}: ${money(s.total_cents)} including ${money(s.tax_cents)} tax.</p>
+    ${noticesHtml(d.notices)}
+    ${s.receipts ? `<p class="note">${s.receipts} confirmed receipt${s.receipts === 1 ? '' : 's'}: ${money(s.total_cents)} including ${money(s.tax_cents)} tax${s.refunds_cents ? `, after ${money(-s.refunds_cents)} in refunds` : ''}.</p>
       <ul class="rx-cats">${cats}</ul>` : '<p class="note">No confirmed receipts this month.</p>'}
     ${open ? `<p class="note warn">${open} receipt${open === 1 ? ' is' : 's are'} not confirmed yet.</p>` : ''}
     ${d.receipts?.length ? `<ul class="rlist">${d.receipts.map(receiptRowHtml).join('')}</ul>` : ''}`;
@@ -170,7 +182,7 @@ export function moneyReceiptsHtml(d, err, busy = false) {
  */
 export function createReceipts({ call, json, say, paint, go, ask }) {
   const R = {
-    list: null, listErr: null, reader: null, finance: false,
+    list: null, listErr: null, notices: [], reader: null, finance: false,
     cur: null, curErr: null, edit: null, check: null, busy: null, adding: null,
     cands: null, candsErr: null, cats: null,
   };
@@ -181,7 +193,7 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
   };
 
   async function loadList() {
-    try { const d = await call('/api/v1/receipts'); R.list = d.receipts; R.reader = d.reader; R.finance = d.finance; R.listErr = null; } catch (e) { R.listErr = e.message; }
+    try { const d = await call('/api/v1/receipts'); R.list = d.receipts; R.reader = d.reader; R.notices = d.notices || []; R.finance = d.finance; R.listErr = null; } catch (e) { R.listErr = e.message; }
     paint();
   }
   async function loadOne(id) {
@@ -232,7 +244,7 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
     else if (!R.list) body = '<p class="empty">Loading…</p>';
     else if (!R.list.length) body = '<p class="empty">No receipts yet. Add a photo of one, or the PDF from an online order.</p>';
     else body = `<ul class="rlist kcard">${R.list.map(receiptRowHtml).join('')}</ul>`;
-    return add + body;
+    return noticesHtml(R.notices) + add + body;
   }
 
   const inp = (f, v, attrs = '') => `<input data-rf="${f}" value="${esc(v)}" ${attrs}>`;
@@ -247,13 +259,13 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
   function lineEditHtml(l, i, e) {
     const items = e.lines.map((x, j) => (x.kind === 'item' && j !== i ? `<option value="${j + 1}"${String(j + 1) === l.applies_to ? ' selected' : ''}>#${j + 1} ${esc((x.description || '').slice(0, 24))}</option>` : '')).join('');
     const amt = parseDollars(l.amount);
-    return `<li class="rline${amt == null || Number.isNaN(amt) ? ' bad' : ''}${l.kind === 'discount' ? ' disc' : ''}" data-li="${i}">
+    return `<li class="rline${amt == null || Number.isNaN(amt) ? ' bad' : ''}${givesBack(l.kind) ? ' disc' : ''}" data-li="${i}">
       <div class="rl-top"><span class="rl-no">#${i + 1}</span>
-        <select data-lf="kind" aria-label="Line ${i + 1} kind"><option value="item"${l.kind === 'item' ? ' selected' : ''}>Item</option><option value="discount"${l.kind === 'discount' ? ' selected' : ''}>Discount</option><option value="fee"${l.kind === 'fee' ? ' selected' : ''}>Fee / deposit</option></select>
+        <select data-lf="kind" aria-label="Line ${i + 1} kind"><option value="item"${l.kind === 'item' ? ' selected' : ''}>Item</option><option value="discount"${l.kind === 'discount' ? ' selected' : ''}>Discount</option><option value="fee"${l.kind === 'fee' ? ' selected' : ''}>Fee / deposit</option><option value="refund"${l.kind === 'refund' ? ' selected' : ''}>Refund (returned)</option></select>
         <button type="button" class="kx" data-line-del="${i}" aria-label="Remove line ${i + 1}">${svg('close')}</button></div>
       <div class="krow">
         <label class="kfield grow"><span>Description</span><input data-lf="description" value="${esc(l.description)}"></label>
-        <label class="kfield"><span>${l.kind === 'discount' ? 'Off' : 'Amount'}</span><input data-lf="amount" inputmode="decimal" value="${esc(l.amount)}" placeholder="0.00"></label>
+        <label class="kfield"><span>${l.kind === 'discount' ? 'Off' : l.kind === 'refund' ? 'Given back' : 'Amount'}</span><input data-lf="amount" inputmode="decimal" value="${esc(l.amount)}" placeholder="0.00"></label>
       </div>
       <div class="krow">
         <label class="kfield"><span>Code</span><input data-lf="item_code" value="${esc(l.item_code)}"></label>
@@ -292,7 +304,7 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
   function confirmedHtml(r) {
     const rows = r.lines.map((l) => {
       const paid = l.kind === 'item' ? l.line_cents - (l.discount_cents || 0) : l.line_cents;
-      return `<li class="rcl${l.kind === 'discount' ? ' disc' : ''}"><span class="rcl-t"><b>${esc(l.description || l.raw)}</b>
+      return `<li class="rcl${givesBack(l.kind) ? ' disc' : ''}"><span class="rcl-t"><b>${l.kind === 'refund' ? 'Refund: ' : ''}${esc(l.description || l.raw)}</b>
         <small>${l.item_code ? `#${esc(l.item_code)} · ` : ''}${l.qty && l.qty !== 1 ? `${l.qty}${l.qty_unit ? ` ${esc(l.qty_unit)}` : ''} · ` : ''}${l.discount_cents ? `${money(l.line_cents)} less ${money(l.discount_cents)}` : ''}${l.tax_alloc_cents ? ` · tax ${money(l.tax_alloc_cents)}` : ''}</small>
         ${R.finance && l.kind !== 'discount' ? `<input class="rcat" data-line-cat="${l.line_no}" value="${esc(l.budget_category || '')}" placeholder="Budget category" list="rcats" aria-label="Budget category for ${esc(l.description || l.raw)}">` : ''}</span>
         <b class="rcl-a">${l.kind === 'discount' && l.applies_to ? '' : money(paid)}</b></li>`;
@@ -331,7 +343,8 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
     const file = r.file ? `<a class="klink" href="/api/v1/receipts/${r.id}/file" target="_blank" rel="noopener">${svg('attach_file')}<span>Original ${r.file_type === 'application/pdf' ? 'PDF' : 'photo'}</span></a>` : '';
     const top = `<div class="kcard rhead"><div><b>${esc(storeOf(r))}</b><small>${esc(dayOf(r.purchased_at))}${r.location ? ` · ${esc(r.location)}` : ''}</small></div>${chip(r.status)}</div>
       <div class="krow rmeta">${file}<span class="rsmall">Read by ${esc(r.extractor)}${r.uploaded_by ? `, added by ${esc(r.uploaded_by)}` : ''}${r.confirmed_by ? `, confirmed by ${esc(r.confirmed_by)}` : ''}.</span></div>
-      ${r.warnings?.length ? `<div class="kcard kwarn">${r.warnings.map((w) => `<p>${esc(w)}</p>`).join('')}</div>` : ''}`;
+      ${r.warnings?.length ? `<div class="kcard kwarn">${r.warnings.map((w) => `<p>${esc(w)}</p>`).join('')}</div>` : ''}
+      ${duplicateHtml(r)}`;
     if (r.status === 'failed') {
       return `${top}<div class="kerr" role="alert"><b>casa could not read this receipt.</b><p>${esc(r.error || 'No reason was recorded.')}</p></div>
         <div class="krow end"><button type="button" class="kbtn bad" data-receipt-del>Delete</button>

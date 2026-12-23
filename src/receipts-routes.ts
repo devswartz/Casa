@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import {
-  ReceiptError, Receipts, householdView, last4, sha256, toCents,
+  ReceiptError, Receipts, headerFor, householdView, last4, sha256, sureDuplicateNote, toCents,
   type LineIn, type LineKind, type Receipt, type ReceiptDraft,
 } from './receipts.js';
 import { extractReceipt, normDate, type ReceiptLlm } from './receipts-extract.js';
@@ -86,11 +86,17 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   /** The receipt as this person may see it; null when it is hidden from them. */
   const view = (r: Receipt | null, finance: boolean): Receipt | null => {
     if (!r) return null;
-    if (finance) return r;
+    if (finance) return headerFor(r, true);
     return r.visibility === 'finance' ? null : householdView(r);
   };
   const load = (id: number | null, finance: boolean) => (id ? view(receipts.get(id), finance) : null);
   const out = (r: Receipt, finance: boolean, extra: Record<string, unknown> = {}) => ({ receipt: view(r, finance), finance, ...extra });
+
+  /** Faults to show above the receipts; what is about bank links only to people with Money access. */
+  const notices = (finance: boolean): string[] => {
+    const shared = finance ? receipts.sureDuplicates() : [];
+    return shared.length ? [sureDuplicateNote(shared)] : [];
+  };
 
   /* ------------------------------------------------------------- reading */
 
@@ -182,8 +188,8 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   app.get('/api/v1/receipts', guard(async (req, _reply, _p, finance) => {
     const month = typeof req.query?.m === 'string' && /^\d{4}-\d{2}$/.test(req.query.m) ? req.query.m : null;
     const list = receipts.list({ finance, month, limit: Number(req.query?.limit) || 100 })
-      .map((r: any) => (finance ? r : { ...r, payment_last4: null, payment_method: null, sure_txn_id: null, sure_txn: null }));
-    return { receipts: list, finance, reader: deps.llm() ? 'claude' : 'parser-only' };
+      .map((r) => headerFor(r, finance));
+    return { receipts: list, finance, reader: deps.llm() ? 'claude' : 'parser-only', notices: notices(finance) };
   }));
 
   app.get('/api/v1/receipts/prices', guard(async (req, _reply, _p, finance) => {
@@ -276,7 +282,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
 
   app.get('/api/v1/receipts/money/summary', fguard(async (req, reply) => {
     const m = typeof req.query?.m === 'string' && /^\d{4}-\d{2}$/.test(req.query.m) ? req.query.m : new Date().toISOString().slice(0, 7);
-    return { summary: receipts.monthSummary(m), receipts: receipts.list({ finance: true, month: m, limit: 200 }) };
+    return { summary: receipts.monthSummary(m), receipts: receipts.list({ finance: true, month: m, limit: 200 }).map((r) => headerFor(r, true)), notices: notices(true) };
   }));
 
   app.get('/api/v1/receipts/money/categories', fguard(async (_req, reply) => {
@@ -287,8 +293,8 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   }));
 
   /**
-   * Bank transactions this receipt could be: an expense of exactly the
-   * receipt's total, from the day before to four days after the purchase
+   * Bank transactions this receipt could be: money out of exactly the
+   * receipt's total (money in, when the receipt gives money back), from the day before to four days after the purchase
    * (cards post late). Best first: closest date, then a merchant name match.
    */
   const candidates = async (r: Receipt): Promise<(SureTxn & { days: number; linked_to: number | null })[]> => {
@@ -303,7 +309,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     const linked = receipts.linkedTxnIds();
     const words = (r.chain ?? r.merchant ?? '').toLowerCase().split(/\W+/).filter((w) => w.length > 2);
     return txns
-      .filter((t) => t.classification !== 'income' && Math.abs(t.signed_amount_cents ?? t.amount_cents) === Math.abs(r.total_cents!))
+      .filter((t) => (t.classification === 'income') === (r.total_cents! < 0) && Math.abs(t.signed_amount_cents ?? t.amount_cents) === Math.abs(r.total_cents!))
       .map((t) => ({ ...t, days: Math.round((Date.parse(`${t.date}T12:00:00Z`) - Date.parse(`${day}T12:00:00Z`)) / 86_400_000), linked_to: linked.get(t.id) ?? null }))
       .filter((t) => t.linked_to == null || t.linked_to === r.id)
       .sort((a, b) => {
@@ -359,12 +365,13 @@ export function draftFromBody(b: Record<string, any>, cur: Receipt, finance: boo
   const pick = <T>(k: string, f: (v: unknown) => T, keep: T): T => (has(k) ? f(b[k]) : keep);
   const rawLines: Record<string, any>[] = Array.isArray(b.lines) ? b.lines.slice(0, 400) : cur.lines;
   const lines: LineIn[] = rawLines.map((l, i) => {
-    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' ? l.kind : 'item';
+    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' || l.kind === 'refund' ? l.kind : 'item';
     const label = `Line ${i + 1}`;
     const qty = l.qty === null || l.qty === undefined || l.qty === '' ? null : Number(l.qty);
     if (qty !== null && (!Number.isFinite(qty) || qty <= 0)) throw new ReceiptError(400, `${label}: the quantity must be a positive number.`);
     const description = text(l.description, 200);
     return {
+      id: Number.isInteger(l.id) ? l.id : null, // only honoured when it is a line of this receipt
       raw: text(l.raw, 500) ?? description ?? '',
       kind,
       item_code: text(l.item_code, 40), code_kind: text(l.code_kind, 20) ?? (text(l.item_code, 40) ? (/costco/i.test(cur.chain ?? b.chain ?? '') ? 'costco_item' : 'store_sku') : null),

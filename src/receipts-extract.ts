@@ -59,7 +59,7 @@ export const RECEIPT_SCHEMA = {
         required: ['raw', 'kind', 'item_code', 'description', 'qty', 'qty_unit', 'unit_price', 'amount', 'taxable', 'applies_to_code'],
         properties: {
           raw: { type: 'string' },
-          kind: { type: 'string', enum: ['item', 'discount', 'fee'] },
+          kind: { type: 'string', enum: ['item', 'discount', 'fee', 'refund'] },
           item_code: nullable('string'),
           description: nullable('string'),
           qty: nullable('number'),
@@ -79,6 +79,7 @@ const SYSTEM = `You read shopping receipts into structured data for a household'
 Rules:
 - One entry in "lines" per printed purchase line, in printed order. Copy the printed text of the line into "raw".
 - "amount" is the line's printed money amount exactly as printed (e.g. "12.99"). A discount, coupon or instant saving is kind "discount" with a positive amount; set "applies_to_code" to the item number it reduces when the receipt shows it.
+- Something the customer RETURNED, that gives its price back, is kind "refund" with a positive amount. Never use "refund" for a coupon or a saving.
 - Deposits, bag fees, bottle fees and similar are kind "fee".
 - A quantity line such as "3 @ 4.99" or a weight such as "1.52 lb @ 3.99/lb" is not its own line: put qty (and qty_unit "lb"/"kg" for weight) and unit_price on the item it belongs to.
 - Do not list subtotal, tax, total, payment, change or loyalty-summary lines as lines; put them in subtotal / tax / total.
@@ -165,10 +166,10 @@ export function draftFromModel(obj: unknown): ReceiptDraft {
   const lines: LineIn[] = [];
   const pendingTargets: { idx: number; code: string }[] = [];
   for (const l of raws) {
-    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' ? l.kind : 'item';
+    const kind: LineKind = l.kind === 'discount' || l.kind === 'fee' || l.kind === 'refund' ? l.kind : 'item';
     let cents = toCents(l.amount);
     if (cents == null) { warnings.push(`Could not read the amount of "${str(l.raw, 80) ?? '?'}"; it was left out.`); continue; }
-    if (kind === 'discount') cents = -Math.abs(cents);
+    if (kind === 'discount' || kind === 'refund') cents = -Math.abs(cents);
     const qty = num(l.qty);
     const unit = str(l.qty_unit, 10);
     lines.push({
@@ -301,7 +302,7 @@ export function parseCostco(text: string): ReceiptDraft | null {
         qty: null, qty_unit: null, unit_price_cents: null, line_cents: neg ? -cents : cents, applies_to: null,
         taxable: flag === 'Y' || flag === 'T' || flag === 'A' ? true : flag === 'N' ? false : null,
       };
-      if (neg) { warnings.push(`"${row}" is a negative line (a return or a coupon without an item number); check it.`); }
+      if (neg) { warnings.push(`"${row}" is a negative line (a return or a coupon without an item number); check it, and set it to Refund if something was returned.`); }
       if (pendingQty && fits(pendingQty, l)) { applyQty(pendingQty, l); pendingQty = null; }
       lines.push(l);
       continue;
