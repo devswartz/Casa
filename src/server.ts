@@ -43,10 +43,6 @@ import { VaultOwned } from './vault-owned.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Kitchen } from './kitchen.js';
-import { TollService } from './toll/service.js';
-import { PlaceIndex } from './toll/places.js';
-import { TollStore } from './toll/store.js';
-import { registerTollRoutes } from './toll/routes.js';
 import { registerKitchenRoutes, registerKitchenShare } from './kitchen-routes.js';
 import { browserFetcher, ytDlpReader } from './kitchen-add.js';
 import { claudeRecipeLlm } from './kitchen-import.js';
@@ -804,8 +800,6 @@ app.get('/api/v1/me', async (req) => {
     // The Library (More tab) is Devon's only: the same gate as its routes.
     library: canSurface(policy, p.role, maintSurface()).allow,
     kitchen: canSurface(policy, p.role, kitchenSurface()).allow,
-    // Toll route (More tab, docs/toll-route.md). The reviewer demo has no road data, so no entry.
-    tolls: canSurface(policy, p.role, tollSurface()).allow && !ha.isFixture,
     // iMessage (More → Messages, docs/imessage.md): Devon's only, the same gate.
     imessage: canSurface(policy, p.role, maintSurface()).allow,
     visible_entities: visible,
@@ -1047,17 +1041,6 @@ registerMusicBrowseRoutes(app, { browse: new MusicBrowse(spotify), pipe: (u) => 
 const kitchen = new Kitchen({ dataDir: env.dataDir });
 const kitchenSurface = () => (policy.surfaces as Record<string, unknown>)['kitchen'] ? 'kitchen' : 'home';
 const kitchenLlm = claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
-/* Toll route (docs/toll-route.md): routes compared by time and tolls, on our own
-   road and price files in <data>/tolls. The `tolls` surface, else `home`. */
-const tollSurface = () => (policy.surfaces as Record<string, unknown>)['tolls'] ? 'tolls' : 'home';
-const tollService = new TollService(`${env.dataDir}/tolls`);
-const tollPlaces = new PlaceIndex(tollService.dir);
-app.addHook('onClose', async () => { tollService.stop(); tollPlaces.close(); });
-registerTollRoutes(app, {
-  service: tollService, store: new TollStore(env.dataDir), index: tollPlaces, audit,
-  surfaceAllowed: (role) => canSurface(policy, role, tollSurface()).allow,
-  places: (role) => canSurface(policy, role, 'people').allow ? people.places() : [],
-});
 /* Catalogue, stores, prices and rich list rows; Claude suggests matches for
    words it cannot place (a person confirms); the Alexa lists are thin
    two-way mirrors, always on while CASA_KITCHEN_ALEXA_TODO (the plain list) or
