@@ -1170,6 +1170,14 @@ git in `src/worktree.mjs`).
   win over the config. Past the limit, git and its children are killed, a
   half-made worktree and its new branch are removed, and the error names the
   limit and says whether anything was left behind.
+- **Git LFS** (`"lfs"` on a project entry): a new worktree is a full checkout,
+  and with git-lfs installed that downloads and writes every tracked binary.
+  A project whose workers rarely need them can set `"lfs": "skip"`:
+  `worktree add` then runs with `GIT_LFS_SKIP_SMUDGE=1`, LFS files are pointer
+  files, and each worker's brief (and `warnings`) says so and how to fetch what
+  it needs (`git lfs pull --include="<paths>"`). Nothing is pulled in the
+  background. The default, `"full"`, leaves a project that needs its files as
+  it was. Read again at each add: no restart.
 - **Merge:** dry-run with `git merge-tree` first. It refuses, listing the
   files, on conflict, on a dirty target checkout, on a target on another
   branch, or on a worker with uncommitted files. Fast-forward when possible.
@@ -1289,9 +1297,15 @@ old behaviour: the worker runs on the manager's own runner.)
   (casa itself, then each relay in `CASA_CLAUDE_WAKE`), waits up to 5 min for
   its runner to connect, then checks it and calls its op
   `start_remote_worker`. The answer comes back as `remote_worker_result`.
-  When casa takes longer than 12 min (`REMOTE_START_MS`, above the 10 min git
-  time limit), `start_worker` answers `pending`, and
-  the outcome arrives later as a `[team]` note.
+  When casa takes longer than 12 min (`REMOTE_START_MS`), `start_worker`
+  answers `pending`, and the outcome arrives later as a `[team]` note.
+- **Waiting and retries:** casa waits for the start 5 min longer than the
+  target's `git worktree add` limit (`worktree_add_ms` in its hello; 35 min by
+  default). A runner with `rwonce1` never starts the same worker twice: a
+  repeat of a running start joins it, and a repeat of a finished one (same casa
+  request, or the same task while that worker is active) returns that worker.
+  So casa asks again when the link drops mid-start, and when it says it does
+  not know the outcome, `start_worker` with the same task is safe.
 - **Refused, with the reason**, when the machine:
   - cannot be woken (no wake entry, or each relay's failure);
   - did not come up in time;
@@ -1319,7 +1333,8 @@ old behaviour: the worker runs on the manager's own runner.)
   `git fetch origin <branch>`, `git merge --ff-only FETCH_HEAD`, then delete
   the remote branch.
 - **casa** accepts the worker's `spawn` under a parent on another runner only
-  for a runner it asked to start one (`remoteParents`, in memory).
+  for a runner it asked to start one (table `claude_remote_parents`, so a
+  restart during a slow start does not refuse it).
 - Tests: `runner/test/remote-worker.test.mjs` (two runners joined by a fake
   casa) and `test/remote-worker.test.mjs` (casa with fake runners; no
   packet is sent).

@@ -157,6 +157,7 @@ export class Worktrees {
    * @param {string} o.root          where worktrees live (runner-owned)
    * @param {Function} [o.git]       (args, {cwd, env, timeoutMs, limit}) => {code, stdout, stderr}
    * @param {Function} [o.timeouts]  () => {git, worktreeAdd} in ms, asked at every call (so a change applies live)
+   * @param {Function} [o.skipLfs]   (top) => true when `worktree add` must not download LFS content there
    * @param {Record<string,string>} [o.env]  git's env (no secrets needed; built by the caller)
    */
   constructor(o) {
@@ -164,6 +165,7 @@ export class Worktrees {
     this.git = o.git ?? runGit;
     this.env = o.env;
     this.timeouts = o.timeouts ?? (() => gitTimeouts());
+    this.skipLfs = o.skipLfs ?? (() => false);
   }
 
   async g(cwd, ...args) { return this.git(args, { cwd, env: this.env, timeoutMs: this.timeouts().git }); }
@@ -183,15 +185,22 @@ export class Worktrees {
    *
    * core.fsmonitor=false: a new checkout gains nothing from a file watcher,
    * and one that stays running can hold the command open. This command only.
+   *
+   * git-lfs downloads and writes every tracked binary during the checkout. A
+   * project set to skip that (skipLfs) gets pointer files, and the result says
+   * so (`lfs`) when the repository has LFS rules, so nobody takes a pointer
+   * for the file. The default is the full checkout.
    */
   async addWorktree(top, path, { newBranch = null, ref }) {
     const occupied = await readdir(path).then((f) => f.length > 0, (e) => e.code !== 'ENOENT');
     const newRef = newBranch && `refs/heads/${newBranch}`;
     const hadBranch = newRef ? (await this.g(top, 'rev-parse', '--verify', '--quiet', newRef)).code === 0 : true;
+    const skip = Boolean(this.skipLfs(top));
     const r = await this.git(['-c', 'core.fsmonitor=false', 'worktree', 'add', ...(newBranch ? ['-b', newBranch] : []), path, ref], {
-      cwd: top, env: this.env, timeoutMs: this.timeouts().worktreeAdd,
+      cwd: top, env: skip ? { ...(this.env ?? process.env), GIT_LFS_SKIP_SMUDGE: '1' } : this.env, timeoutMs: this.timeouts().worktreeAdd,
       limit: 'runner config worktreeAddTimeoutSeconds, or env CASA_GIT_WORKTREE_TIMEOUT_MS',
     });
+    if (skip && r.code === 0) r.lfs = await this.lfsNote(top, ref);
     if (!r.timedOut) return r;
     const [first, ...rest] = r.stderr.trim().split('\n');
     const note = occupied
@@ -199,6 +208,14 @@ export class Worktrees {
       : await this.removeHalfMade(top, path, hadBranch ? null : newBranch).catch((e) => `cleanup was incomplete: ${e.message}`);
     r.stderr = [first, note, ...rest].join('\n');
     return r;
+  }
+
+  /** The sentence for a worktree made without LFS content, or null when `ref` has no LFS rules. */
+  async lfsNote(top, ref) {
+    const r = await this.g(top, 'grep', '-q', '-e', 'filter=lfs', ref, '--', ':(glob)**/.gitattributes');
+    if (r.code === 1) return null;
+    return `This project skips git LFS downloads when a worktree is made (runner config lfs "skip"): files tracked by LFS may be small pointer files here, not their content. ` +
+      `Before you use, build with or test against any of them, run \`git lfs pull --include="<paths>"\` (or \`git lfs pull\` for all).`;
   }
 
   /** Clears what a killed `worktree add` left; returns the sentence that says how it went. */
@@ -326,7 +343,7 @@ export class Worktrees {
     const base = await this.must(top, 'rev-parse', '--verify', `${fromBranch}^{commit}`);
     const r = await this.addWorktree(top, path, { newBranch: branch, ref: base });
     if (r.code !== 0) throw new Error(`git worktree add failed: ${(r.stderr || r.stdout).trim().slice(0, r.timedOut ? 900 : 400)}`);
-    return { path, branch, base, initial };
+    return { path, branch, base, initial, ...(r.lfs ? { lfs: r.lfs } : {}) };
   }
 
   /**
@@ -349,7 +366,7 @@ export class Worktrees {
     const why = [];
     if (await has(`refs/heads/${branch}`)) {
       const r = await this.addWorktree(top, path, { ref: branch });
-      if (r.code === 0) return { path, branch, how: 'branch', from: branch, base: await this.must(path, 'rev-parse', 'HEAD') };
+      if (r.code === 0) return { path, branch, how: 'branch', from: branch, base: await this.must(path, 'rev-parse', 'HEAD'), ...(r.lfs ? { lfs: r.lfs } : {}) };
       // A branch that exists but cannot be checked out (checked out elsewhere): no silent fallback.
       throw new Error(`git worktree add ${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, r.timedOut ? 900 : 400)}`);
     }
@@ -365,7 +382,7 @@ export class Worktrees {
     }
     if (await has(remote)) {
       const r = await this.addWorktree(top, path, { newBranch: branch, ref: remote });
-      if (r.code === 0) return { path, branch, how: 'origin', from: `origin/${branch}`, base: await this.must(path, 'rev-parse', 'HEAD') };
+      if (r.code === 0) return { path, branch, how: 'origin', from: `origin/${branch}`, base: await this.must(path, 'rev-parse', 'HEAD'), ...(r.lfs ? { lfs: r.lfs } : {}) };
       // Too slow is not "origin's copy is unusable": a fresh branch would leave its work behind.
       if (r.timedOut) throw new Error(`git worktree add from origin/${branch} failed: ${r.stderr.trim().slice(0, 900)}`);
       why.push(`git worktree add from origin/${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
@@ -376,7 +393,7 @@ export class Worktrees {
       if (!(await has(f))) continue;
       const base = await this.must(top, 'rev-parse', '--verify', `${f}^{commit}`);
       const r = await this.addWorktree(top, path, { newBranch: branch, ref: base });
-      if (r.code === 0) return { path, branch, how: 'fresh', from: f, base };
+      if (r.code === 0) return { path, branch, how: 'fresh', from: f, base, ...(r.lfs ? { lfs: r.lfs } : {}) };
       why.push(`git worktree add from ${f} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
       break;
     }

@@ -324,6 +324,8 @@ export class ClaudeStore {
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
         size INTEGER NOT NULL, created_at INTEGER NOT NULL
       );
+      -- Runners casa asked to start a worker for a manager elsewhere (start_worker {machine}): their spawn may name it as parent.
+      CREATE TABLE IF NOT EXISTS claude_remote_parents (manager TEXT NOT NULL, runner TEXT NOT NULL, PRIMARY KEY (manager, runner));
       -- Messages held while their runner was offline or updating (ClaudeHub.send):
       -- delivered in order at its next hello, or expired with a visible note.
       CREATE TABLE IF NOT EXISTS claude_queue (
@@ -527,6 +529,9 @@ export class ClaudeStore {
     if (!keys.length) return;
     this.db.prepare(`UPDATE claude_sessions SET ${keys.map((k) => `${k} = @${k}`).join(', ')} WHERE id = @id`).run({ ...patch, id });
   }
+
+  addRemoteParent(manager: string, runner: string): void { this.db.prepare('INSERT OR IGNORE INTO claude_remote_parents (manager, runner) VALUES (?, ?)').run(manager, runner); }
+  isRemoteParent(manager: string, runner: string): boolean { return !!this.db.prepare('SELECT 1 FROM claude_remote_parents WHERE manager = ? AND runner = ?').get(manager, runner); }
 
   hasEvent(eid: string): boolean { return !!this.db.prepare('SELECT 1 FROM claude_events WHERE eid = ?').get(eid); }
 
@@ -799,6 +804,8 @@ export interface RunnerHello {
   fault?: { code: string; detail: string } | null;
   usage?: Usage | null;
   v?: number;
+  /** The runner's `git worktree add` time limit (ms). */
+  worktree_add_ms?: number;
   /** Feature flags the runner speaks (`team1` = manager/worker teams). */
   features?: string[];
   live?: { sid: string; status: Status; mode?: string; model?: string | null; asks?: Record<string, unknown>[] }[];
@@ -1033,8 +1040,8 @@ export const LIMIT_RANGE: Record<string, { min: number; max: number; int: boolea
   maxWorkers: { min: 1, max: 50, int: true },
   selfMax: { min: 1, max: 50, int: true },
   maxDepth: { min: 1, max: 6, int: true },
-  budgetMinutes: { min: 1, max: 24 * 60, int: false },
-  budgetUnits: { min: 10_000, max: 100_000_000, int: false },
+  budgetMinutes: { min: 1, max: 48 * 60, int: false },
+  budgetUnits: { min: 10_000, max: 200_000_000, int: false },
 };
 
 /** A limits change (a number, or null to drop the live value) checked like the runner does; the reason, or null when fine. */
@@ -1192,6 +1199,10 @@ export interface WakeSent { via: string[]; sent: number; tried: string[]; verifi
 export const WAKE_TIMEOUT_MS = 5 * 60_000;
 /** start_worker {machine}: how long casa waits for a woken machine's runner to connect before refusing. */
 export const REMOTE_WAKE_WAIT_MS = 5 * 60_000;
+/** `git worktree add` limit assumed for a runner whose hello does not say (runner/src/worktree.mjs default). */
+const REMOTE_WORKTREE_ADD_MS = 30 * 60_000;
+/** A remote start is waited for this much longer than the worktree add alone. */
+const REMOTE_START_MARGIN_MS = 5 * 60_000;
 /** After a wake that failed, a queued message does not wake the same machine again for this long (no wake loops). */
 export const AUTO_WAKE_GAP_MS = 3 * 60_000;
 
@@ -1251,8 +1262,6 @@ export class ClaudeHub {
   private readonly xpDone = new Map<string, Promise<Record<string, unknown>>>();
   /** remote_worker / remote_worker_op frames by id (in flight or done): a replayed frame is answered, never run twice. */
   private readonly rwDone = new Map<string, Promise<{ ok: boolean; data?: unknown; error?: string }>>();
-  /** Manager session id -> runners casa asked to start a worker for it (start_worker {machine}): their spawn may name it as parent. */
-  private readonly remoteParents = new Map<string, Set<string>>();
   /** remote_team items for a manager whose runner is offline, delivered at its next hello. */
   private readonly remoteTeamHeld = new Map<string, any[]>();
   /** Top managers whose latest input is another project's message: that turn's "finished" pushes nothing. */
@@ -1290,7 +1299,7 @@ export class ClaudeHub {
       /** casa's own TCP probe of a machine (src/wol.ts probeDirect), the fallback when no relay can probe. */
       probeDirect?: ((ip: string) => Promise<{ up: boolean; open: number[]; refused: number[] }>) | null; queueTtlMs?: number; queueTickMs?: number;
       /** start_worker {machine}: the wait for a woken runner (REMOTE_WAKE_WAIT_MS) and its poll. */
-      remoteWaitMs?: number; remotePollMs?: number },
+      remoteWaitMs?: number; remotePollMs?: number; remoteStartWaitMs?: number },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -1427,7 +1436,12 @@ export class ClaudeHub {
 
   private acceptRunner(ws: WS, entry: RunnerEntry, ip: string, held: unknown[]): void {
     const prev = this.runners.get(entry.id);
-    if (prev) { try { prev.ws.close(4000, 'replaced by a newer connection'); } catch { /* gone */ } }
+    if (prev) {
+      try { prev.ws.close(4000, 'replaced by a newer connection'); } catch { /* gone */ }
+      // Its replies can no longer be matched: fail them now, not at their time limit.
+      for (const c of prev.calls.values()) { clearTimeout(c.timer); c.reject(new Error('runner disconnected')); }
+      prev.calls.clear();
+    }
     const conn: RunnerConn = { entry, ws, hello: null, since: Date.now(), ip, calls: new Map(), heard: Date.now() };
     this.runners.set(entry.id, conn);
     const heard = () => { conn.heard = Date.now(); };
@@ -1635,7 +1649,7 @@ export class ClaudeHub {
       return;
     }
     // start_worker {machine}: casa asked this runner to start a worker for a manager on another runner.
-    const remote = typeof f.parent === 'string' && this.remoteParents.get(f.parent)?.has(conn.entry.id);
+    const remote = typeof f.parent === 'string' && this.store.isRemoteParent(f.parent, conn.entry.id);
     const foreign = (id: unknown) => {
       const r = typeof id === 'string' ? this.store.get(id) : null;
       if (!r) throw new Error(`session ${String(id).slice(0, 8)} is unknown`);
@@ -3022,8 +3036,10 @@ export class ClaudeHub {
     }
     const res = await r;
     const now = this.runners.get(conn.entry.id);
-    if (now?.ws.readyState === 1) now.ws.send(JSON.stringify({ type: 'remote_worker_result', id, ...res }));
-    if (now) this.ack(now, id);
+    // Acked only once the answer is on its way: otherwise the runner sends the frame again and gets it then.
+    if (now?.ws.readyState !== 1) return;
+    now.ws.send(JSON.stringify({ type: 'remote_worker_result', id, ...res }));
+    this.ack(now, id);
   }
 
   /** A runner id or machine name ("homepc", "Home PC") -> the configured runner id. */
@@ -3080,19 +3096,45 @@ export class ClaudeHub {
       if (accts && !accts.some((a) => tokenStateOf(a) === 'ok')) {
         throw new Error(`${target} has no usable Claude token (${accts.map((a) => `${a.name}: ${tokenStateOf(a) ?? 'unknown'}`).join(', ') || 'no accounts'}): a login there is Devon's step`);
       }
-      const set = this.remoteParents.get(from.id) ?? new Set<string>();
-      set.add(target);
-      this.remoteParents.set(from.id, set);
-      const res = await this.request<any>(target, 'start_remote_worker', {
+      // Kept in the database: the worker's spawn may reach a casa restarted while its worktree was still being made.
+      this.store.addRemoteParent(from.id, target);
+      const res = await this.startOnRunner(target, h, {
         project: proj.name,
         manager: { runner: from.runner, machine: this.machineOf(from), sid: from.id, root: from.root_id ?? from.id, depth: from.depth ?? 0, branch: this.lastBranch(from), scope: from.scope ? JSON.parse(from.scope) : null },
         args,
-      }, 120_000);
+        request: String(f.id ?? ''),
+      });
       audit('allow', `started ${String(res?.sid ?? '').slice(0, 8)}`);
       return { ...res, machine: target };
     } catch (e) {
       audit('deny', (e as Error).message);
       throw e;
+    }
+  }
+
+  /**
+   * start_remote_worker, waited for longer than the runner's own `git worktree
+   * add` limit (its hello says it). A runner with rwonce1 never starts the
+   * same worker twice, so a link that drops meanwhile is waited out and asked
+   * again. The runner's own refusal is passed on as it is.
+   */
+  private async startOnRunner(target: string, hello: RunnerHello, args: Record<string, unknown>): Promise<any> {
+    const add = Number(hello.worktree_add_ms);
+    const limit = this.deps.remoteStartWaitMs ?? (Number.isFinite(add) && add > 0 ? add : REMOTE_WORKTREE_ADD_MS) + REMOTE_START_MARGIN_MS;
+    const deadline = Date.now() + Math.min(limit, 2_147_000_000);
+    const once = (hello.features ?? []).includes('rwonce1');
+    const unknown = (why: string) => new Error(`${why}, so casa does not know whether the worker started on ${target} (it may still be starting). ` +
+      (once ? 'start_worker with the same task again returns that worker while it is active, never a second one' : `check ${target} before starting it again: its runner could start a second one`));
+    for (;;) {
+      try {
+        return await this.request<any>(target, 'start_remote_worker', args, Math.max(1, deadline - Date.now()));
+      } catch (e) {
+        const why = (e as Error).message;
+        if (why === `runner ${target} did not answer start_remote_worker`) throw unknown(why);
+        if (why !== 'runner disconnected' && why !== `runner ${target} is offline`) throw e;
+        if (once) while (!this.online(target) && Date.now() < deadline) await new Promise((res) => setTimeout(res, this.deps.remotePollMs ?? 2000));
+        if (!once || Date.now() >= deadline) throw unknown(`the link to ${target} dropped`);
+      }
     }
   }
 

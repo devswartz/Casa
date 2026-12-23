@@ -29,12 +29,16 @@ export function parseConfig(text) {
   if (!Array.isArray(c.projects) || c.projects.length === 0) throw new Error('runner config: list at least one project');
   const seen = new Set();
   const projectLimits = {};
+  // Projects whose worktrees are made without downloading LFS content (src/worktree.mjs addWorktree).
+  const lfsSkip = [];
   const projects = c.projects.map((p) => {
     if (!p?.name || !p?.path) throw new Error('runner config: each project needs a name and a path');
     if (!isAbsolute(p.path)) throw new Error(`runner config: project ${p.name} path must be absolute`);
     if (seen.has(p.name)) throw new Error(`runner config: duplicate project name ${p.name}`);
     seen.add(p.name);
     if (p.teamLimits != null) projectLimits[String(p.name)] = teamLimits(p.teamLimits, `project ${p.name} teamLimits`);
+    if (p.lfs != null && p.lfs !== 'skip' && p.lfs !== 'full') throw new Error(`runner config: project ${p.name} "lfs" must be "full" or "skip"`);
+    if (p.lfs === 'skip') lfsSkip.push(normalize(p.path));
     return { name: String(p.name), path: normalize(p.path) };
   });
   if (c.defaultMode != null && !MODES.includes(c.defaultMode)) throw new Error(`runner config: "defaultMode" must be one of ${MODES.join(', ')}`);
@@ -92,6 +96,7 @@ export function parseConfig(text) {
     worktreeAddTimeoutSeconds: seconds(c, 'worktreeAddTimeoutSeconds'),
     // Per-project overrides of teamLimits (a project entry's own "teamLimits"), by project name. Kept off the project objects: those are advertised to casa.
     projectLimits,
+    lfsSkip,
     // LIVE per-project limits set from casa (op project_limits, src/projects.mjs): their own file, never this one. Default beside it (main.mjs).
     projectLimitsFile: c.projectLimitsFile ? String(c.projectLimitsFile) : null,
     // The Hand off procedure (src/handoff.mjs): documents land here, on the

@@ -102,6 +102,9 @@
   // whole checkout) gets 1800, every other git command 600. Read again at each
   // git call: no restart needed.
   //   "worktreeAddTimeoutSeconds": 1800, "gitTimeoutSeconds": 600,
+  // A project entry with "lfs": "skip" gets new worktrees without downloading
+  // git LFS content (pointer files; workers are told and pull what they need).
+  // The default "full" checks everything out.
   // "teamLimits": { "maxDepth": 2, "maxWorkers": 10, "selfMax": 10, "budgetMinutes": 240, "budgetUnits": 12000000 }
   // A project entry may carry its own "teamLimits" (same keys, any subset) for
   // teams led from that project, e.g.

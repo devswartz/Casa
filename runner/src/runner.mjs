@@ -7,7 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
 import { MODES, RunnerSession } from './session.mjs';
@@ -114,7 +114,7 @@ import { LOCK_SCRIPT_SRC, VaultRelay, installCli, sessionVaultEnv, vaultAdd, vau
  * run); `disk` frames (to a casa that welcomed `disk1`) carry both after
  * every measurement. Below the floor new sessions and workers are refused.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1', 'disk1', 'lost1', 'rworker1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1', 'disk1', 'lost1', 'rworker1', 'rwonce1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 /** main.mjs waits this long after start-up before resuming the workers the last process lost. */
@@ -433,14 +433,27 @@ export class Runner {
    * with, and says so.
    */
   gitTimeouts() {
+    return gitTimeouts(this.o.parentEnv, this.freshConfig());
+  }
+
+  /** Is the project at (or inside) the repository `top` set to `lfs: "skip"`? Re-read like the time limits. */
+  skipLfs(top) {
+    return (this.freshConfig().lfsSkip ?? []).some((path) => {
+      const rel = relative(top, path);
+      return !isAbsolute(rel) && rel.split(/[\\/]/)[0] !== '..';
+    });
+  }
+
+  /** The config file as it is now, else what this process started with. */
+  freshConfig() {
     let config = this.c;
     if (this.o.configPath) {
       try { config = loadConfig(this.o.configPath); this.gitTimeoutsError = null; } catch (e) {
-        if (this.gitTimeoutsError !== e.message) this.log(`WARNING git time limits: the config file was not re-read, keeping the ones from start-up: ${e.message}`);
+        if (this.gitTimeoutsError !== e.message) this.log(`WARNING git settings: the config file was not re-read, keeping the ones from start-up: ${e.message}`);
         this.gitTimeoutsError = e.message;
       }
     }
-    return gitTimeouts(this.o.parentEnv, config);
+    return config;
   }
 
   /** The disk guard and the worktree janitor (src/hygiene.mjs). Measuring starts with startHygiene (main.mjs). */
@@ -455,7 +468,7 @@ export class Runner {
       statePath: this.o.diskAlertFile !== undefined ? this.o.diskAlertFile : dataDir ? join(dataDir, 'disk-alert.json') : null,
     });
     this.hygieneTiming = hygieneTiming(this.o.parentEnv, (m) => this.log(`WARNING ${m}`));
-    const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts() });
+    const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts(), skipLfs: (top) => this.skipLfs(top) });
     this.hygieneWt = wt;
     this.janitor = new Janitor({
       root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, graceMs: this.o.janitorGraceMs,
@@ -578,7 +591,7 @@ export class Runner {
     return new Team({
       sdk: this.o.sdk, z: this.o.z,
       context: this.ctxCfg,
-      wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts() }),
+      wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts(), skipLfs: (top) => this.skipLfs(top) }),
       launch: (node, content, { resume, account }) => this.launch(node, content, resume, account),
       live: (sid) => this.live(sid),
       sendDurable: (f) => this.o.link.sendDurable(f),
@@ -704,12 +717,14 @@ export class Runner {
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       accounts: this.accountsSummary(),
-      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' && f !== 'lost1' && f !== 'rworker1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile) && (f !== 'pause1' || this.o.updater)),
+      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' && f !== 'lost1' && f !== 'rworker1' && f !== 'rwonce1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile) && (f !== 'pause1' || this.o.updater)),
       code: this.code,
       updating: this.updating,
       drain: this.drainView(),
       pause: this.pauseView(),
       disk: this.diskView(),
+      // How long `git worktree add` may take here: casa waits longer than this for a worker started from elsewhere.
+      ...(this.team ? { worktree_add_ms: this.gitTimeouts().worktreeAdd } : {}),
       worktrees: this.janitor?.view() ?? null,
       load: this.loadMon ? this.loadView() : null,
       ...(this.c.projectLimitsFile ? { project_limits: this.projectLimitsList() } : {}),
@@ -1489,7 +1504,7 @@ export class Runner {
         const name = String(a.project ?? '').trim().toLowerCase();
         const p = this.c.projects.find((x) => String(x.name).trim().toLowerCase() === name);
         if (!p) throw new Error(`project "${a.project}" is not registered on ${this.c.runner}`);
-        return await this.team.startForRemote({ manager: a.manager ?? {}, project: { name: p.name, path: p.path }, args: a.args ?? {} });
+        return await this.team.startForRemote({ manager: a.manager ?? {}, project: { name: p.name, path: p.path }, args: a.args ?? {}, request: a.request ? String(a.request) : null });
       }
       case 'remote_worker_op': {
         if (!this.team) throw new Error('this runner has teams turned off');

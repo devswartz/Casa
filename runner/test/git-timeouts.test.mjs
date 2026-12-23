@@ -28,8 +28,8 @@ test('runner: a changed config applies at the next call; a broken one keeps the 
   const configPath = join(mkdtempSync(join(tmpdir(), 'casa-git-limits-')), 'config.jsonc');
   writeFileSync(configPath, text({ worktreeAddTimeoutSeconds: 2400 }));
   const logs = [];
-  const self = { c: loadConfig(configPath), o: { configPath, parentEnv: {} }, log: (m) => logs.push(m) };
-  const read = () => Runner.prototype.gitTimeouts.call(self);
+  const self = Object.assign(Object.create(Runner.prototype), { c: loadConfig(configPath), o: { configPath, parentEnv: {} }, log: (m) => logs.push(m) });
+  const read = () => self.gitTimeouts();
   assert.deepEqual(read(), { git: 600_000, worktreeAdd: 2_400_000 });
   writeFileSync(configPath, text({ worktreeAddTimeoutSeconds: 3600, gitTimeoutSeconds: 900 }));
   assert.deepEqual(read(), { git: 900_000, worktreeAdd: 3_600_000 });
@@ -40,4 +40,23 @@ test('runner: a changed config applies at the next call; a broken one keeps the 
   read();
   assert.equal(logs.length, 1);
   assert.match(logs[0], /was not re-read/);
+});
+
+test('config and runner: lfs "skip" is per project, read live, and matches the repository that holds it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-lfs-cfg-'));
+  const app = join(dir, 'mono', 'app');
+  const other = join(dir, 'other');
+  const projects = (lfs) => ({ projects: [{ name: 'app', path: app, ...(lfs ? { lfs } : {}) }, { name: 'other', path: other }] });
+  assert.deepEqual(parseConfig(text(projects())).lfsSkip, []);
+  assert.deepEqual(parseConfig(text(projects('full'))).lfsSkip, []);
+  assert.throws(() => parseConfig(text(projects('lazy'))), /"lfs" must be "full" or "skip"/);
+  const configPath = join(dir, 'config.jsonc');
+  writeFileSync(configPath, text(projects()));
+  const self = Object.assign(Object.create(Runner.prototype), { c: loadConfig(configPath), o: { configPath, parentEnv: {} }, log: () => {} });
+  assert.equal(self.skipLfs(app), false);
+  writeFileSync(configPath, text(projects('skip')));
+  assert.equal(self.skipLfs(app), true);
+  assert.equal(self.skipLfs(join(dir, 'mono')), true, 'the project is a folder inside the repository');
+  assert.equal(self.skipLfs(other), false);
+  assert.equal(self.skipLfs(join(app, 'vendored')), false);
 });

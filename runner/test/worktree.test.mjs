@@ -269,3 +269,33 @@ test('restore: a timed-out checkout of origin\'s branch does not fall back to a 
   await assert.rejects(wt.restore({ top: repo, path: join(root, 'p', 'gone'), branch: 'casa/gone', fallback: ['main'] }), /from origin\/casa\/gone failed: timed out/);
   assert.equal(adds, 1);
 });
+
+test('lfs skip: only `worktree add` gets GIT_LFS_SKIP_SMUDGE, and pointer files are announced', async () => {
+  const { base, repo } = makeRepo();
+  const calls = [];
+  let skip = false;
+  const wt = new Worktrees({ root: join(base, 'worktrees'), env: GIT_ENV, skipLfs: () => skip, git: (args, o) => { calls.push({ args, env: o.env }); return runGit(args, o); } });
+  const make = (id) => wt.create({ top: repo, project: 'p', id, task: 't', fromBranch: 'main' });
+  const added = () => calls.filter((c) => c.args.includes('add') && c.args.includes('worktree'));
+
+  // no LFS rules: skipping says nothing
+  skip = true;
+  assert.equal((await make('aaaaaaa1')).lfs, undefined);
+  assert.equal(added().at(-1).env.GIT_LFS_SKIP_SMUDGE, '1');
+  assert.ok(calls.filter((c) => !added().includes(c)).every((c) => !c.env?.GIT_LFS_SKIP_SMUDGE));
+
+  mkdirSync(join(repo, 'art'));
+  writeFileSync(join(repo, 'art', '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
+  git(repo, 'add', 'art/.gitattributes');
+  git(repo, 'commit', '-q', '-m', 'lfs rules');
+  const w = await make('aaaaaaa2');
+  assert.match(w.lfs, /skips git LFS downloads.*git lfs pull/);
+
+  git(repo, 'worktree', 'remove', '--force', w.path);
+  assert.match((await wt.restore({ top: repo, path: w.path, branch: w.branch })).lfs, /git lfs pull/);
+
+  // the default is the full checkout
+  skip = false;
+  assert.equal((await make('aaaaaaa3')).lfs, undefined);
+  assert.equal(added().at(-1).env.GIT_LFS_SKIP_SMUDGE, undefined);
+});

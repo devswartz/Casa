@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
-import { ClaudeHub, ClaudeStore, authenticateRunner, parseRunners, parseWake, secretHash } from '../dist/claude.js';
+import { ClaudeHub, ClaudeStore, authenticateRunner, limitsProblem, parseRunners, parseWake, secretHash } from '../dist/claude.js';
 
 const SECRETS = { ct105: 'c'.repeat(48), homepc: 'h'.repeat(48), workpc: 'w'.repeat(48) };
 const ENTRIES = `ct105:personal:${secretHash(SECRETS.ct105)},homepc:work:${secretHash(SECRETS.homepc)},workpc:work:${secretHash(SECRETS.workpc)}`;
@@ -29,8 +29,8 @@ const until = async (p, ms = 3000) => { const t = Date.now(); while (!p()) { if 
 const closers = [];
 after(() => { for (const c of closers) c(); });
 
-async function setup({ wake = WAKE, remoteWaitMs = 3000, direct = 'ok' } = {}) {
-  const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-rworker-')));
+async function setup({ wake = WAKE, remoteWaitMs = 3000, direct = 'ok', remoteStartWaitMs, dir = mkdtempSync(join(tmpdir(), 'casa-rworker-')) } = {}) {
+  const store = new ClaudeStore(dir);
   const audits = [];
   const directSent = [];
   const { entries } = parseRunners(ENTRIES);
@@ -38,7 +38,7 @@ async function setup({ wake = WAKE, remoteWaitMs = 3000, direct = 'ok' } = {}) {
     push: null, audit: { log: (e) => audits.push(e) }, log: () => {}, signingSecret: 's3cret',
     wake: wake ? parseWake(wake, entries.map((e) => e.id)).entries : [], wakeTimeoutMs: 60_000,
     wakeDirect: direct ? async (a) => { directSent.push(a); return { sent: [{ to: a.ip, port: 9 }] }; } : null,
-    remoteWaitMs, remotePollMs: 10,
+    remoteWaitMs, remotePollMs: 10, remoteStartWaitMs,
   });
   const wss = new WebSocketServer({ port: 0 });
   wss.on('connection', (ws, req) => { const a = authenticateRunner(req.headers.authorization, entries); if (!a.ok) { ws.close(); return; } hub.attachRunner(ws, a.entry, '127.0.0.1'); });
@@ -46,11 +46,11 @@ async function setup({ wake = WAKE, remoteWaitMs = 3000, direct = 'ok' } = {}) {
   closers.push(() => { for (const c of wss.clients) c.terminate(); wss.close(); });
   const MGR = randomUUID();
   store.create({ id: MGR, runner: 'ct105', account: 'personal', machine: 'HomeLab', project: 'casa', cwd: '/srv/casa', title: 'Casa', status: 'idle', mode: 'default', model: null, owner: 'devon', created_at: 1, last_activity: 1, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0, role: 'manager', root_id: MGR });
-  return { hub, store, audits, directSent, MGR, url: `ws://127.0.0.1:${wss.address().port}` };
+  return { hub, store, dir, audits, directSent, MGR, url: `ws://127.0.0.1:${wss.address().port}` };
 }
 
 /** A fake runner. `onReq(f, r)` answers casa's requests (an Error refuses). */
-async function runner(url, id, { features = FEAT, projects = [{ name: 'casa', path: '/c' }], tokens = null, onReq } = {}) {
+async function runner(url, id, { features = FEAT, projects = [{ name: 'casa', path: '/c' }], tokens = null, onReq, hello = {} } = {}) {
   const ws = new WebSocket(url, { headers: { Authorization: `Bearer casarun1.${id}.${SECRETS[id]}` } });
   const got = [];
   const r = { ws, got, reqs: (op) => got.filter((f) => f.type === 'req' && f.op === op), frames: (t) => got.filter((f) => f.type === t) };
@@ -66,7 +66,7 @@ async function runner(url, id, { features = FEAT, projects = [{ name: 'casa', pa
     }
   });
   await new Promise((res) => ws.on('open', res));
-  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: id, account: id === 'ct105' ? 'personal' : 'work', machine: MACHINE[id], platform: 'linux', projects, models: [], commands: [], live: [], features }));
+  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: id, account: id === 'ct105' ? 'personal' : 'work', machine: MACHINE[id], platform: 'linux', projects, models: [], commands: [], live: [], features, ...hello }));
   await until(() => got.some((f) => f.type === 'welcome' || f.type === 'reject'));
   if (tokens) r.send({ type: 'accounts', mode: 'auto', accounts: tokens });
   closers.push(() => ws.terminate());
@@ -226,4 +226,104 @@ test('remote_worker_op: only the worker\'s own manager; stop on a sleeping machi
   const hp2 = await runner(h.url, 'homepc', { onReq: (f) => (f.op === 'remote_worker_op' ? { told: true } : undefined) });
   assert.deepEqual((await result(ct, mf)).data, { told: true });
   assert.equal(hp2.reqs('remote_worker_op').length, 1);
+});
+
+const ONCE = [...FEAT, 'rwonce1'];
+
+test('a remote start is waited for longer than the runner\'s worktree add limit', async () => {
+  const h = await setup();
+  const waits = [];
+  const real = h.hub.request.bind(h.hub);
+  h.hub.request = (id, op, args, ms) => { if (op === 'start_remote_worker') waits.push([ms, args.request]); return real(id, op, args, ms); };
+  const ct = await runner(h.url, 'ct105');
+  const hp = await runner(h.url, 'homepc', { onReq: starter(), hello: { worktree_add_ms: 3_600_000 } });
+  const fid = ask(ct, h.MGR);
+  assert.equal((await result(ct, fid)).ok, true);
+  assert.ok(waits[0][0] > 3_890_000 && waits[0][0] <= 3_900_000, String(waits[0][0]));
+  assert.equal(waits[0][1], fid, 'the frame id names the request, so the runner can tell a repeat');
+  hp.ws.terminate();
+  await until(() => !h.hub.online('homepc'));
+  await runner(h.url, 'homepc', { onReq: starter() });
+  await result(ct, ask(ct, h.MGR));
+  assert.ok(waits[1][0] > 2_090_000 && waits[1][0] <= 2_100_000, `a runner that says nothing: 35 min (${waits[1][0]})`);
+});
+
+test('the link to the worker\'s machine drops mid-start: casa asks again and the worker is tracked', async () => {
+  const h = await setup();
+  const ct = await runner(h.url, 'ct105');
+  const hp = await runner(h.url, 'homepc', { features: ONCE, onReq: () => new Promise(() => {}) });
+  const fid = ask(ct, h.MGR);
+  await until(() => hp.reqs('start_remote_worker').length === 1);
+  hp.ws.terminate();
+  await until(() => !h.hub.online('homepc'));
+  const hp2 = await runner(h.url, 'homepc', { features: ONCE, onReq: starter() });
+  const res = await result(ct, fid);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(h.store.get(res.data.sid).parent_id, h.MGR);
+  assert.equal(hp2.reqs('start_remote_worker')[0].args.request, fid);
+});
+
+test('unknown outcome is said as such; a runner without rwonce1 is never asked twice; a refusal is passed on as it is', async () => {
+  {
+    const h = await setup({ remoteStartWaitMs: 150 });
+    const ct = await runner(h.url, 'ct105');
+    const hp = await runner(h.url, 'homepc', { features: ONCE, onReq: () => new Promise(() => {}) });
+    const res = await result(ct, ask(ct, h.MGR));
+    assert.match(res.error, /did not answer start_remote_worker, so casa does not know whether the worker started on homepc.*returns that worker while it is active, never a second one/);
+    assert.equal(hp.reqs('start_remote_worker').length, 1);
+  }
+  {
+    const h = await setup();
+    const ct = await runner(h.url, 'ct105');
+    const hp = await runner(h.url, 'homepc', { onReq: () => new Promise(() => {}) });
+    const fid = ask(ct, h.MGR);
+    await until(() => hp.reqs('start_remote_worker').length === 1);
+    hp.ws.terminate();
+    assert.match((await result(ct, fid)).error, /the link to homepc dropped, so casa does not know.*check homepc before starting it again/);
+  }
+  {
+    const h = await setup();
+    const ct = await runner(h.url, 'ct105');
+    const hp = await runner(h.url, 'homepc', { features: ONCE, onReq: () => new Error('git worktree add failed: timed out after 1800 s') });
+    assert.equal((await result(ct, ask(ct, h.MGR))).error, 'git worktree add failed: timed out after 1800 s');
+    assert.equal(hp.reqs('start_remote_worker').length, 1);
+  }
+});
+
+test('a late spawn is accepted by a casa restarted during the start', async () => {
+  const h = await setup();
+  const ct = await runner(h.url, 'ct105');
+  const hp = await runner(h.url, 'homepc', { onReq: () => new Promise(() => {}) });
+  ask(ct, h.MGR);
+  await until(() => hp.reqs('start_remote_worker').length === 1);
+  const again = await setup({ dir: h.dir });
+  const hp2 = await runner(again.url, 'homepc');
+  const sid = randomUUID();
+  const fid = hp2.send({ type: 'spawn', sid, parent: h.MGR, root: h.MGR, depth: 1, role: 'worker', project: 'casa', cwd: '/x', title: 'w', task: 't', model: 'haiku', scope: [], ts: Date.now() });
+  await until(() => hp2.acked(fid));
+  assert.equal(again.store.get(sid).parent_id, h.MGR);
+});
+
+test('the manager\'s runner is away when the start ends: the frame is not acked, and its replay gets the answer', async () => {
+  const h = await setup();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const ct = await runner(h.url, 'ct105');
+  const hp = await runner(h.url, 'homepc', { onReq: async (f, r) => { await gate; return starter()(f, r); } });
+  const fid = ask(ct, h.MGR);
+  await until(() => hp.reqs('start_remote_worker').length === 1);
+  ct.ws.terminate();
+  await until(() => !h.hub.online('ct105'));
+  release();
+  await until(() => h.audits.some((a) => a.method === 'claude.remote_worker' && a.decision === 'allow'));
+  const ct2 = await runner(h.url, 'ct105');
+  ct2.send({ id: fid, type: 'remote_worker', sid: h.MGR, machine: 'homepc', args: { task: 'Render the video' } });
+  assert.equal((await result(ct2, fid)).ok, true);
+  assert.equal(hp.reqs('start_remote_worker').length, 1);
+});
+
+test('casa accepts the same budget ranges as the runner', () => {
+  assert.equal(limitsProblem({ budgetMinutes: 2880, budgetUnits: 200_000_000 }), null);
+  assert.ok(limitsProblem({ budgetMinutes: 2881 }));
+  assert.ok(limitsProblem({ budgetUnits: 200_000_001 }));
 });

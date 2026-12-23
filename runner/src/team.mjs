@@ -29,7 +29,7 @@
  *
  * Everything with a side effect (sessions, git, frames, the clock) is injected.
  */
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -555,6 +555,7 @@ export class Team {
     this.o = o;
     this.L = mergeLimits(TEAM_DEFAULTS, o.limits);
     this.nodes = new Map();       // sid -> node (plain data, persisted)
+    this.remoteStarts = new Map(); // startForRemote in flight: task key -> promise
     this.asks = new Map();        // qid -> { qid, sid, tool, input, text, resolve, kind, at }
     this.inbox = new Map();       // manager sid -> [item]
     this.devonOwed = new Map();   // top manager sid -> { at, seen, armed, text }: Devon wrote; cleared by the manager's text (replied)
@@ -1837,6 +1838,7 @@ export class Team {
         this.o.emit(caller.sid, { k: 'note', text: msg });
       }
       cwd = caller.sub ? join(w.path, caller.sub) : w.path;
+      if (w.lfs) { warnings.push(w.lfs); brief = `[casa: ${w.lfs}]\n\n${brief}`; }
     } else {
       warnings.push('this project is not a git repository: the worker works in the shared directory with no worktree or branch');
     }
@@ -2069,7 +2071,7 @@ export class Team {
         : `Your branch ${n.branch} no longer exists (its work was merged, then the branch deleted), so your worktree was recreated as a NEW ${n.branch} from ${r.from} (at ${at}). Your earlier commits are in ${r.from} already; build on it.`;
     this.log(`worker ${n.sid.slice(0, 8)}: ${note}`);
     if (tell && r.how !== 'branch') this.tell(n, { kind: 'restart', text: note });
-    return { ...r, note, workerNote };
+    return { ...r, note, workerNote: [workerNote, r.lfs].filter(Boolean).join(' ') || null };
   }
 
   async merge(caller, n) {
@@ -2563,7 +2565,7 @@ export class Team {
         target: caller.branch ?? null, targetCheckout: caller.checkout ?? null,
         scope: Array.isArray(d.scope) ? d.scope : [''], task: clipText(p.a.task, 8000), title, model: d.model ?? null, modelReason: clipText(p.a.model_reason ?? '', 300) || null,
         budget: d.budget ?? null, account: d.account ?? null, accountReason: d.account_reason ?? null,
-        state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
+        state: d.state ?? 'working', detail: null, report: d.report ?? null, lastText: null, askDeploy: false, models: null,
         usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(),
         started: this.now(), updated: this.now(),
       });
@@ -2571,7 +2573,7 @@ export class Team {
       this.o.emit(caller.sid, { k: 'note', text: `Started worker ${sid.slice(0, 8)} on ${machine}${d.model ? ` (${d.model})` : ''}: ${title}`, link: sid });
     }
     return { ...d, id: sid.slice(0, 8), sid, machine, title,
-      note: `runs on ${machine}: its reports reach you as usual; message_worker and stop_worker work as for any worker; it pushes its branch to origin and merge_worker tells you how to merge it from there` };
+      note: `${d.existing ? 'this worker was already started for the same task; no second one was made. It ' : ''}runs on ${machine}: its reports reach you as usual; message_worker and stop_worker work as for any worker; it pushes its branch to origin and merge_worker tells you how to merge it from there` };
   }
 
   /** message_worker / stop_worker on a worker that runs on another machine. */
@@ -2588,10 +2590,40 @@ export class Team {
     return { ...(f.data ?? {}), machine: t.remoteOn };
   }
 
-  /** casa's start_remote_worker, on the machine that runs the worker: a stand-in for the manager, then an ordinary start. */
-  async startForRemote({ manager, project, args }) {
+  /**
+   * casa's start_remote_worker (rwonce1: asking twice never makes two). A
+   * repeat of a start that is still running joins it; a repeat of one that
+   * finished (same casa request, or the same task while its worker is active)
+   * is answered with that worker. So casa can ask again after a lost link,
+   * and a manager can call start_worker again when the outcome was unknown.
+   */
+  async startForRemote({ manager, project, args, request = null }) {
     const msid = String(manager?.sid ?? '');
     if (!/^[0-9a-f-]{36}$/.test(msid)) throw new Error('bad manager session id');
+    const task = String(args?.task ?? '').trim();
+    if (!task) throw new Error('task is required');
+    const key = createHash('sha256').update(JSON.stringify([msid, task, args.title ?? null, args.scope?.paths ?? null])).digest('hex').slice(0, 32);
+    const running = this.remoteStarts.get(key);
+    if (running) return { ...(await running), existing: true };
+    const had = [...this.nodes.values()].find((n) => n.parent === msid && ((request && n.remoteReq === request && n.state !== 'failed') || (n.remoteKey === key && ACTIVE.has(n.state))));
+    if (had) {
+      return {
+        id: had.sid.slice(0, 8), sid: had.sid, branch: had.branch, worktree: had.worktree, base: had.base, scope: had.scope, model: had.model,
+        budget: had.budget, account: had.account, account_reason: had.accountReason, warnings: [], title: had.title,
+        machine: this.o.runner ?? this.o.machine ?? 'this machine', cwd: had.cwd, state: had.state, report: had.report, existing: true,
+      };
+    }
+    const run = this.startForRemoteNow(msid, task, { manager, project, args }).then((r) => {
+      const n = this.get(r.sid);
+      if (n) { n.remoteKey = key; n.remoteReq = request; this.save(); }
+      return r;
+    });
+    this.remoteStarts.set(key, run);
+    try { return await run; } finally { this.remoteStarts.delete(key); }
+  }
+
+  /** A stand-in for the manager, then an ordinary start. */
+  async startForRemoteNow(msid, task, { manager, project, args }) {
     let p = this.get(msid);
     if (p && !p.proxyOf) throw new Error('that manager is a session on this runner: start the worker without machine');
     const repo = await this.o.wt.repoOf(project.path).catch(() => null);
@@ -2611,8 +2643,6 @@ export class Team {
       this.nodes.set(msid, p);
     } else Object.assign(p, fields);
     this.save();
-    const task = String(args?.task ?? '').trim();
-    if (!task) throw new Error('task is required');
     const title = clipText(args.title || task.split(/\r?\n/)[0], 80);
     const here = this.o.machine || this.o.runner || 'this machine';
     const pre = remoteBrief({ here, from: String(manager.machine || manager.runner || 'another machine'), target: manager.branch ? String(manager.branch) : null });

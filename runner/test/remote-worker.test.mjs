@@ -246,3 +246,47 @@ test('a ct105 restart leaves a remote worker alone (not lost, never resumed here
   assert.equal(a.r.team.lostList().length, 0);
   gate.resolve();
 });
+
+test('rwonce1: asking the worker\'s runner again never starts a second worker', async () => {
+  gate = Promise.withResolvers();
+  const { b } = pair();
+  assert.ok(b.r.hello().features.includes('rwonce1'));
+  assert.equal(b.r.hello().worktree_add_ms, 1_800_000);
+  const manager = { runner: 'ct105', sid: MGR, root: MGR, depth: 0, branch: 'main' };
+  const start = (request, task = 'wait') => b.req('start_remote_worker', { project: 'proj', manager, args: { task }, request });
+  const workers = () => b.link.durable.filter((f) => f.type === 'spawn').length;
+  // two at once: the second joins the first
+  const [one, two] = await Promise.all([start('r1'), start('r1')]);
+  assert.equal(one.ok && two.ok, true, one.error ?? two.error);
+  assert.equal(two.data.sid, one.data.sid);
+  assert.equal(two.data.existing, true);
+  // later: the same request, or the same task under a new one while it is active
+  for (const request of ['r1', 'r2']) {
+    const again = await start(request);
+    assert.equal(again.data.sid, one.data.sid);
+    assert.equal(again.data.existing, true);
+    assert.equal(again.data.state, 'working');
+  }
+  assert.equal(workers(), 1);
+  // another task is another worker
+  const other = await start('r3', 'write o.txt o');
+  assert.notEqual(other.data.sid, one.data.sid);
+  assert.equal(workers(), 2);
+  gate.resolve();
+});
+
+test('rwonce1: a worker that already finished is still the answer to its own request, with its report', async () => {
+  const { a, b } = pair();
+  await startManager(a);
+  const m = a.r.team.get(MGR);
+  const ask = () => b.req('start_remote_worker', { project: 'proj', manager: { runner: 'ct105', sid: MGR, root: MGR, depth: 0, branch: m.branch }, args: { task: 'write d.txt d' }, request: 'q1' });
+  const one = await ask();
+  await until(() => b.r.team.get(one.data.sid).state === 'done', 4000, 'done');
+  const two = await ask();
+  assert.equal(two.data.sid, one.data.sid);
+  assert.equal(two.data.state, 'done');
+  assert.equal(two.data.report.summary, 'wrote d.txt');
+  const mirrored = a.r.team.addMirror({ caller: MGR, machine: 'homepc', a: { task: 'write d.txt d' } }, two.data);
+  assert.match(mirrored.note, /already started for the same task/);
+  assert.equal(a.r.team.get(one.data.sid).state, 'done');
+});
