@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -127,20 +127,29 @@ test('the open share page may play media, and ranges work on /s/', async () => {
 
 // ---------------------------------------------------------------- archives ---
 function fixtures() {
-  const dir = mkdtempSync(join(tmpdir(), 'arch-src-')); const out = mkdtempSync(join(tmpdir(), 'arch-out-'));
-  writeFileSync(join(dir, 'readme.txt'), 'hello'); writeFileSync(join(dir, '../evil'), 'x');
-  spawnSync('mkdir', ['-p', join(dir, 'bin')]);
+  // Everything lives under one private base, deep enough that a '../../' escape would still land inside it.
+  const base = mkdtempSync(join(tmpdir(), 'arch-'));
+  const dir = join(base, 'x', 'src'); const out = join(base, 'x', 'out');
+  mkdirSync(dir, { recursive: true }); mkdirSync(out);
+  writeFileSync(join(dir, 'readme.txt'), 'hello');
+  mkdirSync(join(dir, 'bin'));
   writeFileSync(join(dir, 'bin', 'Game.x86_64'), Buffer.alloc(300000, 5), { mode: 0o755 });
   writeFileSync(join(dir, 'bin', 'libfoo.so'), Buffer.alloc(1000, 5));
   const run = (cmd, args) => { const r = spawnSync(cmd, args, { cwd: dir }); assert.equal(r.status, 0, `${cmd}: ${r.stderr}`); };
   run('python3', ['-I', '-c', `import zipfile,sys;z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED);[z.write(n) for n in ['readme.txt','bin/Game.x86_64','bin/libfoo.so']];z.writestr('../../evil.txt','zip-slip');z.close()`, join(out, 'a.zip')]);
   run('tar', ['-cf', join(out, 'a.tar'), 'readme.txt', 'bin']);
   run('tar', ['-czf', join(out, 'a.tar.gz'), 'readme.txt', 'bin']);
-  return out;
+  return { base, out };
 }
 
-test('listArchive: zip, tar, tar.gz list names and sizes; a program build is flagged; nothing is extracted', async () => {
-  const out = fixtures(); const before = readdirSync(tmpdir()).length;
+test('listArchive: zip, tar, tar.gz list names and sizes; a program build is flagged; nothing is extracted', async (t) => {
+  const { base, out } = fixtures();
+  // Its own temp dir while listing: the system one is shared with every other test and process.
+  const scratch = join(base, 'tmp'); mkdirSync(scratch);
+  const tree = () => readdirSync(base, { recursive: true }).sort();
+  const before = tree();
+  const saved = process.env.TMPDIR; process.env.TMPDIR = scratch;
+  t.after(() => { if (saved === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = saved; });
   for (const [n, fmt] of [['a.zip', 'zip'], ['a.tar', 'tar'], ['a.tar.gz', 'tar.gz']]) {
     const l = await D.listArchive(join(out, n));
     assert.equal(l.format, fmt, n);
@@ -153,8 +162,7 @@ test('listArchive: zip, tar, tar.gz list names and sizes; a program build is fla
   }
   const z = await D.listArchive(join(out, 'a.zip'));
   assert.ok(z.entries.some((e) => e.name === '../../evil.txt'), 'a hostile name is only listed, as text');
-  assert.equal(readdirSync(tmpdir()).length, before, 'no files were created by listing');
-  assert.equal(existsSync(join(tmpdir(), 'evil.txt')), false);
+  assert.deepEqual(tree(), before, 'no files were created by listing');
 });
 
 test('listArchive: an archive of plain files is not flagged; a damaged one says so; the list is capped', async () => {
@@ -170,7 +178,7 @@ test('listArchive: an archive of plain files is not flagged; a damaged one says 
 });
 
 test('list route: archives list, other files 404, unreadable is a visible 422, strangers get 404', async () => {
-  const { up, f } = await app(); const out = fixtures();
+  const { up, f } = await app(); const { out } = fixtures();
   const { readFileSync } = await import('node:fs');
   const a = await up({ filename: 'a.zip', project: 'B', title: 'zip' }, readFileSync(join(out, 'a.zip')));
   const l = await f.inject(`/api/v1/library/${a.item.id}/list`);
