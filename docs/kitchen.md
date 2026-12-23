@@ -39,7 +39,7 @@ existing `home` surface (admin + member, so Devon and Vida). Closed = 404
 | `kitchen_stores` | `id`, `name`, `chain` (`costco`/`kroger`/`walmart`/`amazon`/`aldi`/`target`/`other`), `channel` (`in_store`/`pickup`/`delivery`/`ship`/`same_day`), `location_ref`, `active`, `sort` |
 | `kitchen_products` | `id`, `item_id`, `chain`, `label` (our words, e.g. "Kirkland AP flour 2x10 lb"), `brand`, `pack_count`, `size_qty`, `size_unit`, `total_base` (g, ml or pieces); unique per chain + label |
 | `kitchen_product_prefs` | `item_id`, `store_id` → preferred `product_id` |
-| `kitchen_price_obs` | `id`, `item_id`, `product_id`, `store_id`, `price_cents`, `kind` (`paid`/`shelf`/`listed`/`estimate`), `source` (`manual`/`receipt`/`checkoff`/…), `unit_price_micro` (integer: millionths of a cent per g, ml or piece), `unit_dim`, `observed_at`, `receipt_line_id` (soft link to the receipts tables, no FK), `observed_by` |
+| `kitchen_price_obs` | `id`, `item_id`, `product_id`, `store_id`, `price_cents`, `kind` (`paid`/`shelf`/`listed`/`estimate`), `source` (`manual`/`receipt`/`checkoff`/…), `unit_price_micro` (integer: millionths of a cent per g, ml or piece), `unit_dim`, `observed_at`, `receipt_line_id` (soft link to the receipts tables, no FK), `observed_by`; the pack as it was (`size_qty`, `size_unit`, `pack_count`) and `qty` bought; `data_use`/`policy_ref` (see Price sources); not filled yet: `seller`, `seller_kind`, `channel`, `regular_price_cents`, `promo_terms`, `valid_until`, `order_line_id`, `idem_key` (unique) |
 | `kitchen_shopping_events` | per-row history: `shopping_id`, `at`, `actor` (a person, `casa` or `alexa`), `origin`, `kind` (`added`/`matched`/`assigned`/`checked`/`unchecked`/`edited`/`qty`/`merged`/`removed`/`product`), `detail` (JSON) |
 | `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since`, `done_at` (when both sides agreed it is ticked; housekeeping counts its grace period from here) |
 | `kitchen_api_usage` | per day, provider and endpoint: `calls`, `errors`, `input_tokens`, `output_tokens` |
@@ -283,6 +283,14 @@ resolve through names and aliases when they reach the list.
   listing someone copied), `estimate`. Prices older than 180 days do not place
   rows but still show in the item's history. casa never calls retailer APIs,
   scrapes or buys anything.
+- **Price sources**: `dataUse(source)` decides what a price may be used for;
+  a caller cannot. The household's own data (`receipt`, `checkoff`, `manual`,
+  `user_capture`) is `compare`. Everything else (`order_email`, any
+  `adapter:<name>`) is `display_only`: in the item's history with "shown only,
+  not compared", never in an offer, an estimate or a store total. A source
+  joins the comparison only when its terms have been read and it is added
+  there. A row with no `data_use` counts as display only. `adapter:kroger_api`
+  is refused outright; `no_store` marks a row that should not exist.
 - **Receipts** (`docs/receipts.md`; it owns `receipts`/`receipt_lines`) are
   wired in `server.ts` through two hooks on the catalogue:
   `catalog.receiptMatcher()` sets a line's product (same chain, label equal to

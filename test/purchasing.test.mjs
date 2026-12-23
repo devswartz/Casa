@@ -249,3 +249,62 @@ test('orders and documents: made on an old database, each thing recorded once', 
   assert.equal(db.prepare('SELECT (SELECT count(*) FROM purchase_order_lines) + (SELECT count(*) FROM order_events) AS n').get().n, 0);
   s.stop();
 });
+
+/* ------------------------------------------------ which prices are compared */
+
+test('old prices: own ones stay compared, an unknown source and a row without data_use never are; done once', () => {
+  const dir = oldDb();
+  let s = start(dir);
+  for (const c of ['size_qty', 'size_unit', 'pack_count', 'qty', 'seller', 'seller_kind', 'channel', 'regular_price_cents', 'promo_terms', 'valid_until', 'data_use', 'policy_ref', 'order_line_id', 'idem_key']) assert.ok(cols(s.db, 'kitchen_price_obs').includes(c), c);
+  assert.ok(hasIndex(s.db, 'kitchen_price_obs_idem'));
+  const rows = () => s.db.prepare('SELECT id, data_use, policy_ref, size_qty, size_unit, pack_count FROM kitchen_price_obs ORDER BY id').all().map((r) => Object.values(r));
+  const want = [
+    [1, 'compare', 'own-data', 128, 'fl oz', 2], [2, 'compare', 'own-data', 128, 'fl oz', 2],
+    [3, 'compare', 'own-data', null, null, null], [4, null, null, 128, 'fl oz', 2],
+  ];
+  assert.deepEqual(rows(), want);
+  // A later row nobody vouched for, and a later change of the product's size.
+  s.db.exec(`INSERT INTO kitchen_price_obs (id, product_id, item_id, store_id, price_cents, kind, source, observed_at) VALUES (9, 1, 1, 1, 1, 'shelf', 'manual', '2026-12-05');
+    UPDATE kitchen_products SET size_qty = 64 WHERE id = 1; UPDATE kitchen_price_obs SET unit_price_micro = price_cents, unit_dim = 'volume'`);
+  s.stop();
+  s = start(dir);
+  assert.deepEqual(rows(), [...want, [9, null, null, null, null, null]], 'a second start fills nothing in');
+  assert.deepEqual(s.cat.offers(1, true).map((o) => o.price_cents), [620, 610], 'neither the 100 nor the 1 cent row');
+  assert.deepEqual(s.cat.prices(1).map((p) => [p.id, p.not_compared]), [[9, 'shown only, not compared'], [4, 'shown only, not compared'], [3, null], [2, null], [1, null]]);
+  s.stop();
+});
+
+test('a new price: the source decides whether it is compared, the pack stays with it, Kroger is refused', () => {
+  const s = start(oldDb());
+  const base = { product_id: 1, store_id: 1, price_cents: 50, kind: 'listed', observed_at: '2026-12-20T00:00:00Z' };
+  const own = s.cat.addPrice({ ...base, kind: 'shelf', source: 'user_capture', price_cents: 700, qty: 2 }, 'devon');
+  assert.deepEqual([own.data_use, own.policy_ref, own.size_qty, own.size_unit, own.pack_count, own.qty], ['compare', 'own-data', 128, 'fl oz', 2, 2]);
+  for (const source of ['adapter:somewhere', 'order_email']) {
+    const p = s.cat.addPrice({ ...base, source, data_use: 'compare', policy_ref: 'own-data' }, 'devon');
+    assert.equal(p.data_use, 'display_only', 'a caller cannot say otherwise');
+  }
+  const before = s.cat.prices(1).length;
+  assert.throws(() => s.cat.addPrice({ ...base, source: 'adapter:kroger_api' }, 'devon'), /may not be kept/);
+  assert.equal(s.cat.prices(1).length, before);
+  assert.deepEqual(s.cat.offers(1, true).map((o) => o.price_cents), [700]);
+  s.db.prepare("UPDATE kitchen_price_obs SET data_use = 'no_store' WHERE id = 1").run();
+  assert.match(s.cat.prices(1).find((p) => p.id === 1).not_compared, /may not be kept/);
+  s.db.prepare("UPDATE kitchen_price_obs SET idem_key = 'k' WHERE id = 1").run();
+  assert.throws(() => s.db.prepare("UPDATE kitchen_price_obs SET idem_key = 'k' WHERE id = 2").run(), /UNIQUE/);
+  s.stop();
+});
+
+test('a confirmed receipt gives a comparable price with its quantity, and none for its refund', () => {
+  const s = start(oldDb());
+  for (const [i, sink] of [s.cat.receiptPriceSink(), undefined].entries()) {
+    const r = new Receipts({ dataDir: s.receipts.filesDir.replace(/\/[^/]+$/, ''), sink });
+    const id = add(r, draft({ chain: 'Costco', total_cents: 700 + i, lines: [
+      line({ raw: 'MILK', line_cents: 1300 + i, qty: 2, item_id: 1, product_id: 1 }), line({ raw: 'MILK BACK', kind: 'refund', line_cents: -600, item_id: 1, product_id: 1 })] }));
+    r.confirm(id, 'devon');
+    const ids = r.get(id).lines.map((l) => l.id);
+    const got = s.db.prepare(`SELECT qty, data_use, policy_ref FROM kitchen_price_obs WHERE source = 'receipt' AND receipt_line_id IN (${ids.join(',')})`).all().map((x) => ({ ...x }));
+    assert.deepEqual(got, [{ qty: 2, data_use: 'compare', policy_ref: 'own-data' }]);
+    r.close();
+  }
+  s.stop();
+});

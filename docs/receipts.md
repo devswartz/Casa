@@ -177,6 +177,9 @@ it skips that index, logs it, shows it above the receipts to people with
 Money, and makes the index once one is unlinked.
 
 ### Prices into the Kitchen
+Only `item` lines give a price (never a refund, discount or fee), with the
+line's quantity in `qty` and `data_use = 'compare'`.
+
 
 When a receipt is confirmed, each item line becomes a paid observation:
 

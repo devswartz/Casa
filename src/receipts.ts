@@ -303,11 +303,11 @@ export function kitchenPriceSink(db: Database.Database): PriceSink {
       const usable = obs.filter((o) => o.item_id != null || o.product_id != null);
       if (!usable.length) return { written: 0, skipped: obs.length ? 'No line is matched to a Kitchen item yet, so no price was recorded.' : null };
       try {
-        const ins = db.prepare(`INSERT INTO kitchen_price_obs (product_id, item_id, store_id, price_cents, kind, source, receipt_line_id, observed_at, observed_by)
-          VALUES (?, ?, ?, ?, 'paid', 'receipt', ?, ?, ?)`);
+        const ins = db.prepare(`INSERT INTO kitchen_price_obs (product_id, item_id, store_id, price_cents, kind, source, receipt_line_id, observed_at, observed_by, qty, data_use, policy_ref)
+          VALUES (?, ?, ?, ?, 'paid', 'receipt', ?, ?, ?, ?, 'compare', 'own-data')`);
         db.transaction(() => {
           this.forget(usable.map((o) => o.receipt_line_id));
-          for (const o of usable) ins.run(o.product_id, o.item_id, o.store_id, o.price_cents, o.receipt_line_id, o.observed_at, o.observed_by);
+          for (const o of usable) ins.run(o.product_id, o.item_id, o.store_id, o.price_cents, o.receipt_line_id, o.observed_at, o.observed_by, o.qty);
         })();
       } catch (e) {
         return { written: 0, skipped: `Could not record prices in the Kitchen price list: ${String((e as Error).message).slice(0, 200)}` };
