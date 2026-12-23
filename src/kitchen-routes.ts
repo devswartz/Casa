@@ -531,10 +531,14 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       claude_notice: cat.spend.notice('kitchen-normalize'),
     };
   };
-  /** Rows were added: stamp their origin, match them, place them; then Claude and Alexa (in the background). */
-  const added = (origin: string, user: string) => {
+  /**
+   * Rows were added: stamp their origin, match them, place them, and record
+   * what was added into rows already there; then Claude and Alexa (in the background).
+   */
+  const added = (origin: string, user: string, folds: ReturnType<Kitchen['addToShopping']>['folds'] = []) => {
     if (!deps.catalog) return;
     const unmatched = deps.catalog.afterAdd(origin, user);
+    for (const { id, ...detail } of folds) deps.catalog.event(id, user, origin, 'merged', detail);
     deps.after?.added(unmatched);
     deps.after?.changed();
   };
@@ -564,8 +568,8 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       if (!sid || !deps.catalog?.store(sid)) return reply.code(404).send({ error: 'That store is not on your list of stores any more.' });
       to = { store_id: sid };
     }
-    const r = kitchen.addToShopping(lines, p.user, null, to);
-    added(b.origin === 'api' ? 'api' : 'ui', p.user);
+    const { folds, ...r } = kitchen.addToShopping(lines, p.user, null, to);
+    added(b.origin === 'api' ? 'api' : 'ui', p.user, folds);
     log(p, 'POST /api/v1/kitchen/shopping', lines.map((l) => l.name).join(', ').slice(0, 300), r);
     return { ...listView(), ...r };
   }));
@@ -620,9 +624,10 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     const pick = req.body?.ingredients;
     if (!Array.isArray(pick) || !pick.length) return reply.code(400).send({ error: 'Choose which ingredients to add (reload the page if you were not asked).' });
     if (!pick.every((x: any) => Number.isInteger(x?.index) && x.index >= 0 && typeof x.raw === 'string')) return reply.code(400).send({ error: 'ingredients must be a list of {index, raw}' });
-    const r = id ? kitchen.addRecipeToShopping(id, servings, p.user, pick) : null;
-    if (!r) return notFound(reply);
-    added('recipe', p.user);
+    const res = id ? kitchen.addRecipeToShopping(id, servings, p.user, pick) : null;
+    if (!res) return notFound(reply);
+    const { folds, ...r } = res;
+    added('recipe', p.user, folds);
     log(p, 'POST /api/v1/kitchen/shopping/from-recipe', String(id), { servings, picked: pick.map((x: any) => x.raw).join(', ').slice(0, 300), ...r });
     return { ...listView(), ...r };
   }));
@@ -652,9 +657,9 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
   app.post('/api/v1/kitchen/plan/to-shopping', guard(async (req, reply, p) => {
     const w = req.body?.week;
     if (!isIsoDate(w)) return reply.code(400).send({ error: 'week must be YYYY-MM-DD' });
-    const r = kitchen.weekToShopping(w, p.user);
+    const { folds, ...r } = kitchen.weekToShopping(w, p.user);
     if (r.recipes === 0) return reply.code(409).send({ error: 'No recipes are planned that week (free-text meals have no ingredients).' });
-    added('plan', p.user);
+    added('plan', p.user, folds);
     log(p, 'POST /api/v1/kitchen/plan/to-shopping', mondayOf(w), r);
     return { ...listView(), ...r };
   }));

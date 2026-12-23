@@ -135,6 +135,44 @@ function art(r, cls = 'kc-art') {
     : `<span class="${cls} none" style="--h:${hue(r.title)}"><b>${letter}</b></span>`;
 }
 
+/** One word-end for plural and -ie/-y/-e endings: "perogies" and "pierogi" both end in i. */
+const spellKey = (s) => String(s || '').normalize('NFD').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  .map((w) => (w.length > 3 ? w.replace(/oes$/, 'o').replace(/([^s])s$/, '$1').replace(/(ie|y|e)$/, 'i') : w)).join('');
+
+function editDistance(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
+
+/**
+ * Is `b` only another spelling of `a` ("Perogies" / "pierogi", "yogurt" /
+ * "yoghurt")? Deliberately narrow, since showing too much is harmless and
+ * hiding a real alias is not: same first and last letter, one or two letters
+ * apart, never anything with a number in it.
+ */
+export function isSpellingVariant(a, b) {
+  if (/\d/.test(`${a}${b}`)) return false;
+  const x = spellKey(a); const y = spellKey(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const short = Math.min(x.length, y.length);
+  if (short < 5 || x[0] !== y[0] || x.at(-1) !== y.at(-1)) return false;
+  return editDistance(x, y) <= (short >= 7 ? 2 : 1);
+}
+
+/** A list row as shown: brackets, note and catalogue name that only respell the name are left out. */
+export function shownItem(i) {
+  const raw = String(i.name || '');
+  const name = raw.replace(/\s*\(([^()]*)\)/g, (all, inside, at) => (isSpellingVariant(raw.slice(0, at).replace(/\([^()]*\)/g, ''), inside) ? '' : all)).trim();
+  const extra = (s) => (s && !isSpellingVariant(name, s) ? s : null);
+  return { name, note: extra(i.note), itemName: extra(i.item_name) };
+}
+
 /** Open rows of one item (same catalogue item, or same name) on several store lists: one group each, in order. */
 export function groupOpen(open) {
     const mergeKey = (i) => (i.item_id ? `i${i.item_id}` : `n${String(i.name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`);
@@ -450,11 +488,12 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const from = i.sources?.length ? `<small>for ${i.sources.map((s) => esc(s.title)).join(', ')}</small>` : '';
     const old = i.price_age_days !== null && i.price_age_days !== undefined && i.price_age_days > 60 ? `price ${i.price_age_days} d old` : '';
     const priced = i.checked ? '' : [S.store ? '' : i.store_name, i.product_label, i.est_price ? `≈ ${i.est_price}` : '', i.unit_price, old].filter(Boolean).map(esc).join(' · ');
-    const named = i.item_name && nameKeyish(i.item_name) !== nameKeyish(i.name) ? ` <small>(${esc(i.item_name)})</small>` : '';
+    const shown = shownItem(i);
+    const named = shown.itemName ? ` <small>(${esc(shown.itemName)})</small>` : '';
     const edit = itemEditHtml(i, cats);
     return `<li class="kitem${i.checked ? ' done' : ''}">
-      <button type="button" class="kcheck" data-check="${i.id}" aria-pressed="${i.checked}" aria-label="${i.checked ? 'Put back' : 'Got it'}: ${esc(i.name)}">${i.checked ? svg('check') : ''}</button>
-      <button type="button" class="kitem-t" data-item="${i.id}"><span>${a ? `<b>${esc(a)}</b> ` : ''}${esc(i.name)}${named}${i.note ? ` <small>(${esc(i.note)})</small>` : ''}</span>${from}${priced ? `<small class="kprice">${priced}</small>` : ''}</button>
+      <button type="button" class="kcheck" data-check="${i.id}" aria-pressed="${i.checked}" aria-label="${i.checked ? 'Put back' : 'Got it'}: ${esc(shown.name)}">${i.checked ? svg('check') : ''}</button>
+      <button type="button" class="kitem-t" data-item="${i.id}"><span>${a ? `<b>${esc(a)}</b> ` : ''}${esc(shown.name)}${named}${shown.note ? ` <small>(${esc(shown.note)})</small>` : ''}</span>${from}${priced ? `<small class="kprice">${priced}</small>` : ''}</button>
       ${needsMatch(i) ? '<span class="ktag ask" title="Not matched to a catalogue item yet">check</span>' : ''}
     </li>${edit}`;
   }
@@ -478,12 +517,13 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const first = g[0];
     const a = amount(first.qty, null, first.unit);
     const same = g.every((o) => o.qty === first.qty && o.unit === first.unit);
+    const shown = shownItem(first);
     const chips = g.map((o) => {
       const where = esc(o.store_name || 'Anywhere');
       const q = !same && amount(o.qty, null, o.unit) ? ` <b>${esc(amount(o.qty, null, o.unit))}</b>` : '';
-      return `<span class="kmchip"><button type="button" class="kcheck" data-check="${o.id}" aria-pressed="false" aria-label="Got it at ${where}: ${esc(o.name)}"></button><button type="button" class="kmstore" data-item="${o.id}">${where}${q}</button></span>`;
+      return `<span class="kmchip"><button type="button" class="kcheck" data-check="${o.id}" aria-pressed="false" aria-label="Got it at ${where}: ${esc(shownItem(o).name)}"></button><button type="button" class="kmstore" data-item="${o.id}">${where}${q}</button></span>`;
     }).join('');
-    return `<li class="kitem kmerged"><div class="kmbody"><button type="button" class="kitem-t" data-item="${first.id}"><span>${same && a ? `<b>${esc(a)}</b> ` : ''}${esc(first.name)}${first.note ? ` <small>(${esc(first.note)})</small>` : ''}</span></button>
+    return `<li class="kitem kmerged"><div class="kmbody"><button type="button" class="kitem-t" data-item="${first.id}"><span>${same && a ? `<b>${esc(a)}</b> ` : ''}${esc(shown.name)}${shown.note ? ` <small>(${esc(shown.note)})</small>` : ''}</span></button>
       <div class="kmchips">${chips}</div></div>${g.some(needsMatch) ? '<span class="ktag ask" title="Not matched to a catalogue item yet">check</span>' : ''}</li>${g.map((o) => itemEditHtml(o, cats)).join('')}`;
   }
 

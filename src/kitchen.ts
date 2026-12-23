@@ -262,14 +262,14 @@ export function mergeQty(have: ListLine, add: ListLine): { qty: number | null; u
 export function mergeIntoList(existing: ListLine[], additions: ListLine[]): {
   updates: Map<number, { qty: number | null; unit: string | null }>;
   inserts: ListLine[];
-  merged: Array<{ name: string; into: number | 'new' }>;
+  merged: Array<{ line: ListLine; into: number | 'new' }>;
 } {
   const pool: Array<ListLine & { key: string; ref: number | { insert: number } }> = existing
     .filter((e) => !e.checked && typeof e.id === 'number')
     .map((e) => ({ ...e, key: nameKey(e.name), ref: e.id! }));
   const updates = new Map<number, { qty: number | null; unit: string | null }>();
   const inserts: ListLine[] = [];
-  const merged: Array<{ name: string; into: number | 'new' }> = [];
+  const merged: Array<{ line: ListLine; into: number | 'new' }> = [];
   for (const a of additions) {
     const key = nameKey(a.name);
     let done = false;
@@ -278,8 +278,8 @@ export function mergeIntoList(existing: ListLine[], additions: ListLine[]): {
       const r = mergeQty(p, a);
       if (!r) continue;
       p.qty = r.qty; p.unit = r.unit;
-      if (typeof p.ref === 'number') { updates.set(p.ref, r); merged.push({ name: a.name, into: p.ref }); }
-      else { inserts[p.ref.insert] = { ...inserts[p.ref.insert]!, qty: r.qty, unit: r.unit }; merged.push({ name: a.name, into: 'new' }); }
+      if (typeof p.ref === 'number') { updates.set(p.ref, r); merged.push({ line: a, into: p.ref }); }
+      else { inserts[p.ref.insert] = { ...inserts[p.ref.insert]!, qty: r.qty, unit: r.unit }; merged.push({ line: a, into: 'new' }); }
       done = true; break;
     }
     if (!done) {
@@ -818,6 +818,8 @@ export class Kitchen {
    * compatible unit (see mergeIntoList). Returns how many were merged vs new.
    * With `to.store_id` (a store's list chosen while adding; needs the
    * catalogue's columns) the lines merge only into that list and land on it.
+   * `folds` = each line added into a row that was already in the history, for
+   * the caller to record there (rows new here get their own 'added' event).
    */
   addToShopping(lines: Array<{ name: string; qty: number | null; unit: string | null; note?: string | null; category?: string | null }>, user: string, source: { recipe_id: number; title: string } | null = null, to: { store_id: number } | null = null) {
     return this.db.transaction(() => {
@@ -826,6 +828,11 @@ export class Kitchen {
       const plan = mergeIntoList(existing, lines);
       const now = new Date().toISOString();
       const up = this.db.prepare('UPDATE kitchen_shopping SET qty = ?, unit = ?, sources = ? WHERE id = ?');
+      const folds: Array<{ id: number; name: string; qty: number | null; unit: string | null; sources: Array<{ recipe_id: number; title: string }> }> = [];
+      for (const m of plan.merged) {
+        if (m.into === 'new' || !(all.find((e) => e.id === m.into) as any).origin) continue;
+        folds.push({ id: m.into, name: m.line.name, qty: m.line.qty, unit: m.line.unit, sources: source ? [source] : [] });
+      }
       for (const [id, r] of plan.updates) {
         const it = all.find((e) => e.id === id)!;
         const sources = source && !it.sources.some((s) => s.recipe_id === source.recipe_id) ? [...it.sources, source] : it.sources;
@@ -839,7 +846,7 @@ export class Kitchen {
         const cat = full?.category && (CATEGORIES as readonly string[]).includes(full.category) ? full.category : categoryFor(l.name);
         ins.run(l.name, l.qty, l.unit, full?.note ?? null, cat, user, now, JSON.stringify(source ? [source] : []));
       }
-      return { added: plan.inserts.length, merged: plan.updates.size };
+      return { added: plan.inserts.length, merged: plan.updates.size, folds };
     })();
   }
 
@@ -942,11 +949,12 @@ export class Kitchen {
   weekToShopping(monday: string, user: string) {
     const { entries } = this.week(monday);
     let added = 0; let merged = 0; let recipes = 0;
+    const folds: ReturnType<Kitchen['addToShopping']>['folds'] = [];
     for (const e of entries) {
       if (e.recipe_id === null) continue;
       const r = this.addRecipeToShopping(e.recipe_id, e.servings, user);
-      if (r) { added += r.added; merged += r.merged; recipes++; }
+      if (r) { added += r.added; merged += r.merged; folds.push(...r.folds); recipes++; }
     }
-    return { recipes, added, merged };
+    return { recipes, added, merged, folds };
   }
 }

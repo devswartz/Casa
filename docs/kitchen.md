@@ -313,6 +313,14 @@ releases it. A new price re-places that item's unpinned rows; deleting a
 store releases its rows. Per-store lists and totals are views of the one list
 (`GET /stores/:id/list`, `totals` in `GET /shopping`).
 
+- **Move to** (the store action on a row) also makes that store the item's
+  usual one, for ticked rows as well as open ones.
+- **Merges are in the history**: a typed, recipe or week add that folds into a
+  row already on the list records a `merged` event on that row.
+- **Spelling-only brackets** are hidden on the list ("Perogies (pierogi)" shows
+  "Perogies"); a real alias or clarification stays. Display only
+  (`shownItem` in `web/assets/kitchen-view.js`).
+
 ## A recipe's ingredients to the list (the picker)
 
 **Add to shopping list** on a recipe adds nothing by itself: it opens a bottom

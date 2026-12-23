@@ -570,3 +570,19 @@ test('web: All view shows an item on several store lists once (groupOpen), each 
   assert.match(kv, /S\.store \? open\.map\(\(i\) => \[i\]\) : groupOpen\(open\)/, 'a store tab never merges');
   assert.match(kv, /class="kcheck" data-check="\$\{o\.id\}"/, 'each store chip ticks its own entry');
 });
+
+test('web: a bracket that only respells the name is not shown; a real alias or clarification is', async () => {
+  const { isSpellingVariant, shownItem } = await import('../web/assets/kitchen-view.js');
+  for (const [a, b] of [['Perogies', 'pierogi'], ['pierogi', 'Perogies'], ['yogurt', 'yoghurt'], ['chili', 'chilli'], ['Doughnuts', 'doughnut'], ['all-purpose flour', 'all purpose flour'], ['eggs', 'egg'], ['tomatoes', 'tomato'], ['jalapeño', 'jalapeno']]) {
+    assert.equal(isSpellingVariant(a, b), true, `${a} / ${b}`);
+  }
+  for (const [a, b] of [['scallions', 'green onions'], ['coriander', 'cilantro'], ['ketchup', 'catsup'], ['milk', 'silk'], ['pasta', 'paste'], ['butter', 'unsalted'], ['butter', 'unsalted butter'], ['milk', '1 gal'], ['milk 2', 'milk 1'], ['rice', 'ice'], ['chickpeas', 'garbanzo'], ['sausage', 'pierogi'], ['flour', '']]) {
+    assert.equal(isSpellingVariant(a, b), false, `${a} / ${b}`);
+  }
+  assert.equal(shownItem({ name: 'Perogies (pierogi)' }).name, 'Perogies');
+  assert.equal(shownItem({ name: 'Scallions (green onions)' }).name, 'Scallions (green onions)');
+  assert.equal(shownItem({ name: 'Perogies (pierogi) (frozen)' }).name, 'Perogies (frozen)');
+  // The same words parsed into the note, or coming from the catalogue item.
+  assert.deepEqual(shownItem({ name: 'Perogies', note: 'pierogi', item_name: 'pierogi' }), { name: 'Perogies', note: null, itemName: null });
+  assert.deepEqual(shownItem({ name: 'Scallions', note: 'sliced', item_name: 'green onion' }), { name: 'Scallions', note: 'sliced', itemName: 'green onion' });
+});
