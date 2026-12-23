@@ -2911,7 +2911,8 @@ export class ClaudeHub {
     /** The agent starting it (route: `from: 'agent', as`): an agent's job, see SessionRow.spawned_by. */
     spawnedBy?: string;
   }): Promise<SessionRow> {
-    const conn = this.runners.get(o.runner);
+    // A socket that is closing but not yet 'close'd still has its hello: offline, as for send().
+    const conn = this.online(o.runner) ? this.runners.get(o.runner) : undefined;
     // A sleeping machine that can be woken: Devon's new chat is created now,
     // its first message HELD (claude_queue op 'start'), and the machine woken;
     // it starts at the runner's hello like any held message. Checked against

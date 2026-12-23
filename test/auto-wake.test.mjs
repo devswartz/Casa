@@ -192,6 +192,25 @@ test('AUTO WAKE: a new chat still needs the machine online with files, with no w
   assert.equal(r.json().error, 'runner_offline');
 });
 
+test('AUTO WAKE: a new chat while the runner socket is still closing counts as offline: held and woken, or refused', async () => {
+  // server-side close(): CLOSING at once, the 'close' event (which drops the connection) only later
+  const closing = (h) => { h.hub.runners.get('homepc').ws.close(); assert.equal(h.hub.online('homepc'), false); };
+  const chat = (h) => h.hub.start({ runner: 'homepc', project: 'home', text: 'x', owner: 'devon' });
+  const h = await setup();
+  const waker = await runner(h.url, 'ct105', { onReq: okWaker });
+  await runner(h.url, 'homepc');
+  closing(h);
+  const row = await chat(h);
+  assert.equal(row.status, 'starting');
+  assert.equal(h.store.queued('homepc').length, 1);
+  await until(() => waker.reqs('wake').length === 1);
+
+  const none = await setup({ wake: '' });
+  await runner(none.url, 'homepc');
+  closing(none);
+  await assert.rejects(chat(none), OfflineError);
+});
+
 test('AUTO WAKE: a held start that expires ends the chat as an error, visibly', async () => {
   const h = await setup();
   await runner(h.url, 'ct105', { onReq: okWaker });
