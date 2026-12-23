@@ -30,10 +30,11 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
-import { SpotifyError } from './spotify.js';
+import { sendFailure } from './music-fail.js';
+import { SpotifyError, whose } from './spotify.js';
 
 export interface BrowseSpotify {
-  status(user: string): { configured: boolean; linked: boolean; missing_scopes?: string[] };
+  status(user: string): { configured: boolean; linked: boolean; reason?: string | null; missing_scopes?: string[] };
   call(user: string, method: string, path: string, body?: unknown): Promise<any>;
 }
 
@@ -123,7 +124,7 @@ export class MusicBrowse {
   /** A SpotifyError becomes a part's reason; anything else is a real bug and throws. */
   private fail(e: unknown, need?: keyof typeof SCOPE_OF): Fail {
     if (!(e instanceof SpotifyError)) throw e;
-    if (need && e.status === 403 && /scope/i.test(e.message)) return { error: 'relink_needed', scope: SCOPE_OF[need], reason: `Re-link Spotify to enable ${WHAT[need]}: Spotify says this link lacks the permission.` };
+    if (need && (e.code === 'relink_needed' || (e.status === 403 && /scope/i.test(e.message)))) return { error: 'relink_needed', scope: SCOPE_OF[need], reason: `Re-link Spotify to enable ${WHAT[need]}: Spotify says this link lacks the permission.` };
     return { error: e.code, reason: e.message };
   }
   private async part<T>(user: string, need: keyof typeof SCOPE_OF | undefined, fn: () => Promise<{ items: T[]; total?: number; reason?: string | null }>): Promise<Part<T>> {
@@ -135,7 +136,7 @@ export class MusicBrowse {
   private need(user: string): void {
     const s = this.sp.status(user);
     if (!s.configured) throw new SpotifyError(503, 'not_configured', 'Spotify is not set up on this casa yet (docs/spotify.md).');
-    if (!s.linked) throw new SpotifyError(401, 'not_linked', 'Your Spotify is not linked yet. Link it in Music first.');
+    if (!s.linked) throw new SpotifyError(409, 'not_linked', s.reason && s.reason !== 'Your Spotify is not linked yet.' ? s.reason : 'Your Spotify is not linked yet. Link it in Music first.');
   }
 
   private playlistsPart(user: string): Promise<Part<Card>> {
@@ -377,7 +378,7 @@ export class MusicBrowse {
     try { await this.sp.call(user, 'POST', `/me/player/queue?${new URLSearchParams({ uri })}`); }
     catch (e) {
       // Spotify's "no active device" in room words: the queue lives with what plays.
-      if (e instanceof SpotifyError && (e.code === 'no_active_device' || e.code === 'spotify_not_found')) {
+      if (e instanceof SpotifyError && ['no_active_device', 'device_not_found', 'spotify_not_found'].includes(e.code)) {
         throw new BrowseError(409, 'nothing_playing', 'Nothing is playing in a room right now. Play something first, then add songs to the queue.');
       }
       throw e;
@@ -430,6 +431,8 @@ export async function forPipe(sp: BrowseSpotify, viewer: string, pipe: string, m
     if (e instanceof SpotifyError && (e.status === 403 || e.status === 404)) return { music: m, note: null }; // neither can read it: let Spotify try the playlist itself
     throw e;
   }
+  // The tapped song is further down than casa reads: play that song, never another one in its place.
+  if (m.offset_uri && at < 0) return { music: { uris: [m.offset_uri] }, note: `Playing only the song you picked: casa could not find it in the first ${uris.length} songs of this playlist, so the rest does not follow.` };
   const from = uris.slice(Math.max(0, at)).filter(Boolean);
   if (!from.length) throw new BrowseError(409, 'cannot_play', 'None of this playlist\'s songs can be played on the rooms (local files or podcasts only).');
   const send = from.slice(0, PIPE_CHUNK);
@@ -454,12 +457,10 @@ export function registerMusicBrowseRoutes(app: FastifyInstance, deps: {
     if (!p) return;
     if (req.params?.id !== undefined && !ID.test(String(req.params.id))) return bad(reply, 'Not a Spotify id.');
     try { return await fn(req, reply, p); }
-    catch (e) {
-      if (e instanceof SpotifyError || e instanceof BrowseError) return reply.code(e.status).send(e.toJSON());
-      if (typeof (e as any)?.status === 'number' && typeof (e as any)?.toJSON === 'function') return reply.code((e as any).status).send((e as any).toJSON()); // MusicError (no pipe)
-      throw e;
-    }
+    catch (e) { return sendFailure(audit, p, req, reply, e); }
   };
+  /** The speakers' account is not the viewer's: the reason names whose Spotify it is. */
+  const theirs = (via: string, viewer: string) => (e: unknown): never => { throw e instanceof SpotifyError ? new SpotifyError(e.status, e.code, whose(e.message, via, viewer)) : e; };
   app.get(`${P}/home`, route(async (_q, _r, p) => browse.home(p.user)));
   app.get(`${P}/library`, route(async (_q, _r, p) => browse.library(p.user)));
   app.get(`${P}/liked`, route(async (_q, _r, p) => browse.liked(p.user)));
@@ -475,12 +476,12 @@ export function registerMusicBrowseRoutes(app: FastifyInstance, deps: {
   app.get(`${P}/playlist/:id`, route(async (req, _r, p) => browse.playlist(p.user, String(req.params.id))));
   app.get(`${P}/artist/:id`, route(async (req, _r, p) => browse.artist(p.user, String(req.params.id))));
   // The queue is the speakers' queue: it lives with the pipe account, whoever looks or adds.
-  app.get(`${P}/queue`, route(async (_q, _r, p) => browse.queue(await pipe(p.user))));
+  app.get(`${P}/queue`, route(async (_q, _r, p) => { const via = await pipe(p.user); return browse.queue(via).catch(theirs(via, p.user)); }));
   app.post(`${P}/queue`, route(async (req, reply, p) => {
     const uri = req.body?.uri;
     if (typeof uri !== 'string' || !TRACK.test(uri)) return bad(reply, 'Not a Spotify song.');
     const via = await pipe(p.user);
-    await browse.enqueue(via, uri);
+    await browse.enqueue(via, uri).catch(theirs(via, p.user));
     audit.log({ user: p.user, role: p.role, device: p.device, source: 'ui', method: `POST ${P}/queue`, target: uri, params: via !== p.user ? { account: via } : undefined, decision: 'allow', reason: 'music' });
     return { ok: true };
   }));

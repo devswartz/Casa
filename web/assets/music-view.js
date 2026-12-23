@@ -20,9 +20,9 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so tests run them in Node.
  */
-import { esc } from './parts.js?v=128';
-import { svg } from './icons.js?v=128';
-import { createBrowse } from './music-browse.js?v=128';
+import { esc } from './parts.js?v=129';
+import { svg } from './icons.js?v=129';
+import { createBrowse } from './music-browse.js?v=129';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
@@ -96,7 +96,10 @@ export function volumeView(st, pend, now = Date.now()) {
   return { st: out, master: masterKept ? m.value : masterOf(out), settled };
 }
 
-const note = (text, bad = true) => `<p class="mu-note${bad ? ' bad' : ''}" role="${bad ? 'alert' : 'status'}">${esc(text)}</p>`;
+/** A line of plain words; `detail` (what was tried, which room, whose Spotify, who asked) small under it. */
+const note = (text, bad = true, detail = '') => `<p class="mu-note${bad ? ' bad' : ''}" role="${bad ? 'alert' : 'status'}">${esc(text)}${detail ? `<small class="mu-detail">${esc(detail)}</small>` : ''}</p>`;
+/** What the server says went wrong after a change was accepted (GET /state `problem`). */
+export const problemHtml = (st) => (st?.problem?.reason ? note(st.problem.reason, true, st.problem.detail) : '');
 const cover = (url, glyph = 'music_note', cls = '') => `<span class="mu-art${cls ? ` ${cls}` : ''}">${url ? `<img loading="lazy" decoding="async" alt="" src="${esc(url)}">` : svg(glyph)}</span>`;
 /** Shuffle and repeat are not in the shared glyph table: drawn here, same currentColor rules. */
 const GLYPH = {
@@ -157,8 +160,10 @@ export function nowHtml(st, pick = [], progress = null) {
   const n = st.now;
   if (!n) {
     const where = labelOf(st, [...pick]);
+    // The server gives another reason only when it could not see what plays: then "Nothing playing" would be a guess.
+    const blind = st.idle_reason && st.idle_reason !== 'Nothing playing. Pick music and rooms.' ? st.idle_reason : null;
     return `<div class="mu-card mu-now mu-idle">
-      <div class="mu-np">${cover(null, 'music_note', 'big')}<div><b>Nothing playing</b><span>${esc(st.idle_reason && st.idle_reason !== 'Nothing playing. Pick music and rooms.' ? st.idle_reason : 'Pick music and rooms.')}</span></div></div>
+      <div class="mu-np">${cover(null, 'music_note', 'big')}<div><b>${blind ? "Can't see what's playing" : 'Nothing playing'}</b><span>${esc(blind || 'Pick music and rooms.')}</span></div></div>
       ${change(where ? `Pick music for ${esc(where)}` : 'Pick music', 'mu-btn')}</div>`;
   }
   const dis = new Set(n.disallows || []);
@@ -328,14 +333,14 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
   const el = () => host();
   void go;
   /* Change music: the Spotify-style browse sheet (music-browse.js). */
-  const browse = createBrowse({ host: () => el(), call: (p, o) => call(p, o), state: () => S.st, target: () => targetOf(S.st, S.pick), took: (st) => { if (st?.rooms) take(st); paint(); }, labelOf });
+  const browse = createBrowse({ host: () => el(), call: (p, o) => call(p, o), state: () => S.st, target: () => targetOf(S.st, S.pick), took: (st) => { if (st?.rooms) take(st); paint(); }, tell: (text, detail) => say(text, true, detail), labelOf });
 
   async function call(path, opts = {}) {
     let r;
     try { r = await api(path, opts); } catch (e) { throw new Error(`Casa can't be reached (${e?.message || e}).`); }
     let data = null;
     try { data = await r.json(); } catch { /* not JSON */ }
-    if (!r.ok) { const err = new Error(reasonOf(data, r.status)); err.status = r.status; err.code = data?.error; err.data = data; throw err; }
+    if (!r.ok) { const err = new Error(reasonOf(data, r.status)); err.status = r.status; err.code = data?.error; err.detail = data?.detail || ''; err.data = data; throw err; }
     return data;
   }
   const send = (method, path, body) => call(path, { method, body: JSON.stringify(body ?? {}) });
@@ -367,7 +372,9 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     const focus = document.activeElement?.matches?.('[data-rvol],[data-master]') ? sliderSel(document.activeElement) : null;
     const linked = sp?.configured && sp?.linked;
     main.innerHTML = `<div class="dhd"><h2>Music</h2><button type="button" class="mu-btn ghost mu-refresh" data-refresh aria-label="Refresh">${svg('replay')}</button></div>
-      ${S.note ? note(S.note.text, S.note.bad) : ''}
+      ${S.note ? note(S.note.text, S.note.bad, S.note.detail) : ''}
+      ${S.err && S.st ? note(`What you see here may be old. ${S.err}`) : ''}
+      ${problemHtml(S.st)}
       ${S.err && !S.st ? `<div class="mu-card">${note(S.err)}</div>` : nowHtml(S.st, S.pick, progress())}
       ${S.st && (linked || S.st.rooms?.length) ? `<h3>Where</h3>${whereHtml(v.st, { pick: S.pick, busy: S.busy, edit: S.edit, master: v.master })}` : ''}
       ${linked ? `<div class="mu-foot">${accountHtml(sp)}${sp.missing_scopes?.length ? note('Parts of Change music need more Spotify permission: Unlink, then Link Spotify again.', false) : ''}</div>` : ''}`;
@@ -394,31 +401,34 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
   }
 
   function take(st) {
-    S.st = st; S.at = Date.now(); S.err = null;
+    S.st = st; S.at = Date.now(); S.err = null; S.took = (S.took || 0) + 1;
     if (st?.now) S.pick.clear();
   }
+  /** Read the state. An answer overtaken by a newer one (a change, another read) is dropped, not shown. */
   async function load(fresh = false) {
-    try { take(await call(`${M}/state${fresh ? '?fresh=1' : ''}`)); } catch (e) { S.err = e.message; if (!S.st) S.st = null; }
-    if (S.err && S.st) S.note = { text: S.err, bad: true };
+    const took = S.took;
+    try {
+      const st = await call(`${M}/state${fresh ? '?fresh=1' : ''}`);
+      if (S.took === took) take(st);
+    } catch (e) { if (S.took === took) S.err = e.message; }
     paint();
   }
 
-  const say = (text, bad = true) => { S.note = text ? { text, bad } : null; paint(); };
+  const say = (text, bad = true, detail = '') => { S.note = text ? { text, bad, detail } : null; paint(); };
   /** Run a change; the answer IS the new state. `ids` show as busy meanwhile. */
   async function act(fn, ids = [], slow = null) {
     S.note = slow ? { text: slow, bad: false } : null;
     ids.forEach((i) => S.busy.add(i));
     paint();
     try { const st = await fn(); if (st?.rooms) take(st); S.note = st?.note ? { text: st.note, bad: false } : null; }
-    catch (e) { S.note = { text: e.message, bad: true }; }
+    catch (e) { S.note = { text: e.message, bad: true, detail: e.detail }; }
     finally { ids.forEach((i) => S.busy.delete(i)); }
     paint();
     if (S.sheet) paintSheet();
     // Spotify reports a skip or a move a moment late: look again once it has caught up.
     clearTimeout(S.again);
     S.again = setTimeout(async () => {
-      if (!S.on || S.busy.size || volBusy()) return;
-      try { take(await call(`${M}/state?fresh=1`)); paint(); } catch { /* the poll says what is wrong */ }
+      if (S.on && !S.busy.size && !volBusy()) await load(true);
     }, T.again);
   }
 
@@ -470,10 +480,10 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     const d = t.dataset;
     if (d.close !== undefined) return closeSheet();
     if (t.hasAttribute('data-refresh')) return void load(true);
-    if (t.hasAttribute('data-link')) return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message));
+    if (t.hasAttribute('data-link')) return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message, true, e.detail));
     if (t.hasAttribute('data-unlink')) {
       if (!ask('Unlink your Spotify from Casa? You can link it again any time.')) return;
-      return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.lists = {}; load(true); }, (e) => say(e.message));
+      return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.lists = {}; load(true); }, (e) => say(e.message, true, e.detail));
     }
     if (t.hasAttribute('data-change')) return browse.open();
     if (d.player) return void act(() => send('PUT', `${M}/player/${d.player}`), [], d.player === 'resume' && !S.st?.now?.rooms?.length ? 'Starting…' : null);
@@ -584,10 +594,9 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
       if (c.timer) { clearTimeout(c.timer); c.timer = null; }
       pend.delete(key);
       if (key === '*') for (const k of [...pend.keys()]) if (!ctlOf(k).drag && !ctlOf(k).live) pend.delete(k);
-      S.note = { text: e.message, bad: true };
-      // Back to what the speakers really say.
-      call(`${M}/state`).then((st) => { take(st); paint(); }, () => paint());
+      S.note = { text: e.message, bad: true, detail: e.detail };
       paint();
+      void load(); // back to what the speakers really say
     });
   }
 
@@ -658,8 +667,8 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
         if (S.seeking && Date.now() - S.drag > T.stuck) { S.seeking = false; if (S.dirty) paint(); }
         if (!S.on || document.hidden || S.busy.size || dragging() || Date.now() - S.drag < 2000) return;
         // A poll answer may be older than a level just set: the pending values (volumeView) outrank it.
-        try { take(await call(`${M}/state`)); if (S.note?.bad === false) S.note = null; } catch (e) { S.note = { text: e.message, bad: true }; }
-        paint();
+        if (S.note?.bad === false) S.note = null;
+        await load();
       }, T.poll);
       ticker = setInterval(tick, 1000);
     },

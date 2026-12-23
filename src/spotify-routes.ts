@@ -13,6 +13,7 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
+import { sendFailure } from './music-fail.js';
 import { CALLBACK_PATH, GROUP_NOTE, Spotify, SpotifyError } from './spotify.js';
 
 export { CALLBACK_PATH as SPOTIFY_CALLBACK_PATH };
@@ -46,15 +47,12 @@ export function registerSpotifyRoutes(app: FastifyInstance, deps: SpotifyRouteDe
   });
   const bad = (reply: FastifyReply, reason: string) => reply.code(400).send({ error: 'bad_request', service: 'casa', reason });
 
-  /** Gate, then run; a SpotifyError becomes its status and plain reason. */
+  /** Gate, then run; a failure becomes its status and plain reason (music-fail.ts). */
   const route = (fn: (req: any, reply: FastifyReply, p: Principal) => Promise<unknown>) => async (req: any, reply: FastifyReply) => {
     const p = gate(req, reply);
     if (!p) return;
     try { return await fn(req, reply, p); }
-    catch (e) {
-      if (e instanceof SpotifyError) return reply.code(e.status).send(e.toJSON());
-      throw e;
-    }
+    catch (e) { return sendFailure(audit, p, req, reply, e); }
   };
   const deviceOf = (v: unknown): string | undefined | false => (v === undefined || v === null || v === '' ? undefined : typeof v === 'string' && DEVICE.test(v) ? v : false);
 
@@ -164,8 +162,8 @@ export function registerSpotifyRoutes(app: FastifyInstance, deps: SpotifyRouteDe
   }
 
   app.put(`${P}/volume`, route(async (req, reply, p) => {
-    const n = Number(req.body?.percent);
-    if (!Number.isFinite(n) || n < 0 || n > 100) return bad(reply, 'Volume is 0 to 100.');
+    const n = Number(req.body?.percent ?? NaN);
+    if (req.body?.percent === '' || !Number.isFinite(n) || n < 0 || n > 100) return bad(reply, 'Volume is 0 to 100.');
     const id = deviceOf(req.body?.device_id);
     if (id === false) return bad(reply, 'Not a Spotify device id.');
     await spotify.volume(p.user, n, id);

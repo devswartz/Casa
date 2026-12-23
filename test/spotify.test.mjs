@@ -160,7 +160,7 @@ test('per person: Devon linked does not link Vida; she gets her own link and her
   const v = await a.call('GET', `${SP}/status`, undefined, 'vida');
   assert.equal(v.body.linked, false);
   const d = await a.call('GET', `${SP}/devices`, undefined, 'vida');
-  assert.equal(d.status, 401);
+  assert.equal(d.status, 409);
   assert.equal(d.body.error, 'not_linked');
   assert.match(d.body.reason, /not linked/);
   assert.ok(!a.fake.calls.some((c) => c.path === '/v1/me/player/devices'), 'never used Devon\'s token for Vida');
@@ -354,7 +354,7 @@ test('a revoked link (invalid_grant on refresh) is dropped and says "link again"
   await link(a);
   a.clock.t += 2 * 3600_000;
   const r = await a.call('GET', `${SP}/now`);
-  assert.equal(r.status, 401);
+  assert.equal(r.status, 409);
   assert.equal(r.body.error, 'not_linked');
   assert.match(r.body.reason, /Link Spotify again/);
   assert.equal((await a.call('GET', `${SP}/status`)).body.linked, false);
@@ -562,4 +562,109 @@ test('unknown product: no non-Premium claim, commands are attempted, /me re-aske
   assert.equal(a.store.get('devon').product, 'premium');
   // The card shows nothing alarming for unknown.
   assert.doesNotMatch(accountHtml({ configured: true, linked: true, account: { display_name: 'Devon', premium: null }, reason: null }), /not Premium/);
+});
+
+/* ---------------------------------------------------------- failures: links, limits, races */
+
+const isRefresh = (init) => new URLSearchParams(init.body).get('grant_type') === 'refresh_token';
+
+test('429: Spotify is left alone until Retry-After has passed; a used-up quota says so', async () => {
+  let n = 0, reason;
+  const a = await app({ routes: { 'GET /me/playlists': () => (n++, [429, { error: { status: 429, reason } }, { 'retry-after': '30' }]), 'GET /me/player/devices': () => [200, { devices: [ECHO] }] } });
+  await link(a);
+  assert.match((await a.call('GET', `${SP}/playlists`)).body.reason, /30 s/);
+  a.clock.t += 10_000;
+  const r = await a.call('GET', `${SP}/devices`);
+  assert.equal(r.status, 429);
+  assert.match(r.body.reason, /20 s/, 'the limit is per app: other requests wait too');
+  assert.equal(n, 1);
+  a.clock.t += 21_000;
+  assert.equal((await a.call('GET', `${SP}/devices`)).status, 200);
+  reason = 'QUOTA_EXCEEDED';
+  assert.equal((await a.call('GET', `${SP}/playlists`)).body.error, 'quota_exceeded');
+});
+
+test('a refresh that fails for another reason keeps the link', async () => {
+  let down = true;
+  const a = await app({ routes: {
+    'POST /api/token': ({ init }) => (isRefresh(init) && down ? [503, { error: 'temporarily_unavailable' }] : tokenOk()()),
+    'GET /me/player/devices': () => [200, { devices: [ECHO] }],
+  } });
+  await link(a);
+  a.clock.t += 2 * 3600_000;
+  assert.equal((await a.call('GET', `${SP}/devices`)).status, 502);
+  assert.equal((await a.call('GET', `${SP}/status`)).body.linked, true);
+  down = false;
+  assert.equal((await a.call('GET', `${SP}/devices`)).status, 200);
+});
+
+test('a link Spotify ended keeps its reason, holds no tokens, and is not counted as linked', async () => {
+  const a = await app({ routes: { 'POST /api/token': ({ init }) => (isRefresh(init) ? [400, { error: 'invalid_grant', error_description: 'Refresh token expired' }] : tokenOk()()) } });
+  await link(a);
+  a.clock.t += 2 * 3600_000;
+  await a.call('GET', `${SP}/now`);
+  const st = (await a.call('GET', `${SP}/status`)).body;
+  assert.deepEqual([st.linked, st.link_ended], [false, true]);
+  assert.match(st.reason, /stopped working.*older than 6 months.*Link Spotify again/);
+  assert.deepEqual(a.store.users(), []);
+  assert.doesNotMatch(readFileSync(join(a.dir, 'spotify', 'tokens.json'), 'utf8'), /AT1|RT1/);
+  await link(a);
+  assert.equal((await a.call('GET', `${SP}/status`)).body.linked, true);
+});
+
+test('unlinking while a refresh is under way: the late answer does not link the person again', async () => {
+  let free; const held = new Promise((r) => { free = r; });
+  const a = await app({ routes: { 'POST /api/token': async ({ init }) => { if (isRefresh(init)) await held; return tokenOk()(); }, 'GET /me/player/devices': () => [200, { devices: [ECHO] }] } });
+  await link(a);
+  a.clock.t += 2 * 3600_000;
+  const job = a.call('GET', `${SP}/devices`);
+  await new Promise((r) => setTimeout(r, 20));
+  await a.call('DELETE', `${SP}/link`);
+  free();
+  assert.notEqual((await job).status, 200);
+  assert.equal(a.store.get('devon'), null);
+});
+
+test('the same Spotify account cannot be linked for both people', async () => {
+  const a = await app();
+  await link(a, 'devon');
+  const r = await a.call('POST', `${SP}/link`, {}, 'vida');
+  const cb = await a.call('GET', `${SPOTIFY_CALLBACK_PATH}?code=C&state=${encodeURIComponent(new URL(r.body.url).searchParams.get('state'))}`);
+  assert.notEqual(cb.status, 200);
+  assert.match(cb.body, /already linked for Devon/);
+  assert.equal(a.store.get('vida'), null);
+  assert.ok(a.store.get('devon'));
+});
+
+test('no answer to the browser is a 401: the app would read it as signed out of casa', async () => {
+  const a = await app({ routes: { 'GET /me/playlists': () => [401, { error: { status: 401, message: 'Invalid access token' } }] } });
+  await link(a);
+  const r = await a.call('GET', `${SP}/playlists`);
+  assert.equal(r.status, 409);
+  assert.match(r.body.reason, /Link Spotify again/);
+  for (const s of [400, 401, 403, 404, 429, 500]) assert.notEqual(explain(s, null, null).status, 401);
+});
+
+test('explain: a missing permission, a sleeping speaker and missing music are three different things', () => {
+  assert.equal(explain(403, { error: { message: 'Insufficient client scope' } }, null).code, 'relink_needed');
+  assert.equal(explain(404, { error: { message: 'Device not found' } }, null).code, 'device_not_found');
+  assert.equal(explain(404, { error: { message: 'Resource not found' } }, null).code, 'spotify_not_found');
+});
+
+test('an account that became Premium after linking is noticed when it plays', async () => {
+  let product = 'free';
+  const a = await app({ routes: { 'GET /me': () => meOk(product)(), 'PUT /me/player/play': () => [204, null] } });
+  await link(a);
+  assert.equal((await a.call('PUT', `${SP}/play`, {})).body.error, 'premium_required');
+  product = 'premium';
+  a.clock.t += 61 * 60_000;
+  assert.equal((await a.call('PUT', `${SP}/play`, {})).status, 200);
+});
+
+test('an unreadable answer is an error, not "nothing"', async () => {
+  const a = await app({ routes: { 'GET /me/player/devices': () => [200, { oops: 1 }] } });
+  await link(a);
+  const r = await a.call('GET', `${SP}/devices`);
+  assert.equal(r.status, 502);
+  assert.equal(r.body.devices, undefined);
 });

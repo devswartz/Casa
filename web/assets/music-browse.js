@@ -26,8 +26,8 @@
  *
  * The *Html helpers and playBody() are pure (no DOM, no fetch): tests run them in Node.
  */
-import { esc } from './parts.js?v=128';
-import { svg } from './icons.js?v=128';
+import { esc } from './parts.js?v=129';
+import { svg } from './icons.js?v=129';
 
 const B = '/api/v1/music/browse';
 export const TABS = [['home', 'Home'], ['search', 'Search'], ['library', 'Your Library']];
@@ -364,9 +364,10 @@ const safeStore = (st) => ({
 /**
  * deps: host() → the Music view element; call(path, opts) → JSON or throws
  * Error(reason); state() → GET /music/state; target() → room ids to start
- * with; took(state) → give the page the new state; labelOf(st, ids).
+ * with; took(state) → give the page the new state;
+ * tell(reason, detail) → the page shows a failure that came after the sheet was closed; labelOf(st, ids).
  */
-export function createBrowse({ host, call, state, target, took, labelOf, store = globalThis.localStorage }) {
+export function createBrowse({ host, call, state, target, took, tell, labelOf, store = globalThis.localStorage }) {
   const S = { open: false, tab: 'home', stack: [], cache: new Map(), q: '', type: '', res: null, busy: false, lib: 'playlists', rooms: new Set(), roomsOpen: false, menu: null, toast: null, seq: 0, me: undefined, recent: [] };
   let timer = null, toastTimer = null, wired = null;
   const keep = safeStore(store);
@@ -462,7 +463,7 @@ export function createBrowse({ host, call, state, target, took, labelOf, store =
     if (clear) clear.hidden = !S.q;
     $('[data-bqueue]').classList.toggle('on', v.view === 'queue');
     $('.mb-wherebar').innerHTML = roomsHtml(st, S.rooms, S.roomsOpen, labelOf(st, [...S.rooms]));
-    $('.mb-toastbox').innerHTML = S.toast ? `<p class="mb-toast${S.toast.bad ? ' bad' : ''}" role="${S.toast.bad ? 'alert' : 'status'}">${esc(S.toast.text)}</p>` : '';
+    $('.mb-toastbox').innerHTML = S.toast ? `<p class="mb-toast${S.toast.bad ? ' bad' : ''}" role="${S.toast.bad ? 'alert' : 'status'}">${esc(S.toast.text)}${S.toast.detail ? `<small class="mu-detail">${esc(S.toast.detail)}</small>` : ''}</p>` : '';
     const body = $('.mb-body');
     // Same page repainted: keep its scroll. Another page: its saved place (Back) or the top.
     const same = S.shown === v;
@@ -514,8 +515,9 @@ export function createBrowse({ host, call, state, target, took, labelOf, store =
     go('search');
   }
 
-  function say(text, bad = false, ms = 2600) {
-    S.toast = text ? { text, bad } : null;
+  function say(text, bad = false, ms = 2600, detail = '') {
+    if (!S.open) { if (bad) tell?.(text, detail); return; }
+    S.toast = text ? { text, bad, detail } : null;
     clearTimeout(toastTimer);
     if (text && !bad) toastTimer = setTimeout(() => { S.toast = null; if (S.open) paint(); }, ms);
     paint();
@@ -531,13 +533,15 @@ export function createBrowse({ host, call, state, target, took, labelOf, store =
     try {
       let st = await call('/api/v1/music/play', { method: 'PUT', body: JSON.stringify({ ...body, rooms }) });
       took(st);
+      S.roomsOpen = false;
       if (shuffle || state()?.now?.shuffle) {
-        st = await call('/api/v1/music/player/shuffle', { method: 'PUT', body: JSON.stringify({ on: shuffle }) });
+        const { note } = st || {};
+        try { st = { ...await call('/api/v1/music/player/shuffle', { method: 'PUT', body: JSON.stringify({ on: shuffle }) }), note }; }
+        catch (e) { return say(`Playing in ${where}, but shuffle did not turn ${shuffle ? 'on' : 'off'}: ${e.message}`, true, 0, e.detail); }
         took(st);
       }
-      S.roomsOpen = false;
       say(st?.note ? `Playing in ${where}. ${st.note}` : `Playing in ${where}`, false, st?.note ? 6000 : 2600);
-    } catch (e) { say(e.message, true); }
+    } catch (e) { say(e.message, true, 0, e.detail); }
   }
 
   async function enqueue(t) {
@@ -546,7 +550,7 @@ export function createBrowse({ host, call, state, target, took, labelOf, store =
       await call(`${B}/queue`, { method: 'POST', body: JSON.stringify({ uri: t.uri }) });
       S.cache.delete('queue:');
       say(`Added to queue: ${t.name}`);
-    } catch (e) { say(e.message, true); }
+    } catch (e) { say(e.message, true, 0, e.detail); }
   }
 
   async function search() {
@@ -581,12 +585,12 @@ export function createBrowse({ host, call, state, target, took, labelOf, store =
     if (d.brooms !== undefined) { S.roomsOpen = !S.roomsOpen; return paint(); }
     if (d.broom) { if (S.rooms.has(d.broom)) S.rooms.delete(d.broom); else S.rooms.add(d.broom); if (S.toast?.bad) S.toast = null; return paint(); }
     if (d.bfloor) { const c = state()?.chips?.find((x) => x.id === d.bfloor); if (c) S.rooms = new Set(c.rooms); if (S.toast?.bad) S.toast = null; return paint(); }
-    if (d.brelink !== undefined) return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message, true));
+    if (d.brelink !== undefined) return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message, true, 0, e.detail));
     if (d.bgo !== undefined) { const [kind, id] = d.bgo.split(':'); return go(kind, id); }
     if (d.blib) { S.lib = d.blib; return paint(); }
     if (d.btype !== undefined) { S.type = d.btype; S.res = null; return void search(); }
     if (d.bclear !== undefined) { clearSearch(); if (v.view !== 'search') toSearch(); else paint(); return box()?.querySelector('#mb-q')?.focus(); }
-    if (d.bpp) return void call(`/api/v1/music/player/${d.bpp}`, { method: 'PUT', body: '{}' }).then((st) => { took(st); paint(); }, (e) => say(e.message, true));
+    if (d.bpp) return void call(`/api/v1/music/player/${d.bpp}`, { method: 'PUT', body: '{}' }).then((st) => { took(st); paint(); }, (e) => say(e.message, true, 0, e.detail));
     const data = dataOf(v);
     if (d.ball) return void play(playBody(v.view, data, null, { shuffle: d.ball === 'shuffle' }), d.ball === 'shuffle');
     if (d.bplay !== undefined) return void play(playBody(v.view, data, Number(d.bplay)));
