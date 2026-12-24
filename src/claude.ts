@@ -46,7 +46,7 @@ import type { Push } from './push.js';
 import { claudePushAllowed, type ClaudePushKind } from './claude-push-policy.js';
 import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
-import { UsageService, UsageStore } from './usage.js';
+import { UsageService, UsageStore, type SessionMarks } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
 import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
@@ -584,6 +584,15 @@ export class ClaudeStore {
   latestOf(sid: string, kind: string): EventRow | null {
     const r = this.db.prepare('SELECT seq, ts, body FROM claude_events WHERE session_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1').get(sid, kind) as { seq: number; ts: number; body: string } | undefined;
     return r ? { seq: r.seq, ts: r.ts, e: JSON.parse(r.body) } : null;
+  }
+
+  /** For the usage meter (src/usage.ts contextNow): every compaction, and when the last message was sent. */
+  usageMarks(sid: string): SessionMarks {
+    const notes = this.db.prepare(`SELECT ts, body FROM claude_events WHERE session_id = ? AND kind = 'note' AND body LIKE '%"compact":{%' ORDER BY seq`).all(sid) as { ts: number; body: string }[];
+    const compactions = notes.map((r) => ({ ts: r.ts, c: JSON.parse(r.body).compact })).filter((r) => r.c && typeof r.c === 'object')
+      .map((r) => ({ ts: r.ts, post: Number.isFinite(r.c.post) ? r.c.post as number : null }));
+    const sent = this.db.prepare(`SELECT ts FROM claude_events WHERE session_id = ? AND kind = 'user' AND body NOT LIKE '%"command":true%' ORDER BY seq DESC LIMIT 1`).get(sid) as { ts: number } | undefined;
+    return { compactions, sent_ts: sent?.ts ?? null };
   }
 
   addPending(sid: string, rid: string, body: unknown, ts: number): void {
@@ -1307,6 +1316,7 @@ export class ClaudeHub {
       casaIds: () => new Set([...store.ids(), ...deletedIds(store.db)]),
       runners: () => this.runnerList().map((r) => ({ id: r.id, accounts: r.accounts.map((a) => a.name), machine: r.machine, online: r.online })),
       snaps: (account, since) => store.rateLimitSnaps(account, since),
+      marks: (sid) => store.usageMarks(sid),
     });
     this.handoff = new Handoffs(this, deps.handoff ?? {});
     this.queueTimer = setInterval(() => this.tickQueue(), deps.queueTickMs ?? QUEUE_TICK_MS);
@@ -1377,7 +1387,7 @@ export class ClaudeHub {
   }
 
   /** Live meters to every phone looking at one of these sessions. */
-  private pushMeters(sids: Set<string>): void {
+  pushMeters(sids: Set<string>): void {
     for (const p of this.phones) {
       if (!p.focus || !sids.has(p.focus) || p.ws.readyState !== 1) continue;
       try { p.ws.send(JSON.stringify({ type: 'meter', sid: p.focus, meter: this.use.meter(p.focus) })); } catch { /* next frame */ }
@@ -3429,18 +3439,27 @@ export class ClaudeHub {
    * documents. The compaction runs inside Devon's own session, on his
    * subscription, because he tapped it — the only model call this feature
    * makes, besides Fresh start.
+   *
+   * Single-flight: the runner sends nothing while one is queued or running,
+   * or when nothing was said since the last one, and says so (`skipped`).
+   * Returns that reason, or null when it was sent; only then is it in the log.
    */
-  async compact(row: SessionRow, by: string): Promise<void> {
+  async compact(row: SessionRow, by: string): Promise<string | null> {
     const why = this.controllable(row);
     if (why) throw row.status === 'fault' || row.parent_id ? new Error(why) : this.readOnly(row) ? new ReadOnlyError(why) : new OfflineError(row.runner);
-    this.ingest(row, null, Date.now(), { k: 'user', text: '/compact', by, command: true });
+    const logged = () => this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'user', text: '/compact', by, command: true });
+    let r: { skipped?: string } | null;
     try {
       const team = this.teamArg(row);
-      await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, from: 'casa', ...(team ? { team } : {}) });
+      r = await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, from: 'casa', ...(team ? { team } : {}) });
     } catch (err) {
+      logged();
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Compact not delivered: ${(err as Error).message}` });
       throw err;
     }
+    if (r?.skipped) return String(r.skipped);
+    logged();
+    return null;
   }
 
   /**

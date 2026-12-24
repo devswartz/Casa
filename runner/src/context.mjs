@@ -23,7 +23,8 @@
  *   CASA_MANAGER_NUDGE_AT      a manager is told at         default 150000 (0 = never)
  *   CASA_MANAGER_NUDGE_EVERY   and again per this growth    default 50000
  *   CASA_MANAGER_IDLE_COMPACT_AT   a manager idle with this    default 80000 (0 = never)
- *                                  much context is compacted
+ *                                  much CONVERSATION (context minus the
+ *                                  fixed base, conversationOf) is compacted
  *   CASA_MANAGER_IDLE_COMPACT_MIN  after this many idle min    default 50 (under the 1 h cache life)
  *   CASA_MANAGER_ROTATE_HOURS      a manager this old is told  default 48 (0 = never)
  *                                  to rotate_self at its next phase end
@@ -139,16 +140,50 @@ export const NUDGE_MARK = 'Your context is ';
 export const nudgeText = (ctx, cfg) =>
   `${NUDGE_MARK}${kTok(ctx)} tokens (over ${kTok(cfg.nudgeAt)}): compact_self now, or rotate_self (Hand off) at the next phase end. Every turn re-reads all of it.`;
 
+/*
+ * How big the CONVERSATION is. A response's prompt size (`ctx`) also counts
+ * what every request carries (system prompt, tool schemas, CLAUDE.md: ~110K for
+ * a manager), which no compaction removes; `post_tokens` counts only the
+ * conversation. Comparing `ctx` with a threshold therefore finds a freshly
+ * compacted manager "too big" again, for ever. So a node keeps
+ *   ctxPost  the conversation's size when it was last known exactly (0 for a new
+ *            session, `post_tokens` after a compaction) until the next response;
+ *   ctxBase  that response's prompt size minus ctxPost: the fixed part.
+ * Both are kept in the team state, so a resumed session knows them. A session
+ * whose base was never seen (older state) counts its whole context, until its
+ * next compaction.
+ */
+
+/** A main-thread response with a prompt of `ctx` tokens. A synthetic one (no usage) says nothing. */
+export function noteResponse(n, ctx) {
+  if (!(ctx > 0)) return;
+  if (n.ctxPost != null) { n.ctxBase = Math.max(0, ctx - n.ctxPost); n.ctxPost = null; }
+  n.ctx = ctx;
+}
+
+/** A compaction left a conversation of `post` tokens. */
+export function noteCompaction(n, post) {
+  n.ctxPost = Number.isFinite(post) ? post : 0;
+  if (Number.isFinite(post)) n.ctx = post;
+}
+
+/** Tokens a compaction could still shrink, or null when nothing is known. */
+export function conversationOf(n) {
+  if (n.ctxPost != null) return n.ctxPost;
+  return Number.isFinite(n.ctx) ? Math.max(0, n.ctx - (n.ctxBase ?? 0)) : null;
+}
+
 /**
  * Idle compaction (docs/ops/token-economy.md "Manager idle"): a manager whose
- * turn ended with at least `idleCompactAt` tokens of context is kept open past
+ * turn ended with at least `idleCompactAt` tokens of conversation (`size`,
+ * conversationOf: not the fixed base) is kept open past
  * the ordinary idle close and, still idle after `idleCompactMin` minutes (the
  * prompt cache lives 1 h), is sent /compact, so the next message after a long
  * gap rewrites a summary instead of the whole conversation. Returns the delay
  * in ms, or null (leave the session to the ordinary idle close).
  */
-export function idleCompactMs(ctx, cfg) {
-  if (!cfg.idleCompactAt || !cfg.idleCompactMin || !Number.isFinite(ctx) || ctx < cfg.idleCompactAt) return null;
+export function idleCompactMs(size, cfg) {
+  if (!cfg.idleCompactAt || !cfg.idleCompactMin || !Number.isFinite(size) || size < cfg.idleCompactAt) return null;
   return cfg.idleCompactMin * 60_000;
 }
 

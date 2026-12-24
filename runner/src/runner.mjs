@@ -1296,7 +1296,7 @@ export class Runner {
         if (this.sessions.has(a.sid)) throw new Error('session already running');
         const t = this.teamArg(a);
         if (t && a.bare) throw new Error('a bare session cannot be a manager');
-        if (t) await this.team.addManager({ sid: a.sid, project: p.name, cwd: p.path, ...t });
+        if (t) await this.team.addManager({ sid: a.sid, project: p.name, cwd: p.path, fresh: true, ...t });
         if (a.bare) this.bare.add(a.sid);
         // Picked by availability: stale or unchecked accounts are probed first (bounded wait).
         await this.freshenForPick();
@@ -1316,7 +1316,7 @@ export class Runner {
         this.resumer.clear(a.sid, fromDevon(a) ? 'Devon wrote to it' : 'casa sent it a message', fromDevon(a) ? 'devon' : 'casa');
         const t = this.teamArg(a);
         let s = this.reusable(a.sid);
-        const resumed = !s;
+        let resumed = !s;
         // Mid-turn, the model only sees this at its next tool result.
         const busy = !!s && !s.closed && ['running', 'starting', 'waiting'].includes(s.status);
         if (!s) {
@@ -1331,8 +1331,21 @@ export class Runner {
             const p = named ?? this.c.projects.find((x) => withinProjects(a.cwd, [x]));
             await this.team.addManager({ sid: a.sid, project: p?.name ?? a.project ?? '', cwd: a.cwd, path: named?.path ?? null, ...t });
           }
-          s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: t ? MANAGER_MODE : MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true, extras: this.bare.has(a.sid) || a.bare ? WRITER_EXTRAS : undefined });
+          // Another send may have resumed it during the awaits above: one process per session.
+          s = this.reusable(a.sid);
+          resumed = !s;
+          s ??= this.newSession({ sid: a.sid, cwd: a.cwd, mode: t ? MANAGER_MODE : MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true, extras: this.bare.has(a.sid) || a.bare ? WRITER_EXTRAS : undefined });
         } else if (t) this.team.setSettings(a.sid, t);
+        const cmd = compactCommand(a.content);
+        if (cmd) {
+          // Never with a notice in front (it would not be a command any more): that rides the next message.
+          const skipped = s.compact({ text: cmd });
+          if (skipped) {
+            this.log(`session ${String(a.sid).slice(0, 8)}: /compact not sent: ${skipped}`);
+            if (a.from !== 'casa') this.emitFor(a.sid)({ k: 'note', text: `/compact not sent: ${skipped}` });
+          }
+          return { resumed, ...(skipped ? { skipped } : {}) };
+        }
         // A setting Devon changed while the manager was busy rides his next message.
         const note = this.team?.takeNotices(a.sid);
         s.push(note ? [{ type: 'text', text: note }, ...(typeof a.content === 'string' ? [{ type: 'text', text: a.content }] : a.content)] : a.content);
@@ -2294,6 +2307,13 @@ export class Runner {
     const [cls] = classify([{ sessionId: id, lastModified: last }], reg, new Set());
     return cls;
   }
+}
+
+/** The /compact a send carries (casa's own, or typed by Devon; its instructions kept), or null. */
+export function compactCommand(content) {
+  const text = typeof content === 'string' ? content
+    : Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' ? content[0].text : null;
+  return typeof text === 'string' && /^\/compact(\s|$)/.test(text.trim()) ? text.trim() : null;
 }
 
 /**

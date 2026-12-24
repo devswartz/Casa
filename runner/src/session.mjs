@@ -116,6 +116,12 @@ export class RunnerSession {
     // compactions seen in this process. Carried on each turn event.
     this.ctx = null;
     this.compactions = 0;
+    // Compaction is single-flight (compact()): one we queued and that has not
+    // ended, Claude Code compacting right now (either trigger), and "just
+    // compacted, no answer since", when there is nothing new to compact.
+    this.compactQueued = false;
+    this.compactRunning = false;
+    this.compactedLast = false;
   }
 
   // ------------------------------------------------------------- status ---
@@ -151,6 +157,36 @@ export class RunnerSession {
       if (this.queue.length) { yield this.queue.shift(); continue; }
       await new Promise((r) => { this.wake = r; });
       this.wake = null;
+    }
+  }
+
+  /**
+   * The only way a /compact enters a session (casa's Compact and "Compact
+   * first", Devon typing it, compact_self, the idle timer). Single-flight:
+   * returns null when it was queued, else the reason nothing was sent. `by`
+   * puts the /compact in the chat log (casa logs its own).
+   */
+  compact({ text = '/compact', by = null } = {}) {
+    if (this.compactQueued || this.compactRunning) return 'a compaction is already queued or running';
+    if (this.compactedLast) return 'already compacted, and nothing was said since';
+    if (by) this.o.emit({ k: 'user', text, by, command: true });
+    this.push(text);
+    this.compactQueued = true;
+    return null;
+  }
+
+  /** Follow a compaction to its own end. The turn BEFORE a queued /compact also ends with a result: that one says nothing. */
+  noteCompact(m) {
+    if (m.type === 'system' && m.subtype === 'status') {
+      if (m.status === 'compacting') this.compactRunning = true;
+      else if (m.compact_result) this.compactRunning = false;
+    } else if (m.type === 'system' && m.subtype === 'compact_boundary') {
+      this.compactRunning = false;
+      this.compactedLast = true;
+      if (m.compact_metadata?.trigger === 'manual') this.compactQueued = false;
+    } else if (m.type === 'result') {
+      this.compactRunning = false;
+      if (m.local_command === 'compact') this.compactQueued = false;   // done, or refused ("Not enough messages to compact.")
     }
   }
 
@@ -389,6 +425,7 @@ export class RunnerSession {
       this.checkCompact();
       return;
     }
+    this.noteCompact(m);
     if (m.type === 'system' && m.subtype === 'compact_boundary') {
       const c = m.compact_metadata ?? {};
       this.compactions += 1;
@@ -406,7 +443,8 @@ export class RunnerSession {
     }
     if (m.type === 'assistant' && !m.parent_tool_use_id && m.message?.usage) {
       const u = m.message.usage;
-      this.ctx = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+      const ctx = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+      if (ctx > 0) { this.ctx = ctx; this.compactedLast = false; }   // a synthetic message carries no usage
     }
     if (m.type === 'rate_limit_event') {
       // GATE 3 — overage. A subscription session that has spilled onto paid
@@ -521,10 +559,10 @@ export class RunnerSession {
     this.idleTimer = setTimeout(() => {
       if (this.closed || this.asks.size || this.queue.length || this.bg.size) return;
       if (plan != null && this.status === 'idle') {
+        if (this.compactQueued || this.compactRunning || this.compactedLast) { this.close('idle'); return; }
         this.log(`session ${String(this.sid).slice(0, 8)}: idle ${Math.round(ms / 60_000)} min with ${fmtK(this.ctx)} of context: compacting before the prompt cache expires`);
         this.o.emit({ k: 'note', text: `Idle with ${fmtK(this.ctx)} of context: compacting before the prompt cache expires` });
-        this.o.emit({ k: 'user', text: '/compact', by: 'team', command: true });
-        this.push('/compact');
+        this.compact({ by: 'team' });
         this.idleCompacted = true;
         return;
       }
@@ -602,6 +640,8 @@ export class RunnerSession {
     }
     this.asks.clear();
     this.queue.length = 0;
+    this.compactQueued = false;
+    this.compactRunning = false;
     try { await this.q?.interrupt(); } catch { /* not running */ }
     this.o.emit({ k: 'note', text: 'Interrupted' });
     if (this.status !== 'fault') this.setStatus('idle');

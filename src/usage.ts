@@ -185,6 +185,41 @@ export function validateSettings(patch: Record<string, unknown>): { ok: Partial<
 
 export interface Meter {
   ctx: number | null; ctx_at: number | null; last_ts: number | null;
+  /** The part of ctx a compaction can shrink (contextNow). Absent: all of ctx. */
+  conversation?: number | null;
+  /** When the last message was sent into the session, answered yet or not. */
+  sent_ts?: number | null;
+}
+
+/** What casa's own event log knows of a session's compactions and messages. */
+export interface SessionMarks {
+  compactions: { ts: number; post: number | null }[];
+  sent_ts: number | null;
+}
+
+/**
+ * A session's context NOW. The last response's prompt size alone is wrong
+ * twice: it is from before a compaction that nothing followed yet, and it
+ * includes the fixed base of every request (system prompt, tools, CLAUDE.md:
+ * ~110K for a manager), which no compaction removes. The base is learned from
+ * the first response, and again from the first one after each compaction
+ * (its prompt minus the compacted conversation). Mirrors runner/src/context.mjs.
+ */
+export function contextNow(main: { ts: number; ctx: number }[], compactions: SessionMarks['compactions']): { ctx: number | null; conversation: number | null } {
+  let base = 0;
+  let post: number | null = 0;       // the conversation when last known exactly, until the next response
+  let ctx: number | null = null;
+  let c = 0;
+  const upTo = (ts: number) => { while (c < compactions.length && compactions[c]!.ts <= ts) post = compactions[c++]!.post ?? 0; };
+  for (const r of main) {
+    if (!(r.ctx > 0)) continue;       // a synthetic message carries no usage
+    upTo(r.ts);
+    if (post != null) { base = Math.max(0, r.ctx - post); post = null; }
+    ctx = r.ctx;
+  }
+  upTo(Infinity);
+  if (ctx == null) return { ctx: null, conversation: null };
+  return post != null ? { ctx: base + post, conversation: post } : { ctx, conversation: Math.max(0, ctx - base) };
 }
 
 /** "Your context is big and you are still working": context > threshold AND active recently. */
@@ -197,11 +232,15 @@ export function nudgeFor(m: Meter, s: UsageSettings, now = Date.now()): { on: bo
   return { on: false, why: null };
 }
 
-/** Resuming after the cache expired: the whole context is re-stored on the next message. */
+/**
+ * Resuming after the cache expired: the whole context is re-stored on the next
+ * message. Only when compacting first would help: the CONVERSATION is over the
+ * threshold, and nothing was sent since the idle spell (which already pays).
+ */
 export function resumeWarnFor(m: Meter, s: UsageSettings, now = Date.now()): { on: boolean; idle_min: number | null; why: string | null } {
   if (m.ctx == null || m.last_ts == null) return { on: false, idle_min: null, why: null };
-  const idle = Math.floor((now - m.last_ts) / 60_000);
-  if (idle > s.resume_idle_min && m.ctx > s.resume_ctx) {
+  const idle = Math.floor((now - Math.max(m.last_ts, m.sent_ts ?? 0)) / 60_000);
+  if (idle > s.resume_idle_min && (m.conversation ?? m.ctx) > s.resume_ctx) {
     return { on: true, idle_min: idle, why: `idle ${idle} min (the prompt cache lasts at most 60) with ${Math.round(m.ctx / 1000)}K of context: the next message re-stores all of it` };
   }
   return { on: false, idle_min: idle, why: null };
@@ -575,7 +614,11 @@ export class UsageService {
     /** `accounts`: every account the runner may use, in any order (no default). */
     runners: () => { id: string; accounts: string[]; machine: string | null; online: boolean }[];
     snaps: (account: string, since: number) => SnapRow[];
+    /** casa's event log of a session (compactions, last message). Absent: none known. */
+    marks?: (sid: string) => SessionMarks;
   }) {}
+
+  private marksOf(sid: string): SessionMarks { return this.deps.marks?.(sid) ?? { compactions: [], sent_ts: null }; }
 
   private parts(ts: number): { day: string; dow: number; hour: number } {
     const f = new Intl.DateTimeFormat('en-CA', { timeZone: this.deps.tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', weekday: 'short' });
@@ -797,7 +840,7 @@ export class UsageService {
       const { scored } = replay(rows, settings.cap, weights);
       const main = scored.filter((s) => !s.r.agent_id);
       out[id] = {
-        ctx: main.at(-1)?.ctx ?? null,
+        ctx: contextNow(main.map((s) => ({ ts: s.r.ts, ctx: s.ctx })), this.marksOf(id).compactions).ctx,
         weighted: scored.reduce((a, s) => a + s.actual, 0),
         responses: rows.length,
         last_ts: Math.max(...rows.map((r) => r.ts)),
@@ -833,10 +876,11 @@ export class UsageService {
     const accWeek = acct.reduce((a, s) => a + s.actual, 0);
     const mineToday = scored.filter((s) => this.bucket(s.r.ts).day === today).reduce((a, s) => a + s.actual, 0);
     const mineWeek = scored.filter((s) => s.r.ts >= now - 7 * 86_400_000).reduce((a, s) => a + s.actual, 0);
-    const m: Meter = { ctx: lastMain?.ctx ?? null, ctx_at: lastMain?.r.ts ?? null, last_ts };
+    const marks = this.marksOf(sessionId);
+    const m: Meter = { ...contextNow(main.map((s) => ({ ts: s.r.ts, ctx: s.ctx })), marks.compactions), ctx_at: lastMain?.r.ts ?? null, last_ts, sent_ts: marks.sent_ts };
     return {
       ...base, ok: true as const, account,
-      ctx: m.ctx, ctx_at: m.ctx_at, last_ts,
+      ctx: m.ctx, conversation: m.conversation, ctx_at: m.ctx_at, last_ts,
       peak_ctx: main.length ? Math.max(...main.map((s) => s.ctx)) : null,
       responses: rows.length,
       weighted: eff.actual, per_hour: hour,

@@ -36,7 +36,7 @@ import { dirname, join } from 'node:path';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 import { FINISHED } from './hygiene.mjs';
 import { APPROVAL_CEILINGS, APPROVAL_HOURS, budgetMax, mergeLimits, workerCaps } from './projects.mjs';
-import { CONTEXT_DEFAULTS, NUDGE_MARK, ROTATE_MARK, idleCompactMs, kTok, nudgeDecision, nudgeText, rotateDue } from './context.mjs';
+import { CONTEXT_DEFAULTS, NUDGE_MARK, ROTATE_MARK, conversationOf, idleCompactMs, kTok, noteCompaction, noteResponse, nudgeDecision, nudgeText, rotateDue } from './context.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
   listShape, getShape, deleteShape, shareShape, revokeShape,
@@ -716,7 +716,7 @@ export class Team {
    * The top manager of a session casa started (or resumed) in manager mode.
    * casa is authoritative for its settings; the repository is looked up here.
    */
-  async addManager({ sid, project, cwd, path = null, askDeploy = false, models = null }) {
+  async addManager({ sid, project, cwd, path = null, askDeploy = false, models = null, fresh = false }) {
     let n = this.get(sid);
     // `path`: the project's own folder when the session runs in an ancestor of
     // it (a session moved to a project after it started). Workers start there,
@@ -730,7 +730,7 @@ export class Team {
         repo: repo?.top ?? null, sub: repo?.sub ?? '', checkout: repo?.top ?? null, branch, base: null, worktree: null,
         scope: [''], task: null, model: null, modelReason: null, budget: null,
         state: 'working', detail: null, report: null, lastText: null, askDeploy: !!askDeploy, models: models ?? null,
-        usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(),
+        usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, ...(fresh ? { ctxPost: 0 } : {}), lastTs: this.now(),
         started: this.now(), updated: this.now(),
       };
       this.nodes.set(sid, n);
@@ -868,7 +868,7 @@ export class Team {
         const add = { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cache_read: u.cache_read_input_tokens ?? 0, cache_write: u.cache_creation_input_tokens ?? 0 };
         for (const k of Object.keys(add)) n.usage[k] += add[k];
         n.usage.units = Math.round(unitsOf(n.usage));
-        if (!m.parent_tool_use_id) n.ctx = add.input + add.cache_read + add.cache_write;
+        if (!m.parent_tool_use_id) noteResponse(n, add.input + add.cache_read + add.cache_write);
         n.lastTs = this.now();
         if (n.parent && n.budget?.units && ACTIVE.has(n.state)) queueMicrotask(() => this.checkBudget(n));
       }
@@ -877,7 +877,7 @@ export class Team {
       const c = m.compact_metadata ?? {};
       n.compactions = (n.compactions ?? 0) + 1;
       n.lastCompact = { at: this.now(), trigger: c.trigger ?? null, pre: c.pre_tokens ?? null, post: c.post_tokens ?? null };
-      if (Number.isFinite(c.post_tokens)) n.ctx = c.post_tokens;
+      noteCompaction(n, c.post_tokens);
       this.save();
     }
     if (m?.type === 'result') queueMicrotask(() => this.turnEnded(n, m));
@@ -911,7 +911,7 @@ export class Team {
   idleCompactPlan(sid) {
     const n = this.get(sid);
     if (!n || n.role !== 'manager' || n.state === 'rotating' || n.state === 'rotated' || n.retired) return null;
-    return idleCompactMs(n.ctx, this.ctxCfg);
+    return idleCompactMs(conversationOf(n), this.ctxCfg);
   }
 
   turnEnded(n, m) {
@@ -1243,7 +1243,7 @@ export class Team {
       scope: old.scope, task: old.task, title: old.title, model: old.model, modelReason: old.modelReason ?? null, budget: old.budget,
       account: old.account ?? null, accountReason: old.accountReason ?? null,
       state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
-      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: now, touchedAt: now,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, ctxBase: null, ctxPost: 0, lastTs: now, touchedAt: now,
       started: now, updated: now, continues: old.sid,
     };
     const rep = old.report ? `Its last report (${old.report.status}): ${clipText(old.report.summary, 1500)}` : null;
@@ -1850,7 +1850,7 @@ export class Team {
       scope, task, title, model, modelReason: clipText(a.model_reason ?? '', 300) || null, budget,
       account: acct.account, accountReason: acct.reason ? clipText(acct.reason, 300) : null,
       state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
-      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(),
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, ctxPost: 0, lastTs: this.now(),
       started: this.now(), updated: this.now(),
     };
     this.nodes.set(sid, n);
@@ -2212,7 +2212,7 @@ export class Team {
     const n = {
       ...old, sid, root: sid, state: 'working', detail: null, title: title ?? old.title, model: model ?? old.model,
       askDeploy: settings?.askDeploy ?? old.askDeploy, models: settings?.models ?? old.models,
-      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, ctxBase: null, ctxPost: 0,
       started: this.now(), updated: this.now(), lastTs: this.now(), prev: old.sid,
     };
     delete n.next; delete n.handoff;
@@ -2240,7 +2240,7 @@ export class Team {
     if (text.length < 40) throw new Error('rotate_self needs a complete handoff (goal, state of every worker, next steps)');
     if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams');
     const sid = randomUUID();
-    const n = { ...caller, sid, root: sid, state: 'working', detail: null, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, started: this.now(), updated: this.now(), prev: caller.sid };
+    const n = { ...caller, sid, root: sid, state: 'working', detail: null, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, ctxBase: null, ctxPost: 0, started: this.now(), updated: this.now(), prev: caller.sid };
     this.nodes.set(sid, n);
     for (const c of this.children(caller.sid)) c.parent = sid;
     for (const x of this.nodes.values()) if (x.root === caller.root && x.sid !== caller.sid) x.root = sid;
@@ -2400,8 +2400,8 @@ export class Team {
         wrap(async () => {
           const s = this.o.live(n.sid);
           if (!s) throw new Error('your session is not live');
-          this.o.emit(n.sid, { k: 'user', text: '/compact', by: 'team', command: true });
-          s.push('/compact');
+          const no = s.compact({ by: 'team' });
+          if (no) return `Not queued: ${no}.`;
           return 'Queued /compact; it runs when this turn ends.';
         }),
       ),

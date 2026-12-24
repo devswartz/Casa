@@ -597,9 +597,16 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (agent) logAgent(p, req, name, row.id, params); else log(p, req, row.id, params);
       try {
         // Resume-after-idle: "Compact first" queues /compact ahead of the
-        // message; the session's streaming input runs them in order.
-        if (b.compact_first === true) await hub!.compact(row, name);
+        // message; the session's streaming input runs them in order. The page
+        // asked from the meter it had: only if it is still true now (another
+        // message, or a compaction, may have come in between).
+        if (b.compact_first === true) {
+          const m = hub!.use.meter(row.id);
+          if (m.ok && m.resume.on) await hub!.compact(row, name);
+        }
         const r = await hub!.send(hub!.store.get(row.id)!, { text, images: b.images, files: b.files, by: name, from: agent ? 'agent' : 'devon' });
+        // His page's meter still says "idle": without this, his next message would ask "Compact first?" again.
+        if (b.compact_first === true) hub!.pushMeters(new Set([row.id]));
         return { ok: true, queued: r.queued };
       } catch (err) { return fail(reply, err); }
     });
@@ -834,7 +841,10 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     const row = writable(req, reply);
     if (!row) return;
     log(p, req, row.id);
-    try { await hub!.compact(row, p.user); return { ok: true }; } catch (err) { return fail(reply, err); }
+    try {
+      const skipped = await hub!.compact(row, p.user);
+      return skipped ? reply.code(409).send({ error: 'not_needed', detail: skipped }) : { ok: true };
+    } catch (err) { return fail(reply, err); }
   });
 
   /** The usage phase's Fresh start: Hand off to the same project. Kept for older pages. */

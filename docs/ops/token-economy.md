@@ -27,7 +27,7 @@
 | Plain phone chat | 0 (Claude Code default, ~967K) | `CASA_COMPACT_PHONE_AT` | `phoneAt` |
 | Manager nudge, first at | 150000 (0 = never) | `CASA_MANAGER_NUDGE_AT` | `nudgeAt` |
 | Manager nudge, again per growth of | 50000 | `CASA_MANAGER_NUDGE_EVERY` | `nudgeEvery` |
-| Idle manager compacted from (context at turn end) | 80000 (0 = never) | `CASA_MANAGER_IDLE_COMPACT_AT` | `idleCompactAt` |
+| Idle manager compacted from (conversation at turn end: context minus the fixed base) | 80000 (0 = never) | `CASA_MANAGER_IDLE_COMPACT_AT` | `idleCompactAt` |
 | ... after this many idle minutes | 50 (under the 1 h cache life) | `CASA_MANAGER_IDLE_COMPACT_MIN` | `idleCompactMin` |
 | Manager told to rotate_self past (hours since start) | 48 (0 = never) | `CASA_MANAGER_ROTATE_HOURS` | `rotateHours` |
 | ... or past this many compactions | 3 (0 = never) | `CASA_MANAGER_ROTATE_COMPACTIONS` | `rotateCompactions` |
@@ -47,7 +47,7 @@ Findings:
 Changes (runner; `runner/README.md` "Teams" and "Context control"):
 
 1. **Compact by default.** `get_result`, `list_workers` and `wait_for_workers` return short forms. `detail: true` gives the old full output unchanged, so old callers still work. Measured: a real `get_result` went from 20 KB+ (the DB copy is truncated, so this is a lower bound) to 3.3 KB. `list_workers` for 8 active and 30 finished workers went from 27.7 KB to 2.4 KB.
-2. **Idle compaction.** A manager idle with at least 80K of context gets `/compact` after 50 idle minutes, while the cache is still warm. It is the same session, and it never runs mid-turn. After that it idle-closes as before.
+2. **Idle compaction.** A manager idle with at least 80K of conversation (its context minus the ~110K every request carries, which a compaction cannot remove) gets `/compact` after 50 idle minutes, while the cache is still warm. It is the same session, and it never runs mid-turn. After that it idle-closes as before.
 3. **Rotate nudge.** Past 48 h or 3 compactions, the manager is told to `rotate_self` at its next phase end. It is told once, then at most every 24 h, and rotation is never forced.
 4. **start_worker errors, cheaper and rarer.**
 

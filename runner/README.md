@@ -342,7 +342,7 @@ manager backstop (300K) only catches a manager that ignores it.
 lives 1 h; the first message after a longer gap re-writes the whole
 conversation into it (14-25 % of manager tokens in the 2026-12 profile). When
 a manager's turn ends with at least `idleCompactAt` (80K,
-`CASA_MANAGER_IDLE_COMPACT_AT`, 0 = never) of context, its session is not
+`CASA_MANAGER_IDLE_COMPACT_AT`, 0 = never) of **conversation**, its session is not
 idle-closed after `idleMinutes`; after `idleCompactMin` (50,
 `CASA_MANAGER_IDLE_COMPACT_MIN`) idle minutes the runner pushes `/compact`
 into the same session (cache still warm, so the compaction reads at the
@@ -356,6 +356,22 @@ double-counted; the compaction itself is counted as usual). Simpler options
 were weighed: compacting on the NEXT message saves little (the cache is
 already cold), and compacting at turn end would throw context away during
 an active conversation.
+
+**The conversation, not the whole context, is what counts.** Every request
+also carries a fixed base (system prompt, tool schemas, CLAUDE.md: ~110K for a
+manager) that no compaction removes, so comparing the whole context with 80K
+compacted a manager again after every idle spell. The base is learned from the
+session's first response, and again from the first one after each compaction
+(its prompt minus `post_tokens`), and kept per node (`ctxBase`, `ctxPost`) in
+team state, so it survives a resume and a runner restart. A manager from before
+this has no base until its next compaction: until then all of its context counts.
+
+**One compaction at a time.** Every `/compact` (casa's Compact and "Compact
+first", Devon typing it, `compact_self`, the idle timer) goes through
+`RunnerSession.compact()`. While one is queued or running, or when nothing was
+answered since the last one, it sends nothing and says why (`skipped` in the
+`send` reply). The slot is freed by the compaction's own end (its boundary, or
+the result with `local_command: "compact"`), not by the end of the turn before it.
 
 **Old or often-compacted managers are told to rotate.** Past `rotateHours`
 (48, `CASA_MANAGER_ROTATE_HOURS`) since its start or `rotateCompactions` (3,

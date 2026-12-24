@@ -13,7 +13,7 @@ import { Runner } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
 import { normalize } from '../src/normalize.mjs';
 import {
-  COMPACT_MARGIN, CONTEXT_DEFAULTS, MIN_AT, ROTATE_MARK, compactAtFor, compactEnv, contextConfig, idleCompactMs, kindOf, nudgeDecision, nudgeText, parseTokens, rotateDue,
+  COMPACT_MARGIN, CONTEXT_DEFAULTS, MIN_AT, ROTATE_MARK, compactAtFor, compactEnv, contextConfig, conversationOf, idleCompactMs, noteCompaction, noteResponse, kindOf, nudgeDecision, nudgeText, parseTokens, rotateDue,
 } from '../src/context.mjs';
 import { makeRepo } from './git-repo.mjs';
 import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
@@ -29,6 +29,16 @@ const usageMsg = (ctx) => ({ type: 'assistant', parent_tool_use_id: null, messag
 async function* script(msg, options) {
   const text = textOf(msg);
   if (isWorker(options)) { yield { type: 'result', subtype: 'success', num_turns: 1 }; return; }
+  // Claude Code's own order for a /compact (probed on 2.1.354): status, boundary, a result with local_command; no usage.
+  if (/^\/compact/.test(text)) {
+    yield { type: 'system', subtype: 'status', status: 'compacting' };
+    await new Promise((r) => setTimeout(r, 40));
+    yield { type: 'system', subtype: 'status', status: null, compact_result: 'success' };
+    yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 60_000, post_tokens: 6_000 } };
+    yield { type: 'result', subtype: 'success', num_turns: 0, local_command: 'compact', usage: { input_tokens: 0, output_tokens: 0 } };
+    return;
+  }
+  if (text === 'slow') await new Promise((r) => setTimeout(r, 60));
   const c = /ctx (\d+)/.exec(text);
   if (/(^|\n)do compact$/.test(text)) {
     yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'auto', pre_tokens: 160_000, post_tokens: 20_000 } };
@@ -325,4 +335,112 @@ test('manager idle: a message before the delay cancels the idle compaction (neve
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(h.sdk.calls.prompts.some((m) => textOf(m) === '/compact'), false);
   h.r.live(MGR)?.close();
+});
+
+// ------------------------------------- compact only what compaction can shrink ---
+
+const compacts = (h) => h.sdk.calls.prompts.filter((m) => /^\/compact/.test(textOf(m))).length;
+const compactEvents = (h) => h.link.durable.filter((f) => f.type === 'ev' && f.e.k === 'user' && f.e.text === '/compact').length;
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('conversation size: the fixed base is learned from the first response, and again after each compaction; a synthetic response says nothing', () => {
+  const n = { ctx: null, ctxPost: 0 };                    // a new session
+  noteResponse(n, 110_000);
+  assert.equal(conversationOf(n), 0);
+  noteResponse(n, 200_000);
+  assert.equal(conversationOf(n), 90_000);
+  noteCompaction(n, 5_000);
+  assert.equal(conversationOf(n), 5_000, 'known exactly until the next response');
+  noteResponse(n, 0);
+  assert.equal(conversationOf(n), 5_000);
+  noteResponse(n, 117_000);
+  assert.deepEqual([n.ctx, n.ctxBase, conversationOf(n)], [117_000, 112_000, 5_000]);
+  assert.equal(conversationOf({ ctx: 120_000 }), 120_000, 'base never seen: all of it counts');
+  assert.equal(conversationOf({ ctx: null }), null);
+});
+
+test('RESUME AFTER A COMPACTION: an idle manager compacted once is not compacted again when Devon returns, though its base alone is over 80K', async () => {
+  const h = setup({ extra: { idleMinutes: 0.004 } });    // ~240 ms ordinary idle close
+  await h.startManager('ctx 110000');                    // the base: 110K before anything was said
+  h.r.team.ctxCfg.idleCompactMin = 0.002;                // ~120 ms
+  const closed = () => until(() => !h.r.live(MGR), 3000, 'idle close');
+  await h.say('ctx 200000');                             // 90K of conversation
+  await until(() => compacts(h) === 1, 2000, 'the idle /compact');
+  await closed();
+  for (const ctx of [117_000, 119_000]) {                // Devon returns, twice; each time it goes idle and closes
+    await h.say(`ctx ${ctx}`);
+    await closed();
+  }
+  assert.equal(compacts(h), 1, 'a short, already compacted conversation is left alone');
+  // The base survives the runner's own restart: it is in the saved node.
+  assert.equal(h.r.team.get(MGR).ctxBase, 111_000);
+  // Real growth still compacts.
+  await h.say('ctx 200000');
+  await until(() => compacts(h) === 2, 2000, 'compacted once it has grown');
+  await closed();
+});
+
+test('SINGLE FLIGHT: two rapid "compact first" messages run exactly one /compact, and both messages arrive in order', async () => {
+  const h = setup({ extra: { idleMinutes: 5 } });
+  await h.startManager();
+  await h.say('ctx 200000');
+  const compact = () => h.req('send', { sid: MGR, cwd: h.repo, content: '/compact', from: 'casa' });
+  const msg = (text) => h.req('send', { sid: MGR, cwd: h.repo, content: [{ type: 'text', text }], from: 'devon' });
+  h.r.live(MGR).push('slow');                            // a turn is running: its result must not free the slot
+  const a = await compact(); await msg('one');
+  const b = await compact(); await msg('two');
+  assert.equal(a.data.skipped, undefined);
+  assert.match(b.data.skipped, /already queued or running/);
+  assert.match((await h.call(MGR, 'compact_self')).data, /^Not queued: /);
+  assert.equal(compactEvents(h), 0, 'nothing in the chat log for a /compact that was not sent');
+  await until(() => /two$/.test(textOf(h.sdk.calls.prompts.at(-1))) && h.r.live(MGR)?.status === 'idle', 4000, 'both messages');
+  assert.deepEqual(h.sdk.calls.prompts.slice(-4).map((m) => textOf(m).split('\n').at(-1)), ['slow', '/compact', 'one', 'two']);
+  assert.equal(compacts(h), 1);
+  // Over, and something was said since: a deliberate Compact works again; straight after it there is nothing to compact.
+  assert.equal((await compact()).data.skipped, undefined);
+  await until(() => h.r.live(MGR).compactQueued === false, 2000, 'compacted');
+  assert.match((await compact()).data.skipped, /nothing was said since/);
+  assert.equal(compacts(h), 2);
+  h.r.live(MGR).close();
+});
+
+test('SINGLE FLIGHT on a closed session: two sends at once resume it once and compact once', async () => {
+  const h = setup({ extra: { idleMinutes: 5 } });
+  await h.startManager();
+  await h.say('ctx 200000');
+  h.r.live(MGR).close();
+  await until(() => !h.r.live(MGR), 2000, 'closed');
+  const q0 = h.sdk.calls.queries.length;
+  const compact = () => h.req('send', { sid: MGR, project: 'proj', cwd: h.repo, content: '/compact', from: 'casa', team: { role: 'manager' } });
+  const r = await Promise.all([compact(), compact()]);
+  assert.ok(r.every((x) => x.ok), JSON.stringify(r));
+  assert.equal(r.filter((x) => x.data.skipped).length, 1);
+  await until(() => compacts(h) === 1 && !h.r.live(MGR).compactQueued, 2000, 'compacted');
+  await pause(50);
+  assert.equal(compacts(h), 1);
+  assert.equal(h.sdk.calls.queries.length, q0 + 1, 'one process');
+  h.r.live(MGR).close();
+});
+
+test('a refused compaction or an interrupt frees the slot; Devon\'s own typed /compact goes the same way, with its instructions', async () => {
+  const h = setup({ extra: { idleMinutes: 5 } });
+  await h.startManager();
+  const s = h.r.live(MGR);
+  s.compactQueued = true;
+  s.noteCompact({ type: 'result', subtype: 'success' });
+  assert.equal(s.compactQueued, true, 'the turn before it ended');
+  s.noteCompact({ type: 'system', subtype: 'status', status: 'compacting' });
+  s.noteCompact({ type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: 'Not enough messages to compact.' });
+  s.noteCompact({ type: 'result', subtype: 'success', local_command: 'compact' });
+  assert.deepEqual([s.compactQueued, s.compactRunning], [false, false]);
+  s.compactQueued = true;
+  await s.interrupt();
+  assert.equal(s.compactQueued, false);
+  const typed = () => h.req('send', { sid: MGR, cwd: h.repo, content: [{ type: 'text', text: '/compact keep the plan' }], from: 'devon' });
+  assert.equal((await typed()).data.skipped, undefined);
+  assert.ok((await typed()).data.skipped);
+  assert.ok(h.link.durable.some((f) => f.type === 'ev' && f.e.k === 'note' && /^\/compact not sent: /.test(f.e.text)), 'he is told');
+  await until(() => !s.compactQueued, 2000, 'compacted');
+  assert.deepEqual(h.sdk.calls.prompts.map(textOf).filter((t) => /compact/.test(t)), ['/compact keep the plan']);
+  s.close();
 });
