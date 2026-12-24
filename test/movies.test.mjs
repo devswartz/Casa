@@ -351,3 +351,71 @@ test('movie images always ask Jellyfin for a width', () => {
   const { m } = media([]);
   assert.match(m.imageUpstream(ITEM, 'Primary', 'abc', 320), /[?&]fillWidth=320(&|$)/);
 });
+
+// ------------------------------------------------- removing a YouTube video ---
+
+const ytItem = (over = {}) => ({ Id: ITEM, Name: 'A clip', Type: 'Video', CanDelete: true, Path: '/data/media/youtube/Chan/A clip [x].webm', ...over });
+const itemRoute = (item) => ['GET', /\/Items\/c+\?/, () => item];
+const delRoute = (h = () => new Response(null, { status: 204 })) => ['DELETE', /\/Items\/c+$/, h];
+const del = (a, headers = {}) => a.inject({ method: 'DELETE', url: `/api/v1/movies/items/${ITEM}`, headers });
+const deletes = (calls) => calls.filter((c) => c.method === 'DELETE');
+
+test('remove: a YouTube video is looked up as the person, then deleted through Jellyfin', async () => {
+  const { a, calls, audited } = await app([itemRoute(ytItem()), delRoute()]);
+  const r = await del(a, { 'x-user': 'vida' });
+  assert.equal(r.statusCode, 200);
+  assert.deepEqual(r.json(), { ok: true, id: ITEM, name: 'A clip' });
+  assert.match(calls[0].url, new RegExp(`userId=${VIDA}`));
+  assert.equal(deletes(calls).length, 1);
+  assert.equal(deletes(calls)[0].url, `http://jf.lan:8096/Items/${ITEM}`);
+  assert.equal(audited.at(-1).decision, 'allow');
+});
+
+test('remove: refused, with nothing deleted, for anything else', async () => {
+  const refused = [
+    ytItem({ Path: '/data/media/movies/Film (2001)/film.mkv', Type: 'Movie' }),
+    ytItem({ Path: '/data/media/movies/loose.mkv' }),
+    ytItem({ Path: '/data/media/youtube-other/x.webm' }),
+    ytItem({ Type: 'Folder', Path: '/data/media/youtube/Chan' }),
+    ytItem({ CanDelete: false }),
+    ytItem({ Path: undefined }),
+  ];
+  for (const item of refused) {
+    const { a, calls, audited } = await app([itemRoute(item), delRoute()]);
+    const r = await del(a);
+    assert.equal(r.statusCode, 403, JSON.stringify(item));
+    assert.match(r.json().reason, /Only downloaded YouTube videos/);
+    assert.equal(deletes(calls).length, 0);
+    assert.equal(audited.at(-1).decision, 'deny');
+  }
+});
+
+test("remove: another person's hidden shelf is Jellyfin's 404, and nothing is deleted", async () => {
+  const { a, calls } = await app([delRoute()]);
+  assert.equal((await del(a, { 'x-user': 'vida' })).statusCode, 404);
+  assert.equal(deletes(calls).length, 0);
+});
+
+test('remove: an unmapped person and a bad id never reach the delete', async () => {
+  const { a, calls } = await app([itemRoute(ytItem()), delRoute()]);
+  assert.equal((await del(a, { 'x-user': 'nobody' })).statusCode, 403);
+  assert.equal((await a.inject({ method: 'DELETE', url: '/api/v1/movies/items/nope' })).statusCode, 400);
+  assert.equal(calls.length, 0);
+});
+
+test("remove: Jellyfin's failure is shown with its reason", async () => {
+  const { a } = await app([itemRoute(ytItem()), delRoute(() => new Response('Access to the path is denied.', { status: 500 }))]);
+  const r = await del(a);
+  assert.equal(r.statusCode, 502);
+  assert.match(r.json().reason, /HTTP 500: Access to the path is denied/);
+});
+
+test('remove: the item page says whether it can be removed', async () => {
+  for (const [item, want] of [[ytItem(), true], [ytItem({ CanDelete: false }), false], [ytItem({ Path: '/data/media/movies/a.mkv', Type: 'Movie' }), false]]) {
+    const { m, calls } = media([itemRoute(item)]);
+    assert.equal((await m.itemDetail('devon', ITEM)).removable, want);
+    assert.match(calls[0].url, /fields=[^&]*Path,CanDelete/);
+  }
+  const { m } = media([itemRoute(ytItem({ Path: '/srv/yt/a.webm' }))], { CASA_MEDIA_YOUTUBE_ROOTS: '/srv/yt/' });
+  assert.equal((await m.itemDetail('devon', ITEM)).removable, true);
+});

@@ -54,6 +54,9 @@ export interface MediaConfig {
   radarrKey: string;
   sonarrUrl: string;
   sonarrKey: string;
+  /** Folders (as Jellyfin sees them) the YouTube downloader writes to. Only
+   *  videos inside one can be removed from casa. */
+  youtubeRoots: string[];
   /** bits/s. At home a remux of a 4K disc is ~80 Mbit/s; claim far above it. */
   homeMaxBitrate: number;
   /** bits/s. The house's sustained upload, ~14-15 Mbit/s. */
@@ -107,6 +110,8 @@ export function mediaConfigFromEnv(e: NodeJS.ProcessEnv = process.env): MediaCon
     radarrKey: e.CASA_RADARR_KEY ?? '',
     sonarrUrl: trim(e.CASA_SONARR_URL),
     sonarrKey: e.CASA_SONARR_KEY ?? '',
+    youtubeRoots: (e.CASA_MEDIA_YOUTUBE_ROOTS || '/data/media/youtube,/data/media/youtube-vida')
+      .split(',').map((s) => trim(s.trim())).filter(Boolean),
     homeMaxBitrate: num(e.CASA_MEDIA_HOME_MAX_BITRATE, 200_000_000),
     awayMaxBitrate: num(e.CASA_MEDIA_AWAY_MAX_BITRATE, 14_000_000),
     signingSecret: e.CASA_SIGNING_SECRET ?? '',
@@ -124,7 +129,7 @@ export type Service = 'jellyfin' | 'jellyseerr' | 'radarr' | 'sonarr' | 'casa';
 export class MediaError extends Error {
   constructor(
     public status: number,
-    public code: 'not_configured' | 'no_media_user' | 'upstream_unreachable' | 'upstream_error' | 'not_found' | 'bad_request' | 'busy' | 'no_space' | 'unavailable',
+    public code: 'not_configured' | 'no_media_user' | 'upstream_unreachable' | 'upstream_error' | 'not_found' | 'bad_request' | 'forbidden' | 'busy' | 'no_space' | 'unavailable',
     public service: Service,
     public reason: string,
   ) {
@@ -187,6 +192,8 @@ export interface JfItem {
   SeriesPrimaryImageTag?: string;
   ParentThumbItemId?: string; ParentThumbImageTag?: string;
   ProviderIds?: Record<string, string>;
+  /** Only when asked for in `fields`. CanDelete is for the `userId` asked as. */
+  Path?: string; CanDelete?: boolean;
   UserData?: {
     PlaybackPositionTicks?: number; PlayedPercentage?: number; Played?: boolean;
     UnplayedItemCount?: number; IsFavorite?: boolean; LastPlayedDate?: string; PlayCount?: number;
@@ -268,6 +275,8 @@ export interface ItemDetail extends Item {
   genres: string[];
   tagline: string | null;
   status: string | null;
+  /** A downloaded YouTube video this person may delete (DELETE /items/:id). */
+  removable?: boolean;
   people: Array<{ name: string; role: string | null; kind: string }>;
   media: {
     source_id: string;
@@ -484,7 +493,7 @@ export function reportResult(mode: ReportResult['mode']): ReportResult {
 }
 
 const LIST_FIELDS = 'Overview,ProviderIds,PrimaryImageAspectRatio,ChildCount';
-const DETAIL_FIELDS = 'Overview,Genres,Taglines,People,ProviderIds,MediaSources,MediaStreams,ChildCount,Status';
+const DETAIL_FIELDS = 'Overview,Genres,Taglines,People,ProviderIds,MediaSources,MediaStreams,ChildCount,Status,Path,CanDelete';
 
 export class Media {
   /** Jellyseerr user id by Jellyfin user id, learnt once. */
@@ -611,6 +620,7 @@ export class Media {
     const { audio, subtitles } = Media.tracks(src);
     return {
       ...this.item(i),
+      removable: this.removable(i),
       genres: i.Genres ?? [],
       tagline: i.Taglines?.[0] ?? null,
       status: i.Status ?? null,
@@ -742,6 +752,29 @@ export class Media {
     if (seasonId) q.set('seasonId', seasonId);
     const d = await this.jf<{ Items: JfItem[] }>(user, `/Shows/${encodeURIComponent(seriesId)}/Episodes?${q}`);
     return (d.Items ?? []).map((i) => this.item(i));
+  }
+
+  // ---- removing a YouTube download ----
+
+  /** One video file, inside a downloader folder, that Jellyfin lets this person delete. */
+  private removable(i: JfItem): boolean {
+    return i.Type === 'Video' && i.CanDelete === true
+      && this.cfg.youtubeRoots.some((root) => i.Path?.startsWith(`${root}/`));
+  }
+
+  /**
+   * Delete a downloaded YouTube video: Jellyfin removes the file and its
+   * sidecars. The downloader only fetches links it is sent, so it stays gone.
+   * Looked up as the PERSON first (another person's hidden shelf is a 404, and
+   * CanDelete is theirs), because the server credential could delete anything.
+   */
+  async removeVideo(user: string, id: string): Promise<{ id: string; name: string }> {
+    const i = await this.jf<JfItem>(user, `/Items/${encodeURIComponent(id)}?userId=${this.uid(user)}&fields=Path,CanDelete`);
+    if (!this.removable(i)) {
+      throw new MediaError(403, 'forbidden', 'casa', 'Only downloaded YouTube videos you are allowed to delete can be removed');
+    }
+    await this.jf(user, `/Items/${encodeURIComponent(id)}`, { method: 'DELETE' }, false);
+    return { id, name: i.Name };
   }
 
   /** The upstream URL for an image. Images on Jellyfin are anonymous, so the

@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  METHOD, clock, discoverCard, emptyHtml, errorHtml, img, itemHtml, methodBadges, normError, playBody,
+  METHOD, clock, discoverCard, emptyHtml, errorHtml, img, itemHtml, methodBadges, normError, playBody, removeHtml,
   reportBody, requestBody, resumable, runtime, statusChip, titleHtml, trackSelect,
 } from '../web/assets/movies-view.js';
 import { readFileSync } from 'node:fs';
@@ -294,4 +294,19 @@ test('movies tab: library defaults to Recently added; mini bar only on Media', a
   assert.match(tab, /shown && tvActive\(\) && !player && !TV\.open/);
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   assert.match(app, /MOVIES\.setVisible\(Boolean\(sec\)\)/);
+});
+
+test('Remove: only on a removable item, one confirm, and a failure keeps its reason', () => {
+  const d = { id: 'x', type: 'Video', name: 'A clip', images: {} };
+  assert.doesNotMatch(itemHtml(d), /data-remove/);
+  assert.match(itemHtml({ ...d, removable: true }), /data-remove="ask"/);
+  assert.doesNotMatch(removeHtml(), /data-remove="yes"/);
+  const c = removeHtml({ confirm: true });
+  assert.match(c, /data-remove="yes"/);
+  assert.match(c, /data-remove="no"/);
+  assert.match(removeHtml({ confirm: true, busy: true }), /disabled>.*Removing/s);
+  const f = removeHtml({ confirm: true, error: { service: 'jellyfin', reason: 'disk is read-only' } });
+  assert.match(f, /disk is read-only/);
+  assert.match(f, /data-remove="yes"/);
+  assert.doesNotMatch(f, /data-retry/);
 });

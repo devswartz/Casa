@@ -319,7 +319,7 @@ export class DemoMedia extends Media {
   constructor(signingSecret: string, dir = DEMO_DIR, private clock: () => number = () => Date.now()) {
     super({
       jellyfinUrl: '', jellyfinToken: '', jellyfinLanBase: '', jellyfinPublicBase: '', people: {},
-      seerrUrl: '', seerrKey: '', radarrUrl: '', radarrKey: '', sonarrUrl: '', sonarrKey: '',
+      seerrUrl: '', seerrKey: '', radarrUrl: '', radarrKey: '', sonarrUrl: '', sonarrKey: '', youtubeRoots: [],
       homeMaxBitrate: 200_000_000, awayMaxBitrate: 14_000_000, signingSecret,
     }, refuseFetch('Jellyfin/Jellyseerr'));
     this.files = new Files(dir);

@@ -301,6 +301,7 @@ export function itemHtml(d, sel = {}, { tv = false, dl = '' } = {}) {
         : `<button type="button" class="mv-go" data-play="start">${svg('play_arrow')}${d.played ? 'Watch again' : 'Play'}</button>`}
       ${tv ? tvButton(d.id) : ''}${dl}
     </div>` : '';
+  const remove = d.removable ? `<div class="mv-remove">${removeHtml()}</div>` : '';
   const picks = can && d.media && (d.media.audio.length > 1 || d.media.subtitles.length)
     ? `<div class="mv-picks">
         ${d.media.audio.length > 1 ? trackSelect('audio', 'Audio', d.media.audio, sel.audio) : ''}
@@ -313,10 +314,21 @@ export function itemHtml(d, sel = {}, { tv = false, dl = '' } = {}) {
       ${d.overview ? `<p class="mv-over">${esc(d.overview)}</p>` : ''}
       ${d.genres?.length ? `<p class="mv-genres">${d.genres.map((g) => `<span>${esc(g)}</span>`).join('')}</p>` : ''}
       ${info ? `<p class="mv-info">${info}</p>` : ''}
+      ${remove}
       ${d.type === 'Episode' && d.series_id ? `<a class="mv-link" href="#movies/item/${esc(d.series_id)}">All of ${esc(d.series_name || 'the series')}${svg('chevron_right')}</a>` : ''}
       ${d.type === 'BoxSet' ? '<p class="mv-note">This is a collection. Its titles are in the library lists.</p>' : ''}
       ${d.people?.length ? `<p class="mv-cast">${d.people.slice(0, 8).map((p) => `<span>${esc(p.name)}${p.role ? `<small>${esc(p.role)}</small>` : ''}</span>`).join('')}</p>` : ''}
     </section>`;
+}
+
+/** The Remove control on a YouTube video's page: the button, then one confirm. */
+export function removeHtml({ confirm = false, busy = false, error = null } = {}) {
+  if (!confirm) return `<button type="button" class="mv-alt mv-del" data-remove="ask">${svg('delete')}Remove from server</button>`;
+  return `${error ? errorHtml(error, { retry: false }) : ''}<p class="mv-note">Remove this video? Its file is deleted from the server and cannot be undone.</p>
+    <div class="mv-acts">
+      <button type="button" class="mv-alt mv-del" data-remove="yes"${busy ? ' disabled' : ''}>${svg('delete')}${busy ? 'Removing…' : 'Remove video'}</button>
+      <button type="button" class="mv-alt" data-remove="no"${busy ? ' disabled' : ''}>Cancel</button>
+    </div>`;
 }
 
 export function episodeRow(e, { tv = false, dl = '' } = {}) {

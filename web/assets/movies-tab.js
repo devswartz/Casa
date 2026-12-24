@@ -16,7 +16,7 @@
 import {
   backBar, discoverCard, emptyHtml, episodeRow, errorHtml, gridHtml, itemHtml, kindChips,
   filterByTitle, libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
-  nextEpisodeHtml, resumable, seasonsHtml, titleHtml, topBar, tvInlineHtml, tvMiniHtml, tvPlayBody, tvSheetHtml,
+  nextEpisodeHtml, removeHtml, resumable, seasonsHtml, titleHtml, topBar, tvInlineHtml, tvMiniHtml, tvPlayBody, tvSheetHtml,
 } from './movies-view.js?v=131';
 import { createDownloads, dlButton, dlChip, nextEpisodes, seasonButtons } from './movies-downloads.js?v=131';
 import { openPlayer } from './movies-player.js?v=131';
@@ -167,6 +167,19 @@ export function createMoviesTab({ $, api }) {
     const nx = await call(`${P}/series/${encodeURIComponent(M.item.id)}/next`).catch(() => null);
     if (nx && at === nav) M.next = nx.item || null;
     if (M.season) await episodes(at, M.season);
+  }
+
+  /** Delete the YouTube video on screen; a failure stays beside the button with its reason. */
+  async function removeVideo(at) {
+    const d = M.item;
+    const draw = (s) => { const box = el()?.querySelector('.mv-remove'); if (box && at === nav) box.innerHTML = removeHtml(s); };
+    draw({ confirm: true, busy: true });
+    try {
+      await call(`${P}/items/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+    } catch (e) { return draw({ confirm: true, error: e }); }
+    M.lib.id = null;          // the cached library grid still lists it
+    toast(`Removed “${d.name}”.`);
+    if (at === nav) history.back();
   }
 
   /* ------------------------------------------------------------- discover -- */
@@ -490,6 +503,13 @@ export function createMoviesTab({ $, api }) {
         return;
       }
       if (t.closest('[data-unplayed]')) { M.lib.unplayed = !M.lib.unplayed; M.lib.items = []; M.lib.total = 0; return library(nav, M.lib.id); }
+      const rm = t.closest('[data-remove]');
+      if (rm && M.item) {
+        if (rm.dataset.remove === 'yes') return removeVideo(nav);
+        const box = rm.closest('.mv-remove');
+        if (box) box.innerHTML = removeHtml({ confirm: rm.dataset.remove === 'ask' });
+        return;
+      }
       const tvb = t.closest('[data-tv]');
       if (tvb) { ev.preventDefault(); return playOnTv(tvb.dataset.tv); }
       if (t.closest('[data-dlscreen]')) return DL.screen();

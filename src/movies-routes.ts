@@ -210,7 +210,32 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
     const p = gate(req, reply, 'media');
     if (!p) return;
     if (!ID.test(req.params.id)) return badId(reply);
-    return answer(reply, () => media.itemDetail(p.user, req.params.id));
+    return answer(reply, async () => {
+      const d = await media.itemDetail(p.user, req.params.id);
+      return p.role === 'guest' ? { ...d, removable: false } : d;
+    });
+  });
+
+  // Remove a downloaded YouTube video (the file itself). Never for guests.
+  app.delete<{ Params: { id: string } }>(`${P}/items/:id`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (p.role === 'guest') return reply.code(403).send({ error: 'forbidden', service: 'casa', reason: 'guests cannot remove videos' });
+    if (!ID.test(req.params.id)) return badId(reply);
+    const log = (decision: 'allow' | 'deny', extra: Record<string, unknown>) => audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: `DELETE ${P}/items/:id`, target: req.params.id, decision, ...extra,
+    });
+    return answer(reply, async () => {
+      try {
+        const r = await media.removeVideo(p.user, req.params.id);
+        log('allow', { params: { name: r.name } });
+        return { ok: true, ...r };
+      } catch (e) {
+        if (e instanceof MediaError) log('deny', { reason: e.reason });
+        throw e;
+      }
+    });
   });
 
   app.get<{ Params: { id: string } }>(`${P}/series/:id/seasons`, async (req, reply) => {

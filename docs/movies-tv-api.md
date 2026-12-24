@@ -83,9 +83,28 @@ DiscoverTitle = { type: "movie"|"tv", tmdb_id, title, year, overview,
 | `GET /api/v1/movies/libraries/:id/items` | `start` (0), `limit` (60, max 200), `sort` = `name`\|`added`\|`year`\|`rating`\|`played`, `played` = `true`\|`false` | `{ total, start, items: Item[] }` |
 | `GET /api/v1/movies/search` | `q` (required), `limit` | `{ items: Item[] }` movies, series, episodes, videos |
 | `GET /api/v1/movies/items/:id` | | `ItemDetail` |
+| `DELETE /api/v1/movies/items/:id` | | `{ ok, id, name }`; removes a downloaded YouTube video (below) |
 | `GET /api/v1/movies/series/:id/seasons` | | `{ items: Item[] }` (type Season) |
 | `GET /api/v1/movies/series/:id/episodes` | `season_id` | `{ items: Item[] }` |
 | `GET /api/v1/s/movies/img/:id/:type/:tag` | `exp`, `sig`, `w` | image bytes. Use the URLs in `images`; never build them. |
+
+### Removing a YouTube download
+
+YouTube videos get into Jellyfin from `ytdl-api.service` on CT102
+(`/opt/youtube-dl/ytdl_service.py`, :8991): it downloads only the links it is
+sent (HA card, iOS share shortcut) into `/data/media/youtube` (Devon) and
+`/data/media/youtube-vida` (Vida). It has no subscriptions or download archive,
+so a deleted video does not come back unless someone sends the link again.
+
+`ItemDetail.removable` is true for a video inside one of those folders
+(`CASA_MEDIA_YOUTUBE_ROOTS` overrides them) that Jellyfin says this person
+`CanDelete`; guests never. `DELETE` re-checks both as that person (403
+otherwise, 404 for a shelf they cannot see), then calls Jellyfin's
+`DELETE /Items/{id}`, which deletes the file (and its subtitle and artwork
+sidecars when the folder holds several videos). A file Jellyfin cannot delete
+is an error with the reason. One limit: if the file is already missing (media
+drive not mounted), Jellyfin only drops its entry and reports success, and the
+video returns at the next scan.
 
 ## Playback
 

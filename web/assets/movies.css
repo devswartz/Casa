@@ -274,3 +274,6 @@ body.mvtvb-on #view-movies{padding-bottom:calc(150px + env(safe-area-inset-botto
 .mvdl-q i{font-style:normal;font-variant-numeric:tabular-nums;font-size:14px;white-space:nowrap}
 .mvdl-n{margin:0 0 12px;padding-left:18px;color:var(--ink-2);font-size:12.5px;line-height:1.45}
 .mvdl-go{width:100%}
+/* Remove a YouTube download: quiet until asked, red on the button that does it. */
+.mv-remove{margin:14px 0}
+.mv-remove .mv-del{color:#ff8a74}
