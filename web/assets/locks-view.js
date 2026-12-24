@@ -1,5 +1,5 @@
 /* Machine locks on the Claude home (src/machine-lock.ts, overview.machine_locks): who has a PC's screen, GPU or all of it, and who waits. */
-import { esc } from './parts.js?v=131';
+import { esc } from './parts.js?v=132';
 
 const NAMES = { screen: 'Screen', gpu: 'GPU', quiet: 'Whole PC (quiet)' };
 const names = (l) => l.map((x) => NAMES[x] || x).join(' + ');
