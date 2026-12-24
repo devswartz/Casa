@@ -20,9 +20,9 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so tests run them in Node.
  */
-import { esc } from './parts.js?v=130';
-import { svg } from './icons.js?v=130';
-import { createBrowse } from './music-browse.js?v=130';
+import { esc } from './parts.js?v=131';
+import { svg } from './icons.js?v=131';
+import { createBrowse } from './music-browse.js?v=131';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
