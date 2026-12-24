@@ -368,7 +368,7 @@ export class DemoMedia extends Media {
   override async seerrUser(_user: string): Promise<number> { return 1; }
 
   override async statusFor(_user: string): Promise<Record<string, unknown>> {
-    return { playback_reporting: 'own_token', jellyfin: true, jellyseerr: true, downloads: 'jellyseerr', mapped: true, own_token: true, demo: true };
+    return { playback_reporting: 'own_token', jellyfin: true, jellyseerr: true, downloads: 'jellyseerr', mapped: true, own_token: true, offline: false, demo: true };
   }
 
   // ---- watch state ----
@@ -594,6 +594,15 @@ export class DemoMedia extends Media {
   }
 
   // ---- playback: the sample clip, served by casa; state in memory ----
+
+  /** The page shows no Download button here (`offline: false`); if asked anyway, say why. */
+  override async downloadChoices(): Promise<never> {
+    throw new MediaError(422, 'unavailable', 'casa', 'the sample library cannot be downloaded');
+  }
+  override async downloadTicket(): Promise<never> { return this.downloadChoices(); }
+  override async downloadStart(): Promise<never> { return this.downloadChoices(); }
+  override async downloadEnd(): Promise<never> { return this.downloadChoices(); }
+  override async offlineProgress(): Promise<never> { return this.downloadChoices(); }
 
   override async runtimeOf(_user: string, itemId: string): Promise<number | null> {
     this.node(itemId);

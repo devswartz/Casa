@@ -23,6 +23,10 @@
  */
 import { classify, iphoneProfile, IMAGE_SUBTITLES, type PlayMethod } from './media-profile.js';
 import { signedPath } from './sign.js';
+import {
+  CLOCK_SKEW_MS, DISK_FLOOR_BYTES, DOWNLOAD_ID, DownloadLeases, downloadDevice, downloadOptions, downloadPath, downloadProfile,
+  mintTicket, planDownload, textSubtitle, type DownloadPlan, type DownloadQuality, type OfflineEvent, type OfflineResult, type Ticket,
+} from './movies-offline.js';
 
 // ------------------------------------------------------------------ config ---
 
@@ -120,7 +124,7 @@ export type Service = 'jellyfin' | 'jellyseerr' | 'radarr' | 'sonarr' | 'casa';
 export class MediaError extends Error {
   constructor(
     public status: number,
-    public code: 'not_configured' | 'no_media_user' | 'upstream_unreachable' | 'upstream_error' | 'not_found' | 'bad_request',
+    public code: 'not_configured' | 'no_media_user' | 'upstream_unreachable' | 'upstream_error' | 'not_found' | 'bad_request' | 'busy' | 'no_space' | 'unavailable',
     public service: Service,
     public reason: string,
   ) {
@@ -207,7 +211,8 @@ export interface JfStream {
   Language?: string; Title?: string; DisplayTitle?: string;
   IsDefault?: boolean; IsForced?: boolean; IsExternal?: boolean;
   Channels?: number; ChannelLayout?: string; Width?: number; Height?: number;
-  BitDepth?: number; VideoRangeType?: string; Profile?: string;
+  BitDepth?: number; BitRate?: number; VideoRangeType?: string; Profile?: string;
+  RealFrameRate?: number; AverageFrameRate?: number; IsInterlaced?: boolean;
   DeliveryMethod?: string; DeliveryUrl?: string; IsTextSubtitleStream?: boolean;
 }
 
@@ -487,6 +492,8 @@ export class Media {
   private queueCache: { at: number; map: QueueMap } | null = null;
   /** runtime per play session, for the resume write on stop. */
   private runtimes = new Map<string, number | null>();
+  /** Phones downloading right now (src/movies-offline.ts). */
+  leases = new DownloadLeases();
 
   constructor(public cfg: MediaConfig, private f: Fetch = (...a) => fetch(...a)) {}
 
@@ -635,6 +642,7 @@ export class Media {
       jellyseerr: this.seerrEnabled(),
       downloads: this.cfg.radarrUrl !== '' || this.cfg.sonarrUrl !== '' ? 'arr' : this.seerrEnabled() ? 'jellyseerr' : 'none',
       mapped: Boolean(person),
+      offline: !this.sample && this.jellyfinEnabled() && this.cfg.jellyfinPublicBase !== '' && this.cfg.signingSecret !== '',
       own_token: Boolean(person?.token),
     };
   }
@@ -769,7 +777,12 @@ export class Media {
       AutoOpenLiveStream: true,
     };
     if (req.start_sec) body.StartTimeTicks = Math.round(req.start_sec * TICKS);
-    if (req.media_source_id) body.MediaSourceId = req.media_source_id;
+    // Jellyfin 10.11 silently ignores a chosen track unless the request also
+    // names the media source (measured on CT102), so name the one the choice
+    // was made from: the item's first, which is what itemDetail() lists.
+    const chose = Number.isInteger(req.audio_index) || Number.isInteger(req.subtitle_index);
+    const source = req.media_source_id ?? (chose ? (await this.mediaSources(user, itemId))[0]?.Id : undefined);
+    if (source) body.MediaSourceId = source;
     // Only what the person chose. Never a default of ours.
     if (Number.isInteger(req.audio_index)) body.AudioStreamIndex = req.audio_index;
     if (Number.isInteger(req.subtitle_index)) body.SubtitleStreamIndex = req.subtitle_index;
@@ -998,13 +1011,152 @@ export class Media {
    * for playback that happened under someone else's session (the TV's).
    * Same thresholds as Jellyfin's: under 5% leaves the old point alone.
    */
-  async writeResume(user: string, itemId: string, positionSec: number, played = false): Promise<void> {
+  async writeResume(user: string, itemId: string, positionSec: number, played = false, at = new Date()): Promise<boolean> {
     const w = played ? { PlaybackPositionTicks: 0, Played: true } : resumeWrite(positionSec, await this.runtimeOf(user, itemId));
-    if (!w) return;
+    if (!w) return false;
     await this.jf(user, `/UserItems/${encodeURIComponent(itemId)}/UserData?userId=${this.uid(user)}`, {
       method: 'POST',
-      body: JSON.stringify({ ...w, LastPlayedDate: new Date().toISOString() }),
+      body: JSON.stringify({ ...w, LastPlayedDate: at.toISOString() }),
     });
+    return true;
+  }
+
+  // ---- offline downloads (rules in src/movies-offline.ts) ----
+
+  private async downloadSource(user: string, id: string, sourceId?: string): Promise<{ item: Item; src: JfMediaSource; runtime: number | null }> {
+    const i = await this.jf<JfItem>(user, `/Items/${encodeURIComponent(id)}?userId=${this.uid(user)}&fields=${DETAIL_FIELDS}`);
+    if (i.Type !== 'Movie' && i.Type !== 'Episode') throw new MediaError(400, 'bad_request', 'casa', 'only films and episodes can be downloaded');
+    const src = sourceId ? i.MediaSources?.find((m) => m.Id === sourceId) : i.MediaSources?.[0];
+    if (!src) throw new MediaError(404, 'not_found', 'jellyfin', 'Jellyfin has no file for this title');
+    return { item: this.item(i), src, runtime: sec(i.RunTimeTicks) };
+  }
+
+  /** The sizes this title can be downloaded in, and its tracks. */
+  async downloadChoices(user: string, id: string, audioIndex?: number) {
+    const { item, src, runtime } = await this.downloadSource(user, id);
+    const { audio, subtitles } = Media.tracks(src);
+    return {
+      item, options: downloadOptions(src, runtime, audioIndex),
+      audio, subtitles: subtitles.filter((t) => !t.image),
+      image_subtitles: subtitles.filter((t) => t.image).length,
+    };
+  }
+
+  /**
+   * Agree on one download and give the phone a ticket for it. Nothing runs on
+   * Jellyfin yet: the phone queues it and calls downloadStart when its turn
+   * comes, so a season does not hold a conversion open per episode.
+   */
+  async downloadTicket(user: string, id: string, req: { quality: DownloadQuality; audio_index?: number; subtitle_index?: number }) {
+    if (this.cfg.signingSecret === '') throw new MediaError(503, 'not_configured', 'casa', 'CASA_SIGNING_SECRET is not set, so downloads are off');
+    if (this.cfg.jellyfinPublicBase === '') throw new MediaError(503, 'not_configured', 'jellyfin', 'Jellyfin has no public https address configured, which iPhone downloads need');
+    const { item, src, runtime } = await this.downloadSource(user, id);
+    const plan = this.planOrThrow(src, runtime, req.quality, req.audio_index);
+    const { audio, subtitles } = this.downloadTracks(src, req.audio_index, req.subtitle_index);
+    const ticket: Ticket = { user, item: id, source: src.Id, quality: req.quality, audio: audio?.index, subtitle: subtitles?.index };
+    return { ticket: mintTicket(this.cfg.signingSecret, ticket), person: user, item, ...plan, audio, subtitle: subtitles };
+  }
+
+  private planOrThrow(src: JfMediaSource, runtime: number | null, quality: DownloadQuality, audio?: number): DownloadPlan {
+    const plan = planDownload(src, runtime, quality, audio);
+    if ('unavailable' in plan) throw new MediaError(422, 'unavailable', 'casa', plan.unavailable);
+    return plan;
+  }
+
+  private downloadTracks(src: JfMediaSource, audioIndex?: number, subtitleIndex?: number): { audio: Track | null; subtitles: Track | null } {
+    const t = Media.tracks(src);
+    const audio = audioIndex === undefined ? null : t.audio.find((x) => x.index === audioIndex);
+    if (audio === undefined) throw new MediaError(400, 'bad_request', 'casa', 'this file has no such audio track');
+    if (subtitleIndex === undefined || subtitleIndex < 0) return { audio, subtitles: null };
+    const s = src.MediaStreams?.find((x) => x.Index === subtitleIndex && x.Type === 'Subtitle');
+    if (!s) throw new MediaError(400, 'bad_request', 'casa', 'this file has no such subtitle track');
+    if (!textSubtitle(s)) throw new MediaError(422, 'unavailable', 'casa', 'these subtitles are pictures, which cannot be saved with a download');
+    return { audio, subtitles: t.subtitles.find((x) => x.index === subtitleIndex)! };
+  }
+
+  /** The phone's turn has come: check the limits, then ask Jellyfin for the stream. */
+  async downloadStart(t: Ticket, phone: string) {
+    const uid = this.uid(t.user);
+    const { item, src, runtime } = await this.downloadSource(t.user, t.item, t.source);
+    const plan = this.planOrThrow(src, runtime, t.quality, t.audio);
+    const { subtitles } = this.downloadTracks(src, t.audio, t.subtitle);
+    const lease = this.leases.take(t.user, phone, item.name, plan.estimated_bytes);
+    if ('busy' in lease) throw new MediaError(409, 'busy', 'casa', lease.busy);
+    try {
+      const disk = await this.jf<{ TranscodingTempFolder?: { FreeSpace?: number } }>(null, '/System/Info/Storage');
+      const free = disk.TranscodingTempFolder?.FreeSpace;
+      if (typeof free !== 'number') throw new MediaError(502, 'upstream_error', 'jellyfin', 'Jellyfin did not say how much disk space it has left');
+      const need = plan.estimated_bytes + this.leases.reserved(lease.id) + DISK_FLOOR_BYTES;
+      if (free < need) {
+        throw new MediaError(507, 'no_space', 'jellyfin', `the media server has ${(free / 1e9).toFixed(1)} GB free and this download needs ${(need / 1e9).toFixed(1)} GB there while it runs`);
+      }
+      // Copying: no bitrate limit, or Jellyfin would convert after all.
+      const max = plan.copy ? this.cfg.homeMaxBitrate : plan.video_bitrate;
+      const d = await this.jf<{ MediaSources?: JfMediaSource[]; PlaySessionId?: string; ErrorCode?: string }>(
+        t.user, `/Items/${encodeURIComponent(t.item)}/PlaybackInfo?userId=${uid}`,
+        { method: 'POST', body: JSON.stringify({
+          UserId: uid, MediaSourceId: src.Id, DeviceProfile: downloadProfile(plan, max), MaxStreamingBitrate: max,
+          EnableDirectPlay: false, EnableDirectStream: false, EnableTranscoding: true,
+          AllowVideoStreamCopy: true, AllowAudioStreamCopy: true,
+          ...(t.audio === undefined ? {} : { AudioStreamIndex: t.audio }),
+          SubtitleStreamIndex: t.subtitle ?? -1,
+        }) },
+      );
+      const got = d.MediaSources?.find((m) => m.Id === src.Id);
+      if (d.ErrorCode || !got?.TranscodingUrl || !d.PlaySessionId) {
+        throw new MediaError(502, 'upstream_error', 'jellyfin', `Jellyfin offered no download stream for this title${d.ErrorCode ? ` (${d.ErrorCode})` : ''}`);
+      }
+      const c = classify(got);
+      if (plan.copy && c.video_transcoded) {
+        throw new MediaError(422, 'unavailable', 'jellyfin', `Jellyfin would convert this video instead of copying it (${c.reasons.join(', ')})`);
+      }
+      return {
+        download_id: `${lease.id}.${d.PlaySessionId}`,
+        url: `${this.cfg.jellyfinPublicBase}${downloadPath(got.TranscodingUrl, plan, downloadDevice(lease.id), subtitles !== null)}`,
+        person: t.user, item, ...plan, method: c.method, subtitle: subtitles,
+      };
+    } catch (e) {
+      this.leases.release(lease.id);
+      throw e;
+    }
+  }
+
+  /** Finished, failed or cancelled: free the place and Jellyfin's temporary copy. */
+  async downloadEnd(downloadId: string): Promise<void> {
+    const m = DOWNLOAD_ID.exec(downloadId);
+    if (!m) throw new MediaError(400, 'bad_request', 'casa', 'not a download id');
+    await this.jf(null, `/Videos/ActiveEncodings?deviceId=${downloadDevice(m[1]!)}&playSessionId=${m[2]}`, { method: 'DELETE' }, false);
+    this.leases.release(m[1]!);
+  }
+
+  /**
+   * What was watched on the phone while offline, oldest first. Safe to send
+   * again: an event is applied only if it is later than what Jellyfin has, and
+   * a partly watched one never makes a watched title unwatched.
+   */
+  async offlineProgress(events: Array<OfflineEvent & { to: Ticket }>, now = Date.now()): Promise<OfflineResult[]> {
+    const out: OfflineResult[] = [];
+    for (const e of [...events].sort((a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at))) {
+      const at = Date.parse(e.occurred_at);
+      const done = (result: OfflineResult['result'], reason?: string) => { out.push({ event_id: e.event_id, result, ...(reason ? { reason } : {}) }); };
+      if (at > now + CLOCK_SKEW_MS) { done('rejected', 'the phone\'s clock was ahead, so this position cannot be placed in time'); continue; }
+      try {
+        const last = await this.lastPlayed(e.to.user, e.to.item);
+        if (last !== null && at <= last) done('older');
+        else done(await this.writeResume(e.to.user, e.to.item, e.position_sec, e.played, new Date(at)) ? 'applied' : 'ignored');
+      } catch (err) {
+        if (!(err instanceof MediaError) || err.code !== 'not_found') throw err;
+        done('gone', 'this title is no longer in the library');
+      }
+    }
+    return out;
+  }
+
+  /** When this person last played it, in ms; null if never. */
+  protected async lastPlayed(user: string, id: string): Promise<number | null> {
+    const i = await this.jf<JfItem>(user, `/Items/${encodeURIComponent(id)}?userId=${this.uid(user)}`);
+    const at = Date.parse(i.UserData?.LastPlayedDate ?? '');
+    return Number.isFinite(at) ? at : null;
   }
 
   // ---- Jellyseerr ----

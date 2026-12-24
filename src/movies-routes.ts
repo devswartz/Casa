@@ -12,6 +12,7 @@ import { verify } from './sign.js';
 import { proxyBytes } from './upstreams.js';
 import { onLan } from './net.js';
 import { IMAGE_TYPES, IMAGE_WIDTHS, Media, MediaError, type PlayRequest, type ProgressReport } from './movies.js';
+import { DOWNLOAD_QUALITIES, readTicket, type DownloadQuality, type OfflineEvent, type Ticket } from './movies-offline.js';
 import { TV_ACTIONS, TvError, toTvError, type TvAction, type TvPlay } from './tv-play.js';
 
 export interface MoviesDeps {
@@ -58,6 +59,86 @@ function lanFor(req: any, hint: unknown): boolean {
 
 export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): void {
   const { media, audit, gate } = deps;
+
+  // ---------------------------------------------------- offline downloads ---
+  // The page (signed in) agrees on a download and gets a ticket; the app then
+  // works from the ticket alone, because its queue runs with no page alive.
+
+  app.get<{ Params: { id: string }; Querystring: { audio_index?: string } }>(`${P}/items/:id/download`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!ID.test(req.params.id)) return badId(reply);
+    return answer(reply, () => media.downloadChoices(p.user, req.params.id, optInt(req.query.audio_index)));
+  });
+
+  app.post<{ Params: { id: string }; Body: { quality?: string; audio_index?: number; subtitle_index?: number } }>(`${P}/items/:id/download`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!ID.test(req.params.id)) return badId(reply);
+    const b = req.body ?? {};
+    const quality = (b.quality ?? 'standard') as DownloadQuality;
+    if (!DOWNLOAD_QUALITIES.includes(quality)) {
+      return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: `quality is one of ${DOWNLOAD_QUALITIES.join(', ')}` });
+    }
+    const r = { quality, audio_index: optInt(b.audio_index), subtitle_index: optInt(b.subtitle_index) };
+    return answer(reply, async () => {
+      const out = await media.downloadTicket(p.user, req.params.id, r);
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: `POST ${P}/items/:id/download`, target: req.params.id,
+        params: { ...r, title: out.item.name, estimated_bytes: out.estimated_bytes }, decision: 'allow',
+      });
+      return out;
+    });
+  });
+
+  const S = '/api/v1/s/movies/download';
+  const badTicket = (reply: FastifyReply) => reply.code(403).send({ error: 'bad_ticket', service: 'casa', reason: 'this download permission is not valid any more; delete it and download the title again' });
+  const ticketAudit = (t: Ticket, route: string, params: Record<string, unknown>) => audit.log({
+    user: t.user, role: 'ticket', device: null, source: 'ui', method: `POST ${route}`, target: t.item, params, decision: 'allow',
+  });
+
+  app.post<{ Body: { ticket?: string; phone?: string } }>(`${S}/start`, async (req, reply) => {
+    const t = readTicket(deps.signingSecret, req.body?.ticket);
+    if (!t) return badTicket(reply);
+    const phone = String(req.body?.phone ?? '');
+    if (!/^[\w-]{8,64}$/.test(phone)) return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'phone is this app install\'s id' });
+    return answer(reply, async () => {
+      const out = await media.downloadStart(t, phone);
+      ticketAudit(t, `${S}/start`, { title: out.item.name, quality: t.quality, method: out.method, estimated_bytes: out.estimated_bytes });
+      return out;
+    });
+  });
+
+  app.post<{ Body: { ticket?: string; download_id?: string } }>(`${S}/end`, async (req, reply) => {
+    const t = readTicket(deps.signingSecret, req.body?.ticket);
+    if (!t) return badTicket(reply);
+    return answer(reply, async () => { await media.downloadEnd(String(req.body?.download_id ?? '')); return { ok: true }; });
+  });
+
+  app.post<{ Body: { events?: Array<Partial<OfflineEvent>> } }>(`${S}/progress`, async (req, reply) => {
+    const raw = req.body?.events;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 100) {
+      return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'events is a list of 1 to 100' });
+    }
+    const good: Array<OfflineEvent & { to: Ticket }> = [];
+    const refused: Array<{ event_id: string; result: 'rejected'; reason: string }> = [];
+    for (const e of raw) {
+      const event_id = String(e?.event_id ?? '');
+      const to = readTicket(deps.signingSecret, e?.ticket);
+      const sound = event_id !== '' && Number.isFinite(e?.position_sec) && e!.position_sec! >= 0 && Number.isFinite(Date.parse(String(e?.occurred_at)));
+      if (!to || !sound) refused.push({ event_id, result: 'rejected', reason: to ? 'the event is incomplete' : 'its download permission is not valid any more' });
+      else good.push({ event_id, ticket: '', position_sec: e.position_sec!, played: e.played === true, occurred_at: String(e.occurred_at), to });
+    }
+    return answer(reply, async () => {
+      const results = await media.offlineProgress(good);
+      for (const r of results) {
+        const e = good.find((x) => x.event_id === r.event_id)!;
+        if (r.result === 'applied') ticketAudit(e.to, `${S}/progress`, { position_sec: Math.round(e.position_sec), played: e.played, occurred_at: e.occurred_at });
+      }
+      return { results: [...results, ...refused] };
+    });
+  });
 
   // -------------------------------------------------------------- status ---
   app.get(`${P}/status`, async (req, reply) => {
