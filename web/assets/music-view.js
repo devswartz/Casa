@@ -20,9 +20,9 @@
  *
  * The *Html helpers are pure (no DOM, no fetch) so tests run them in Node.
  */
-import { esc } from './parts.js?v=129';
-import { svg } from './icons.js?v=129';
-import { createBrowse } from './music-browse.js?v=129';
+import { esc } from './parts.js?v=130';
+import { svg } from './icons.js?v=130';
+import { createBrowse } from './music-browse.js?v=130';
 
 const KINDS = [['tracks', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
 export const TABS = [['search', 'Search'], ['playlists', 'Playlists'], ['recent', 'Recent'], ['liked', 'Liked']];
@@ -315,7 +315,7 @@ export function sheetHtml(st, sh) {
 
 /* ------------------------------------------------------------------ the page */
 
-export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.confirm(m), timing = {} }) {
+export function createMusic({ host, api, go, confirm: ask, timing = {} }) {
   const S = { on: false, st: null, err: null, note: null, pick: new Set(), busy: new Set(), edit: false, sheet: null, at: 0, drag: 0, lists: {}, dirty: false };
   /** Volume sends while sliding (ms apart), how long a let-go value outranks the speaker, a lost release. */
   const T = { throttle: 500, pending: 6000, stuck: 5000, poll: POLL_MS, again: AGAIN_MS, ...timing };
@@ -482,8 +482,8 @@ export function createMusic({ host, api, go, confirm: ask = (m) => globalThis.co
     if (t.hasAttribute('data-refresh')) return void load(true);
     if (t.hasAttribute('data-link')) return void call('/api/v1/spotify/link', { method: 'POST', body: '{}' }).then((r) => { location.href = r.url; }, (e) => say(e.message, true, e.detail));
     if (t.hasAttribute('data-unlink')) {
-      if (!ask('Unlink your Spotify from Casa? You can link it again any time.')) return;
-      return void call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.lists = {}; load(true); }, (e) => say(e.message, true, e.detail));
+      return void Promise.resolve(ask('Unlink your Spotify from Casa? You can link it again any time.', 'Unlink')).then((yes) => yes
+        && call('/api/v1/spotify/link', { method: 'DELETE' }).then(() => { S.lists = {}; load(true); }, (e) => say(e.message, true, e.detail)));
     }
     if (t.hasAttribute('data-change')) return browse.open();
     if (d.player) return void act(() => send('PUT', `${M}/player/${d.player}`), [], d.player === 'resume' && !S.st?.now?.rooms?.length ? 'Starting…' : null);

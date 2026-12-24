@@ -15,8 +15,8 @@
  * "Could not read" with casa's reason and a Retry; nothing turns into an
  * empty receipt quietly.
  */
-import { esc } from './parts.js?v=129';
-import { svg } from './icons.js?v=129';
+import { esc } from './parts.js?v=130';
+import { svg } from './icons.js?v=130';
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -416,7 +416,7 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
       return true;
     }
     if (t.closest('[data-receipt-del]')) {
-      if (!ask(`Delete this receipt (${storeOf(r)}, ${money(r.total_cents)})? The original file goes too.`)) return true;
+      if (!(await ask(`Delete this receipt (${storeOf(r)}, ${money(r.total_cents)})? The original file goes too.`, 'Delete'))) return true;
       await act('del', async () => { await call(`/api/v1/receipts/${r.id}`, { method: 'DELETE' }); R.cur = null; R.edit = null; R.list = null; say('Receipt deleted.'); go('kitchen/receipts'); });
       return true;
     }

@@ -32,11 +32,11 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=129';
-import { svg } from './icons.js?v=129';
-import { createReceipts } from './receipts-view.js?v=129';
-import { openLightbox } from './kitchen-lightbox.js?v=129';
-import { openPicker } from './kitchen-pick.js?v=129';
+import { esc } from './parts.js?v=130';
+import { svg } from './icons.js?v=130';
+import { createReceipts } from './receipts-view.js?v=130';
+import { openLightbox } from './kitchen-lightbox.js?v=130';
+import { openPicker } from './kitchen-pick.js?v=130';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -219,7 +219,7 @@ export function matchChoices(i) {
 
 const TABS = [['', 'Recipes', 'menu_book'], ['shop', 'Shopping', 'shopping_cart'], ['plan', 'Plan', 'schedule'], ['receipts', 'Receipts', 'description']];
 
-export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.confirm(m) }) {
+export function createKitchen({ host, api, go, confirm: ask }) {
   const S = {
     on: false, route: 'kitchen', tab: '', note: null,
     recipes: null, tags: [], q: '', tag: '', fav: false, listErr: null,
@@ -247,7 +247,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   }
   const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   const say = (text, bad = false) => { S.note = { text, bad }; paint(); };
-  const RX = createReceipts({ call, json, say, paint: () => paint(), go: (r) => go(r), ask: (m) => ask(m) });
+  const RX = createReceipts({ call, json, say, paint: () => paint(), go: (r) => go(r), ask: (m, yes) => ask(m, yes) });
 
   /* ------------------------------------------------------------ paint */
 
@@ -951,8 +951,10 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       return;
     }
     if (t.closest('[data-delete]') && r) {
-      if (!ask(`Delete “${r.title}” for everyone? Planned meals keep its name.`)) return;
-      try { await call(`/api/v1/kitchen/recipes/${r.id}`, { method: 'DELETE' }); S.recipe = null; S.recipes = null; say(`Deleted “${r.title}”.`); go('kitchen'); } catch (e) { say(e.message, true); }
+      if (!(await ask(`Delete “${r.title}” for everyone? Planned meals keep its name.`, 'Delete'))) return;
+      try { await call(`/api/v1/kitchen/recipes/${r.id}`, { method: 'DELETE' }); S.recipe = null; S.recipes = null; S.note = { text: `Deleted “${r.title}”.`, bad: false, carry: true }; go('kitchen'); }
+      // The button is at the foot of the recipe and the note at its head: bring the reason into view.
+      catch (e) { say(`Could not delete “${r.title}”: ${e.message}`, true); el().querySelector('.knote')?.scrollIntoView({ block: 'center' }); }
       return;
     }
     const df = t.closest('[data-dup-fill]');
@@ -960,7 +962,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       try {
         const d = await call(`/api/v1/kitchen/recipes/${df.dataset.dupFill}/fill`, json('POST', { draft: { ...S.draft, ...draftBody() } }));
         S.recipe = d.recipe; S.draft = null; S.draftDup = null; S.dupAsk = null; S.recipes = null;
-        S.note = { text: `Filled in its ${d.filled.length ? d.filled.join(' and ') : 'missing details'}.${d.warnings?.length ? ` ${d.warnings.join(' ')}` : ''}`, bad: !!d.warnings?.length };
+        S.note = { text: `Filled in its ${d.filled.length ? d.filled.join(' and ') : 'missing details'}.${d.warnings?.length ? ` ${d.warnings.join(' ')}` : ''}`, bad: !!d.warnings?.length, carry: true };
         go(`kitchen/r/${d.recipe.id}`);
       } catch (e) { say(e.message, true); }
       return;
@@ -985,7 +987,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const sd = t.closest('[data-store-del]');
     if (sd) {
       const s = S.shop?.stores?.find((x) => String(x.id) === sd.dataset.storeDel);
-      if (!(await ask(`Remove ${s?.name ?? 'this store'}? Its items move to Anywhere.`))) return;
+      if (!(await ask(`Remove ${s?.name ?? 'this store'}? Its items move to Anywhere.`, 'Remove'))) return;
       try { await call(`/api/v1/kitchen/stores/${sd.dataset.storeDel}`, { method: 'DELETE' }); if (S.store === sd.dataset.storeDel) S.store = ''; await loadShop(); } catch (e) { say(e.message, true); }
       return;
     }
@@ -1239,7 +1241,8 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       picker?.close(); picker = null;
       wire();
       const prev = S.route;
-      if (r !== prev || !S.on) S.note = (r.startsWith('kitchen/r/') && prev.startsWith('kitchen/edit')) || (r.startsWith('kitchen/receipts') && prev.startsWith('kitchen/receipts')) ? S.note : null;
+      // A note about what was just done (`carry`) survives the one move it was made for.
+      if (r !== prev || !S.on) S.note = S.note?.carry ? { ...S.note, carry: false } : (r.startsWith('kitchen/r/') && prev.startsWith('kitchen/edit')) || (r.startsWith('kitchen/receipts') && prev.startsWith('kitchen/receipts')) ? S.note : null;
       route(r);
     },
     hide() {

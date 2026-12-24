@@ -330,6 +330,28 @@ test('routes: recipe CRUD, search, added-by, delete keeps the plan', async () =>
   assert.ok(audit.some((a) => a.method === 'DELETE /api/v1/kitchen/recipes/:id' && a.user === 'devon'));
 });
 
+test('routes: delete a recipe that has everything hanging off it, either person', async () => {
+  const { call, kitchen } = await app();
+  const id = (await call('POST', `${K}/recipes`, pancakes, 'devon')).body.recipe.id;
+  for (const who of ['devon', 'vida']) assert.equal((await call('PUT', `${K}/recipes/${id}/favourite`, { on: true }, who)).status, 200);
+  await call('POST', `${K}/plan`, { date: '2026-12-16', recipe_id: id });
+  await call('POST', `${K}/shopping/from-recipe`, { recipe_id: id, ingredients: [{ index: 0, raw: '2 cups flour' }] });
+  kitchen.markCrouton('pancakes', id);
+  const photo = await sharp({ create: { width: 20, height: 20, channels: 3, background: '#c00' } }).jpeg().toBuffer();
+  kitchen.setPhoto(id, await storePhoto(kitchen.photosDir, id, photo), 'devon');
+  const file = join(kitchen.photosDir, kitchen.getRecipe(id, 'devon').photo);
+  assert.ok(existsSync(file));
+
+  assert.equal((await call('DELETE', `${K}/recipes/${id}`, undefined, 'vida')).status, 200, 'a recipe Devon added');
+  for (const t of ['kitchen_ingredients', 'kitchen_steps', 'kitchen_favourites', 'kitchen_crouton_seen']) {
+    assert.equal(kitchen.db.prepare(`SELECT count(*) n FROM ${t} WHERE recipe_id = ?`).get(id).n, 0, t);
+  }
+  assert.deepEqual(kitchen.db.pragma('foreign_key_check'), []);
+  assert.ok(!existsSync(file), 'the photo goes too');
+  assert.equal((await call('GET', `${K}/shopping`)).body.items.length, 1, 'what was put on the list stays');
+  assert.equal((await call('DELETE', `${K}/recipes/${id}`)).status, 404);
+});
+
 test('routes: favourites are per person', async () => {
   const { call } = await app();
   const id = (await call('POST', `${K}/recipes`, pancakes)).body.recipe.id;
@@ -540,16 +562,16 @@ test('web: quantities, units, editor lines, week start', () => {
 test('web: wiring (More link, view, stylesheet, cache version)', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/kitchen-view\.js\?v=129'\)/);
+  assert.match(app, /import\('\.\/kitchen-view\.js\?v=130'\)/);
   assert.match(app, /\['kitchen', 'Kitchen', 'restaurant'\]/, 'Kitchen is a primary tab');
   assert.match(app, /\['lab', 'Lab', 'monitoring', 'metrics'/, 'Lab lives under More');
   assert.match(app, /S\.me\.kitchen === true/);
   assert.match(html, /<section id="view-kitchen" class="view panelui">/);
-  assert.match(html, /kitchen\.css\?v=129/);
+  assert.match(html, /kitchen\.css\?v=130/);
   assert.doesNotMatch(html, /\?v=9[234]\b/);
   const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
-  assert.match(kv, /kitchen-lightbox\.js\?v=129/);
-  assert.match(kv, /kitchen-pick\.js\?v=129/);
+  assert.match(kv, /kitchen-lightbox\.js\?v=130/);
+  assert.match(kv, /kitchen-pick\.js\?v=130/);
   assert.match(kv, /class="khero" data-zoom/);
   assert.match(readFileSync(new URL('../web/assets/kitchen.css', import.meta.url), 'utf8'), /\.klight\{[^}]*touch-action:none/);
 });
