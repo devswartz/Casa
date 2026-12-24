@@ -86,6 +86,7 @@ function takeResume() {
 }
 
 async function logout() {
+  MOVIES.signedOut();
   await fetch('/auth/logout', {
     method: 'POST', credentials: 'same-origin', headers: { 'X-Casa': '1' },
   }).catch(() => {});
@@ -4418,6 +4419,7 @@ async function registerDevice() {
 async function bootUi() {
   boot('loading the house…');
   S.me = await apiJson('/api/v1/me');
+  MOVIES.signedIn(S.me);
   S.data = await apiJson('/api/v1/rooms');
   for (const r of S.data.rooms) for (const e of r.entities) S.states.set(e.entity_id, { entity_id: e.entity_id, state: e.state, attributes: e.attributes });
   renderHome();

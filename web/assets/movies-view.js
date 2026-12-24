@@ -285,10 +285,10 @@ function hero(backdrop, poster, title, meta, extra = '') {
     </div></section>`;
 }
 
-const dot = (a) => a.filter(Boolean).map(esc).join(' · ');
+export const dot = (a) => a.filter(Boolean).map(esc).join(' · ');
 
 /** Library item page. `sel` = {audio, subtitle} picks, null when untouched. */
-export function itemHtml(d, sel = {}, { tv = false } = {}) {
+export function itemHtml(d, sel = {}, { tv = false, dl = '' } = {}) {
   const v = d.media?.video;
   const info = d.media ? dot([d.media.container?.toUpperCase(), v ? `${v.width}×${v.height}` : '', v?.codec?.toUpperCase(),
     v?.range && v.range !== 'SDR' ? v.range : '', d.media.size_bytes ? `${(d.media.size_bytes / 1e9).toFixed(1)} GB` : '']) : '';
@@ -299,7 +299,7 @@ export function itemHtml(d, sel = {}, { tv = false } = {}) {
       ${resumable(d) ? `<button type="button" class="mv-go" data-play="resume">${svg('play_arrow')}Resume ${clock(d.position_sec)}</button>
         <button type="button" class="mv-alt" data-play="start">Start over</button>`
         : `<button type="button" class="mv-go" data-play="start">${svg('play_arrow')}${d.played ? 'Watch again' : 'Play'}</button>`}
-      ${tv ? tvButton(d.id) : ''}
+      ${tv ? tvButton(d.id) : ''}${dl}
     </div>` : '';
   const picks = can && d.media && (d.media.audio.length > 1 || d.media.subtitles.length)
     ? `<div class="mv-picks">
@@ -319,7 +319,7 @@ export function itemHtml(d, sel = {}, { tv = false } = {}) {
     </section>`;
 }
 
-export function episodeRow(e, { tv = false } = {}) {
+export function episodeRow(e, { tv = false, dl = '' } = {}) {
   const t = e.images?.thumb;
   const row = `<button type="button" class="mv-ep" data-ep="${esc(e.id)}">
     <span class="mv-art">${pic(t ? img(t, 320) : '', '', { glyph: 'tv' })}
@@ -329,8 +329,9 @@ export function episodeRow(e, { tv = false } = {}) {
       ${e.overview ? `<em>${esc(e.overview)}</em>` : ''}</span>
   </button>`;
   // The TV button sits BESIDE the row's button (a button cannot hold a button).
-  return tv ? `<div class="mv-epw">${row}<button type="button" class="mv-tvchip" data-tv="${esc(e.id)}"
-    aria-label="Play ${esc(epLabel(e))} on TV" title="Play on TV">${svg('tv')}</button></div>` : row;
+  const chip = tv ? `<button type="button" class="mv-tvchip" data-tv="${esc(e.id)}"
+    aria-label="Play ${esc(epLabel(e))} on TV" title="Play on TV">${svg('tv')}</button>` : '';
+  return tv || dl ? `<div class="mv-epw">${row}${chip}${dl}</div>` : row;
 }
 
 const epLabel = (e) => dot([e.season != null && e.episode != null ? `S${e.season} · E${e.episode}` : '', e.name]);

@@ -60,6 +60,8 @@ test('what an iPhone cannot decode is converted, never copied', () => {
   const av1 = { ...show, MediaStreams: [{ ...V1080, Codec: 'av1' }, AUDIO] };
   assert.equal(planDownload(av1, 2520, 'standard').copy, false);
   assert.match(planDownload(av1, 2520, 'original').unavailable, /cannot play/);
+  const av1hdr = { ...show, MediaStreams: [{ ...V1080, Codec: 'av1', VideoRangeType: 'HDR10' }, AUDIO] };
+  assert.match(planDownload(av1hdr, 2520, 'small').unavailable, /colours/);
   assert.match(planDownload(show, null, 'standard').unavailable, /how long/);
 });
 

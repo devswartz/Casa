@@ -255,3 +255,22 @@ body[data-view="movies"]{background:radial-gradient(118% 40% at 50% -6%,hsl(215 
 body.md-on .mvtvb{bottom:calc(70px + env(safe-area-inset-bottom))}
 body.mvtvb-on #view-movies{padding-bottom:calc(150px + env(safe-area-inset-bottom))}
 .mv-lsearch{margin:0 0 12px}
+
+/* Downloads to the phone: the button on a title, the chip on an episode, the sheet (movies-downloads.js) */
+.mv-dl svg,.mv-dlopen svg,.mv-dls svg,.mvdl-go svg{width:19px;height:19px}
+.mv-dl.ready,.mv-dlchip.ready{color:#7ee2a8}
+.mv-dl.failed,.mv-dl.removed,.mv-dlchip.failed,.mv-dlchip.removed{color:#ff9d8f}
+.mv-dlchip.downloading,.mv-dlchip.waiting{color:#8cc8ff}
+.mv-epw>.mv-dlchip{left:6px}
+.mv-dls{margin:0 0 12px}
+.mv-dls .mv-alt,.mv-dlopen{min-height:44px;padding:0 14px;font-size:14px}
+.mv-dlopen{align-self:flex-start}
+.mvtv-card:has(.mvdl-qs){max-height:88dvh;overflow:auto}
+.mvdl-qs{display:grid;gap:8px;margin:4px 0 10px}
+.mvdl-q{display:flex;align-items:center;gap:10px;min-height:52px;padding:6px 12px;border-radius:14px;background:rgba(255,255,255,.07)}
+.mvdl-q.off{opacity:.6}
+.mvdl-q span{flex:1;min-width:0}
+.mvdl-q small{display:block;color:var(--ink-2);font-size:12.5px}
+.mvdl-q i{font-style:normal;font-variant-numeric:tabular-nums;font-size:14px;white-space:nowrap}
+.mvdl-n{margin:0 0 12px;padding-left:18px;color:var(--ink-2);font-size:12.5px;line-height:1.45}
+.mvdl-go{width:100%}

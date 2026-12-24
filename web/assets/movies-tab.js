@@ -18,7 +18,9 @@ import {
   filterByTitle, libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
   nextEpisodeHtml, resumable, seasonsHtml, titleHtml, topBar, tvInlineHtml, tvMiniHtml, tvPlayBody, tvSheetHtml,
 } from './movies-view.js?v=130';
+import { createDownloads, dlButton, dlChip, nextEpisodes, seasonButtons } from './movies-downloads.js?v=130';
 import { openPlayer } from './movies-player.js?v=130';
+import { svg } from './icons.js?v=130';
 import { wireArt } from './media-view.js?v=130';
 import { wirePhotos } from './photo-viewer.js?v=130';
 
@@ -49,10 +51,17 @@ export function createMoviesTab({ $, api }) {
     if (!r.ok) throw normError(r.status, body);
     return body;
   }
+  const DL = createDownloads({ call, base: P, toast: (m) => toast(m) });
   const q = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString();
 
   /** Paint `html`, unless the person has moved on since `at`. */
-  function paint(at, html) { if (at === nav && el()) { el().innerHTML = html; drawInline(); } }
+  function paint(at, html) { if (at === nav && el()) { el().innerHTML = html; drawInline(); void drawDownloads(at); } }
+  /** The way to the app's Downloads screen, on every top-level screen (errors too: that is when it is needed). */
+  async function drawDownloads(at) {
+    const top = el()?.querySelector('.mv-top');
+    if (!top || !DL.native || !(await DL.on() || DL.any()) || at !== nav || top.querySelector('[data-dlscreen]')) return;
+    top.insertAdjacentHTML('beforeend', `<button type="button" class="mv-alt mv-dlopen" data-dlscreen="1">${svg('download')}Downloads</button>`);
+  }
 
   /* -------------------------------------------------------------- screens -- */
   async function home(at) {
@@ -114,9 +123,10 @@ export function createMoviesTab({ $, api }) {
   async function item(at, id) {
     paint(at, backBar() + loadingHtml());
     try {
-      const [d, tv] = await Promise.all([call(`${P}/items/${encodeURIComponent(id)}`), tvOn()]);
+      const [d, tv, dl] = await Promise.all([call(`${P}/items/${encodeURIComponent(id)}`), tvOn(), DL.on()]);
+      M.dl = dl;
       M.item = d; M.sel = {}; M.season = null; M.eps = []; M.next = null; M.tv = tv;
-      paint(at, backBar() + itemHtml(d, M.sel, { tv }) + (d.type === 'Series' ? '<div id="mv-eps">' + loadingHtml('Loading episodes…') + '</div>' : ''));
+      paint(at, backBar() + itemHtml(d, M.sel, { tv, dl: dl ? dlButton(d.id, DL.has(d.id)) : '' }) + (d.type === 'Series' ? '<div id="mv-eps">' + loadingHtml('Loading episodes…') + '</div>' : ''));
       if (d.type === 'Series') await seasons(at, d);
     } catch (e) { paint(at, backBar() + errorHtml(e)); }
   }
@@ -140,14 +150,14 @@ export function createMoviesTab({ $, api }) {
   async function episodes(at, seasonId) {
     const box = () => (at === nav ? document.getElementById('mv-eps') : null);
     M.season = seasonId;
-    const head = () => nextEpisodeHtml(M.next, { tv: M.tv }) + seasonsHtml(M.seasonList, seasonId);
+    const head = () => nextEpisodeHtml(M.next, { tv: M.tv }) + seasonsHtml(M.seasonList, seasonId) + (M.dl ? seasonButtons() : '');
     if (box()) box().innerHTML = head() + loadingHtml('Loading episodes…');
     try {
       const d = await call(`${P}/series/${encodeURIComponent(M.item.id)}/episodes?${q({ season_id: seasonId })}`);
       M.eps = d.items;
       if (box() && M.season === seasonId) {
         box().innerHTML = head()
-          + (d.items.length ? `<div class="mv-eps">${d.items.map((e) => episodeRow(e, { tv: M.tv })).join('')}</div>` : emptyHtml('No episodes in this season yet.'));
+          + (d.items.length ? `<div class="mv-eps">${d.items.map((e) => episodeRow(e, { tv: M.tv, dl: M.dl ? dlChip(e.id, DL.has(e.id), e.name) : '' })).join('')}</div>` : emptyHtml('No episodes in this season yet.'));
       }
     } catch (e) { if (box()) box().innerHTML = head() + errorHtml(e); }
   }
@@ -437,6 +447,25 @@ export function createMoviesTab({ $, api }) {
     drawMini();
   }
 
+  /** One title: already on the phone (in any state) opens the app's Downloads screen, else the sheet. */
+  function download(id) {
+    if (DL.has(id)) return DL.screen();
+    const e = M.item?.id === id ? M.item : M.eps.find((x) => x.id === id);
+    if (!e) return;
+    const ep = e.type === 'Episode';
+    return DL.open(ep ? `S${e.season} · E${e.episode} · ${e.name}` : e.name, [e], M.item?.id === id ? { audio: M.sel.audio, subtitle: M.sel.subtitle } : {});
+  }
+  function downloadMany(kind) {
+    const has = (id) => Boolean(DL.has(id));
+    if (kind === 'season') {
+      const s = M.seasonList.find((x) => x.id === M.season);
+      return DL.open(`${M.item.name} · ${s?.name || 'Season'}`, M.eps.filter((e) => !has(e.id)), { empty: M.eps.length ? 'Every episode of this season is already on this phone.' : 'There are no episodes here yet.' });
+    }
+    // From this person's next episode on, over season ends.
+    const all = call(`${P}/series/${encodeURIComponent(M.item.id)}/episodes`).then((d) => nextEpisodes(d.items, M.next?.id, 3, has));
+    return DL.open(`${M.item.name} · next episodes`, all, { empty: 'There are no unwatched episodes left to download.' });
+  }
+
   // Resume points moved while the player was open; redraw what the screen shows.
   function refreshAfterPlay() {
     if (!el() || route.split('/')[0] !== 'movies') return;
@@ -463,6 +492,11 @@ export function createMoviesTab({ $, api }) {
       if (t.closest('[data-unplayed]')) { M.lib.unplayed = !M.lib.unplayed; M.lib.items = []; M.lib.total = 0; return library(nav, M.lib.id); }
       const tvb = t.closest('[data-tv]');
       if (tvb) { ev.preventDefault(); return playOnTv(tvb.dataset.tv); }
+      if (t.closest('[data-dlscreen]')) return DL.screen();
+      const dl = t.closest('[data-dl]');
+      if (dl) { ev.preventDefault(); return download(dl.dataset.dl); }
+      const many = t.closest('[data-dlmany]');
+      if (many) return downloadMany(many.dataset.dlmany);
       const p = t.closest('[data-play]');
       if (p && M.item) {
         const d = M.item;
@@ -515,9 +549,11 @@ export function createMoviesTab({ $, api }) {
   setTimeout(() => { void refreshTv().catch(() => {}); }, 2500);
 
   return {
+    /** Tells the iPhone app who is signed in: its Downloads show only that person's. */
+    signedIn: DL.hello, signedOut: DL.signedOut,
     /** Called by app.js's router with the whole route, e.g. "movies/item/abc". */
     show(r) { wire(); go(r); void refreshTv(); },
-    hide() { clearTimeout(M.poll); nav++; closeSheet(); drawMini(); drawInline(); },
+    hide() { clearTimeout(M.poll); nav++; closeSheet(); DL.close(); drawMini(); drawInline(); },
     /** Close the player if it is open (the back gesture, a tab change). */
     closePlayer() { player?.close(); },
     playing: () => Boolean(player),

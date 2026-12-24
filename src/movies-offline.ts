@@ -96,6 +96,11 @@ export function planDownload(
     }
     return copied();
   }
+  // Measured on CT102 (10.11.11): this machine has no AV1 decoder, and Jellyfin's
+  // software path hands the HDR colours on unconverted, so the copy looks washed out.
+  if (v.Codec === 'av1' && (v.VideoRangeType || 'SDR') !== 'SDR') {
+    return { unavailable: 'the server cannot convert AV1 video in HDR without spoiling its colours' };
+  }
   const size = SIZES[quality];
   const rate = videoRate(quality, v.RealFrameRate ?? v.AverageFrameRate);
   if (asIs && (v.Width ?? Infinity) <= SIZES.standard.width && srcRate <= rate * COPY_SLACK) return copied();
