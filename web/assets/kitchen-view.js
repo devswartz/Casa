@@ -32,11 +32,11 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=132';
-import { svg } from './icons.js?v=132';
-import { createReceipts } from './receipts-view.js?v=132';
-import { openLightbox } from './kitchen-lightbox.js?v=132';
-import { openPicker } from './kitchen-pick.js?v=132';
+import { esc } from './parts.js?v=133';
+import { svg } from './icons.js?v=133';
+import { createReceipts } from './receipts-view.js?v=133';
+import { openLightbox } from './kitchen-lightbox.js?v=133';
+import { openPicker } from './kitchen-pick.js?v=133';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {

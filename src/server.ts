@@ -3,6 +3,7 @@ import { WebSocketServer, type WebSocket as WS } from 'ws';
 import { env, loadPolicy, loadUsers } from './config.js';
 import { Audit } from './audit.js';
 import { HaClient, type HaState } from './ha.js';
+import { presetFailure, upstreamDetail } from './climate-confirm.js';
 import { AuthError, bearerFrom, hasFreshStepUp, verifyToken, type Principal } from './auth.js';
 import {
   FLOW, SESSION_TTL_SEC, SID, Sessions, clearCookie, readCookie, sameState, setCookie,
@@ -894,19 +895,32 @@ app.post<{ Body: ActionBody }>('/api/v1/action', async (req, reply) => {
   const domain = domainOf(entityId);
   // A service may be given bare ("turn_on") or qualified ("light.turn_on").
   const service = body.service.includes('.') ? body.service.split('.')[1]! : body.service;
-  const upstream = await ha.callService(domain, service, {
-    entity_id: entityId,
-    ...(body.data ?? {}),
-  });
+  let upstream: { status: number; body: unknown };
+  try {
+    upstream = await ha.callService(domain, service, {
+      entity_id: entityId,
+      ...(body.data ?? {}),
+    });
+  } catch (err) {
+    const detail = `Home Assistant did not answer: ${(err as Error).message}`;
+    audit.log({ ...base, decision: 'allow', reason: detail, ms: Date.now() - started });
+    return reply.code(502).send({ ok: false, upstream_status: null, detail });
+  }
+  // HA's 200 is not proof for a thermostat preset: see climate-confirm.ts.
+  const detail = upstream.status >= 400
+    ? upstreamDetail(upstream.status, upstream.body)
+    : await presetFailure(ha, entityId, service, body.data, started);
   audit.log({
     ...base,
     decision: 'allow',
+    reason: detail,
     upstream_status: upstream.status,
     ms: Date.now() - started,
   });
-  return reply.code(upstream.status >= 400 ? 502 : 200).send({
-    ok: upstream.status < 400,
+  return reply.code(detail ? 502 : 200).send({
+    ok: !detail,
     upstream_status: upstream.status,
+    ...(detail ? { detail } : {}),
   });
 });
 

@@ -7,8 +7,8 @@
  * Assistant: no entity ids beyond the one it is showing, no `max_plus`, no
  * segment ids, no `heat_cool`.
  */
-import { svg } from './icons.js?v=132';
-import { esc } from './parts.js?v=132';
+import { svg } from './icons.js?v=133';
+import { esc } from './parts.js?v=133';
 
 /* The back chevron, in Home's colours rather than Lab's cyan.
    The subtitle is WHERE it is and nothing else: the hero below says what it
@@ -111,3 +111,8 @@ export function detailHtml(d, sel) {
   if (!d) return '<p class="empty">loading…</p>';
   return d.kind === 'vacuum' ? vacuumDetailHtml(d, sel) : climateDetailHtml(d);
 }
+
+/** The banner for a tap that failed: the server's reason when it gave one. */
+export const actionFailure = (name, body) => (body?.detail
+  ? `That did not work. ${body.detail}`
+  : `That did not work. ${name} is unchanged.`);

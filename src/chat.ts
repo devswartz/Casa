@@ -1,3 +1,4 @@
+import { presetFailure, upstreamDetail } from './climate-confirm.js';
 import Anthropic from '@anthropic-ai/sdk';
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
@@ -294,12 +295,14 @@ export class Chat {
         if (!d.allow) { log('deny', id, d.reason); return { error: 'not_found' }; }
         const svcRaw = String(input.service ?? '');
         const service = svcRaw.includes('.') ? svcRaw.split('.')[1]! : svcRaw;
-        const res = await deps.ha.callService(domainOf(id), service, {
-          entity_id: id,
-          ...((input.data as Record<string, unknown>) ?? {}),
-        });
-        log('allow', id);
-        return { ok: res.status < 400, upstream_status: res.status };
+        const data = (input.data as Record<string, unknown>) ?? {};
+        const since = Date.now();
+        const res = await deps.ha.callService(domainOf(id), service, { entity_id: id, ...data });
+        const detail = res.status >= 400
+          ? upstreamDetail(res.status, res.body)
+          : await presetFailure(deps.ha, id, service, data, since);
+        log('allow', id, detail ?? undefined);
+        return { ok: !detail, upstream_status: res.status, ...(detail ? { error: detail } : {}) };
       }
       case 'request_confirmation': {
         const id = String(input.entity_id ?? '');
