@@ -70,6 +70,9 @@ struct WebShellView: UIViewRepresentable {
         // Audiobooks: its presence is what makes web/assets/books-player.js
         // hand a book to the native player (BookAudio) instead of <audio>.
         controller.add(context.coordinator, name: "casaAudio")
+        // Films on the phone: its presence is what makes the page offer
+        // Download (web/assets/movies-downloads.js, DownloadManager).
+        controller.add(context.coordinator, name: "casaDownloads")
         config.userContentController = controller
 
         let web = WKWebView(frame: .zero, configuration: config)
@@ -81,6 +84,7 @@ struct WebShellView: UIViewRepresentable {
         web.underPageBackgroundColor = casaGround
         web.navigationDelegate = context.coordinator
         context.coordinator.web = web
+        DownloadsRoute.shared.reload = { [weak coordinator = context.coordinator] in coordinator?.load() }
         composer.web = web
         web.load(URLRequest(url: URL(string: casaOrigin)!))
         return web
@@ -129,6 +133,28 @@ struct WebShellView: UIViewRepresentable {
             web.load(URLRequest(url: url))
         }
 
+        private var failed: URL?
+
+        /// The page that did not load, again (OfflineView "Try Again").
+        func load() {
+            guard let url = failed ?? URL(string: casaOrigin + lastPath) else { return }
+            web?.load(URLRequest(url: url))
+        }
+
+        /// Nothing came back at all: say why instead of showing a black screen.
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let e = error as NSError
+            // Replaced by a newer load, or handed to another app: not failures.
+            if e.domain == NSURLErrorDomain, e.code == NSURLErrorCancelled { return }
+            if e.domain == "WebKitErrorDomain" { return }
+            #if DEBUG
+            // The UI tests load a closed port on purpose and look at the shell itself.
+            if ProcessInfo.processInfo.arguments.contains("-casa-ui-test") { return }
+            #endif
+            failed = e.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+            DownloadsRoute.shared.offline = e.localizedDescription
+        }
+
         /// Keep everything on our own origin inside the app; send anything else
         /// (a Jellyfin link, a support page) to Safari rather than trapping the
         /// user in a webview with no chrome.
@@ -165,6 +191,7 @@ struct WebShellView: UIViewRepresentable {
         /// open until it says so. The drafts stay; only the bar goes.
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             composer.pageReplaced()
+            DownloadsRoute.shared.offline = nil
             // Only if a book was ever played: never builds the player here.
             BookAudio.instance?.pageReplaced()
         }
@@ -239,6 +266,18 @@ struct WebShellView: UIViewRepresentable {
                     self?.web?.evaluateJavaScript("window.casaAudioEvent&&window.casaAudioEvent(\(json));")
                 }
                 audio.handle(body, pageHost: host)
+                return
+            }
+            if message.name == "casaDownloads" {
+                // The real house only: the reviewer demo has nothing to download.
+                guard message.frameInfo.isMainFrame,
+                      message.frameInfo.securityOrigin.host == URL(string: casaOrigin)?.host,
+                      let body = message.body as? [String: Any] else { return }
+                let downloads = DownloadManager.shared
+                downloads.emit = { [weak self] json in
+                    self?.web?.evaluateJavaScript("window.casaDownloadsEvent&&window.casaDownloadsEvent(\(json));")
+                }
+                downloads.handle(body)
                 return
             }
             guard let body = message.body as? [String: Any],

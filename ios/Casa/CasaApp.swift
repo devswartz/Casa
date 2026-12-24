@@ -41,6 +41,7 @@ struct CasaApp: App {
                 if let p = ShareHandoff.pendingPath() { router.path = p }
                 CollectorController.shared.applicationDidBecomeActive()
                 AppDelegate.refreshGlanceSurfaces()
+                DownloadManager.shared.foreground()
             }
     }
 
@@ -72,6 +73,7 @@ struct CasaApp: App {
 private struct ShellLayout: View {
     @ObservedObject var router: Router
     @ObservedObject var composer: ComposerModel
+    @ObservedObject var downloads = DownloadsRoute.shared
 
     var body: some View {
         let open = composer.page.open
@@ -85,6 +87,9 @@ private struct ShellLayout: View {
         }
         // Under the web view while it resizes for the bar: dark, never the system's white (WebShellView casaGround).
         .background(Color(casaGround).ignoresSafeArea())
+        // Casa itself did not load (no connection, server down): why, and the way to what is on the phone.
+        .overlay { if let why = downloads.offline { OfflineView(reason: why, route: downloads) } }
+        .sheet(isPresented: $downloads.showing) { DownloadsView() }
         .animation(.easeOut(duration: 0.2), value: open)
     }
 }
@@ -194,6 +199,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         /* The heartbeat's BG refresh handler must be registered before this
            method returns, or iOS never delivers the task (CollectorHeartbeat). */
         CollectorHeartbeat.register()
+        // Transfers that went on without the app report here (DownloadManager).
+        DownloadManager.shared.start()
 
         /*
          * Audio that keeps playing with the screen locked (2026-12-02). With
@@ -407,8 +414,20 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
+        if DownloadManager.owns(session: identifier) {
+            return DownloadManager.shared.handleEvents(session: identifier, completion: completionHandler)
+        }
         CollectorUploader.shared.backgroundEventsCompletion = completionHandler
         CollectorUploader.shared.prepare()
+    }
+
+    /// As Info.plist says (iPhone: portrait), except while a downloaded film is on screen.
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        if UIDevice.current.userInterfaceIdiom == .pad { return .all }
+        return DownloadPlayer.isOpen ? .allButUpsideDown : .portrait
     }
 
     /// Tapping a notification carries a `casa://` target in its payload.
