@@ -1,8 +1,62 @@
 # Offline downloads for Movies & TV: scope
 
-Status: **design only, nothing built** (2026-12-24). Evidence labels: **[measured]** = run
-against the live server that day, **[code]** = read in this repo, **[docs]** = vendor
-documentation or developer forums, **[assumed]** = needs the device test in Phase 0.
+Status: **built, not released** (2026-12-24). Phases 1 to 3 are done; 3b (home-speed
+downloads) is not. Devon chose no device test, 1080p by default, and cellular allowed.
+**Nothing has run on a real iPhone or been compiled by Xcode yet.** The section "As built"
+is current; the sections after it are the original scope, kept for the evidence, and "As
+built" wins where they differ. Evidence labels: **[measured]** = run against the live
+server that day, **[code]** = read in this repo, **[docs]** = vendor documentation or
+developer forums, **[assumed]** = not proven.
+
+## As built
+
+| Part | Where |
+|---|---|
+| Routes | `docs/movies-tv-api.md`, "Offline downloads" |
+| Server rules (sizes, tickets, slots, newest wins) | `src/movies-offline.ts` |
+| Download button, sheet, season and next 3 | `web/assets/movies-downloads.js` |
+| Phone rules and records, tested on Linux | `ios/Casa/DownloadCore.swift`, `ios/LinuxTests/downloads.sh` |
+| Transfers | `ios/Casa/DownloadManager.swift` |
+| Player, Downloads screen, "Casa could not be loaded" | `DownloadPlayer.swift`, `DownloadsView.swift` |
+
+**What changed from the scope**
+
+- **H.264, not HEVC**, for converted copies: the HEVC playlist mislabels its bit depth.
+- **1080p needs about 4.85 Mbit/s**, not 4: below that Jellyfin drops the picture to 720p by
+  itself. A 2h07 film is about **5.2 GB**, not 3.8. Small (720p) is about 2.4 Mbit/s. **[measured]**
+- **Cellular is on by default.** A setting turns it off. From 300 MB the app asks first, with
+  the size: Download Now, Wait for Wi-Fi or Cancel. A download begun on Wi-Fi goes on over
+  cellular while the setting is on.
+- **Tickets.** The page gets a signed ticket, and the app trades it for a fresh URL when the
+  download really starts. Queued items therefore hold no server key and survive a key change.
+- Pause, resume, delete and play are on the native screen, not in the bridge.
+- **AV1 with HDR is refused**, with the reason: Jellyfin here converts it with wrong colours.
+  Today that is one title. Streaming it to a device without AV1 has the same fault.
+
+**Behaviour to know**
+
+- One title at a time. A paused one holds the queue.
+- A failed transfer starts again from the beginning. Force-quitting Casa stops it.
+- "Wait for Wi-Fi" starts when Casa is next open on Wi-Fi, not by itself in the background.
+  The same goes for a retry after "someone is already downloading".
+- A finished file counts as Ready only if iOS says it plays offline and it has at least 97% of the
+  running time. Files iOS removed show "Removed by iOS".
+- Watched means 90%, as in Jellyfin. "Delete after watching" is off by default and acts when
+  the player closes.
+- Positions go from the phone to casa. The phone does not fetch a newer position from casa.
+- Signing out hides a person's downloads and keeps the files.
+- Streaming fix made on the way: Jellyfin ignored the chosen audio and subtitle track unless
+  `MediaSourceId` was sent, so `play()` now sends it.
+
+**To check on the first real iPhone build**
+
+1. Xcode builds it and the unit tests pass.
+2. A copied episode and a converted film finish with the phone locked.
+3. Both play in airplane mode, with the chosen subtitles, and turn to landscape.
+4. The cellular question appears, and Wait for Wi-Fi waits.
+5. Force-quit shows the stopped message; Download again works.
+6. Opening Casa with no network shows "Casa could not be loaded" with Downloads.
+7. A position watched offline appears in Jellyfin afterwards, for the right person.
 
 ## Recommendation
 

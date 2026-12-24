@@ -160,6 +160,33 @@ belongs to a *different* person; the report is skipped so it cannot land in
 their history (the transcode is still stopped, resume still saved). Show
 `warning` if present.
 
+## Offline downloads (CasaHub app)
+
+Design and limits: `docs/manager/offline-downloads.md`. Code: `src/movies-offline.ts`
+(rules), `src/movies.ts` (`offline downloads`), `web/assets/movies-downloads.js`,
+`ios/Casa/Download*.swift`. `GET /status` has `offline: bool`; the page shows Download
+only when it is true **and** the app has the `casaDownloads` bridge.
+
+| Route | Auth | Body | Answer |
+|---|---|---|---|
+| `GET /api/v1/movies/items/:id/download` | session | | `{ item, options, audio, subtitles, image_subtitles }`; an option is `{ quality, copy, height, video_bitrate, estimated_bytes }` or `{ quality, unavailable: "why" }` |
+| `POST /api/v1/movies/items/:id/download` | session | `{ quality: "standard"\|"small"\|"original", audio_index?, subtitle_index? }` | `{ ticket, person, item, quality, copy, height, video_bitrate, estimated_bytes, audio, subtitle }` |
+| `POST /api/v1/s/movies/download/start` | ticket | `{ ticket, phone }` | `{ download_id, url, … }`; `url` is an HLS playlist on Jellyfin's public address |
+| `POST /api/v1/s/movies/download/end` | ticket | `{ ticket, download_id }` | `{ ok: true }`; stops Jellyfin's conversion and frees the slot |
+| `POST /api/v1/s/movies/download/progress` | ticket per event | `{ events: [{ event_id, ticket, position_sec, played, occurred_at }] }`, 1 to 100 | `{ results: [{ event_id, result, reason? }] }`; result `applied`, `older`, `ignored`, `gone` or `rejected` |
+
+- The **ticket** is signed by casa and fixes the person, title, quality and tracks for 400
+  days. The app needs no login to use it, so a queued download can start and a position can
+  be sent when the web session has expired. It opens nothing else.
+- The `url` contains the server's Jellyfin key, like a streaming URL. Fetch it at the moment
+  of starting; never store it.
+- One conversion per person and two in total; a slot lapses after 3 h.
+- Progress is safe to repeat. The newest of the phone and Jellyfin wins, and "watched" is
+  never taken back.
+- Errors: 403 `bad_ticket`, 409 (someone is already downloading), 422 (this title cannot be
+  downloaded this way), 507 (Jellyfin's disk is too full), 502 (Jellyfin). All have `reason`.
+- The reviewer demo reports `offline: false`.
+
 ## Discover and requests (Jellyseerr)
 
 | Method & path | Query / body | Response |
