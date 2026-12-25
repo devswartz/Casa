@@ -74,7 +74,8 @@ function make(o = {}) {
   return { gen, hub, library, data };
 }
 const who = { owner: 'runner:ct105/wkr', saved_by: 'worker wkr00000 · Cribbage board@ct105', project: 'Cribbage board' };
-const settle = async (gen, id) => { for (let i = 0; i < 400; i++) { const j = gen.get(id); if (j.state === 'done' || j.state === 'failed') return j; await new Promise((r) => setTimeout(r, 2)); } throw new Error('job never finished'); };
+// A deadline, not a number of polls: the job does real work (thumbnails, disk), slow on a busy machine.
+const settle = async (gen, id, ms = 30_000) => { for (const t = Date.now(); Date.now() - t < ms;) { const j = gen.get(id); if (j.state === 'done' || j.state === 'failed') return j; await new Promise((r) => setTimeout(r, 2)); } throw new Error('job never finished'); };
 
 test('the workflow file: every input points into the graph; parameters fill it; bw keeps the threshold chain, raw drops it', () => {
   const p = parseParams({ prompt: 'oak leaf border', width: 1000, height: 513, seed: 42 }, W);

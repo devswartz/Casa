@@ -37,6 +37,8 @@ const { harnessCall, harnessRun, harnessFile, harnessJob, harnessSave, harnessCa
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const CHUNK = 8 * 1024 * 1024;
+/** Waits on the condition, not on a number of polls: the job does real work (thumbnails, disk), slow on a busy machine. */
+const until = async (p, ms = 30_000) => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error(`timed out waiting for: ${p}`); await new Promise((r) => setTimeout(r, 2)); } };
 
 /** A fake harnessd: the /v1 API casa uses, state in memory, token + Host checked. */
 async function fakeDaemon(o = {}) {
@@ -390,7 +392,7 @@ test('a job left running is saved by casa\'s watcher when it finishes, even if n
     const j = (await post(s, 'run', { sid: SID, steps: [{ engine: 'geometry', op: 'repair' }], project: 'Cribbage board' })).json();
     assert.equal(j.state, 'running');
     s.daemon.st.jobs.get(j.id).state = 'done';
-    for (let i = 0; i < 200 && !s.daemon.st.jobs.get(j.id).outputs[0].library; i++) await new Promise((r) => setTimeout(r, 5));
+    await until(() => s.daemon.st.jobs.get(j.id).outputs[0].library);
     assert.equal(s.library.list().length, 1);
     assert.ok(s.daemon.st.jobs.get(j.id).outputs[0].library.item_id);
   } finally { await s.close(); }
@@ -404,13 +406,13 @@ test('imagegen and the GPU lease: waits visibly behind a harness job, then runs 
     s.daemon.st.lock = 'job hj_20261206_143210_a3f9c1/step shape';
     const j0 = await gen.generate({ prompt: 'oak', project: 'Cribbage board' }, { owner: 'runner:ct105/x', saved_by: 'w', project: 'Cribbage board' });
     let j = gen.get(j0.id);
-    for (let i = 0; i < 200 && !j.waiting_for; i++) await new Promise((r) => setTimeout(r, 2));
+    await until(() => j.waiting_for);
     assert.equal(j.state, 'queued'); assert.equal(j.waiting_for, 'waiting for harness job hj_20261206_143210_a3f9c1/step shape');
     assert.ok(!s.hub.comfy?.includes('/prompt'), 'nothing sent to ComfyUI while the harness holds the GPU');
     s.daemon.st.lock = null;
-    for (let i = 0; i < 400 && j.state !== 'done' && j.state !== 'failed'; i++) await new Promise((r) => setTimeout(r, 2));
+    await until(() => ['done', 'failed'].includes(j.state));
     assert.equal(j.state, 'done', j.error); assert.equal(j.gpu_lease, 'held'); assert.equal(j.waiting_for, null);
-    for (let i = 0; i < 100 && s.daemon.st.lock; i++) await new Promise((r) => setTimeout(r, 2));
+    await until(() => !s.daemon.st.lock);
     assert.equal(s.daemon.st.lock, null, 'lease released after the job');
     assert.deepEqual([...new Set(s.daemon.st.leases.map((l) => l.split(' ')[0]))].sort(), ['acquire', 'release']);
     assert.ok(s.hub.comfy.indexOf('/free') < s.hub.comfy.length && s.daemon.st.leases.at(-1) === `release imagegen:${j.id}`);
@@ -418,11 +420,11 @@ test('imagegen and the GPU lease: waits visibly behind a harness job, then runs 
     await s.daemon.close();
     const k0 = await gen.generate({ prompt: 'leaf', project: 'Cribbage board' }, { owner: 'runner:ct105/x', saved_by: 'w', project: 'Cribbage board' });
     const k = gen.get(k0.id);
-    for (let i = 0; i < 400 && k.state !== 'done' && k.state !== 'failed'; i++) await new Promise((r) => setTimeout(r, 2));
+    await until(() => ['done', 'failed'].includes(k.state));
     assert.equal(k.state, 'done', k.error); assert.match(k.gpu_lease, /^not used: the harness on this machine could not be asked/);
     assert.ok(logs.some((m) => m.includes(`job ${k.id} goes ahead without the harness GPU lease`)));
     assert.ok(s.logs.some((m) => /GPU lease acquire for imagegen:[0-9a-f]+ skipped: the harness on Home PC is not answering: harnessd is not running/.test(m)));
-  } finally { s.harness.close(); await s.f.close(); }
+  } finally { await s.close(); }
 });
 
 test('a session holding the GPU lock itself is refused a job (own_lock) before anything reaches the PC', async () => {
