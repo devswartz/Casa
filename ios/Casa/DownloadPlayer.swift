@@ -14,6 +14,7 @@ final class DownloadPlayer: NSObject, AVPlayerViewControllerDelegate {
     static var isOpen: Bool { current != nil }
 
     private let record: String
+    private let runtime: Double
     private let player: AVPlayer
     private let screen = AVPlayerViewController()
     private var ticks: Any?
@@ -23,14 +24,15 @@ final class DownloadPlayer: NSObject, AVPlayerViewControllerDelegate {
         guard current == nil, let path = r.path, let top = DownloadManager.topController() else { return }
         BookAudio.instance?.pause()
         try? AVAudioSession.sharedInstance().setActive(true)
-        let p = DownloadPlayer(record: r.id, asset: AVURLAsset(url: DownloadManager.file(path)))
+        let p = DownloadPlayer(record: r.id, runtime: r.runtime, asset: AVURLAsset(url: DownloadManager.file(path)))
         current = p
         top.present(p.screen, animated: true)
         p.begin(at: r.position, subtitle: r.subtitle)
     }
 
-    private init(record: String, asset: AVURLAsset) {
+    private init(record: String, runtime: Double, asset: AVURLAsset) {
         self.record = record
+        self.runtime = runtime
         player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         super.init()
         screen.player = player
@@ -81,13 +83,19 @@ final class DownloadPlayer: NSObject, AVPlayerViewControllerDelegate {
         guard Self.current === self else { return }
         player.pause()
         // Without `ticks` it never began playing, so there is no position to save.
-        if let ticks { player.removeTimeObserver(ticks); save(player.currentTime().seconds) }
+        var toTheEnd = false
+        if let ticks {
+            player.removeTimeObserver(ticks)
+            let at = player.currentTime().seconds
+            save(at)
+            toTheEnd = DownloadRules.watched(position: at, runtime: runtime)
+        }
         if let ended { NotificationCenter.default.removeObserver(ended) }
         ticks = nil
         ended = nil
         screen.player = nil
         Self.current = nil
         DownloadManager.topController()?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        DownloadManager.shared.stoppedWatching(record)
+        DownloadManager.shared.stoppedWatching(record, toTheEnd: toTheEnd)
     }
 }

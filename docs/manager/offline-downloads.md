@@ -35,14 +35,19 @@ developer forums, **[assumed]** = not proven.
 
 **Behaviour to know**
 
-- One title at a time. A paused one holds the queue.
+- One title at a time. A paused one holds the queue, also when it belongs to the other person
+  on the same phone, who is not told why.
+- On cellular, a title that waits for Wi-Fi lets a later one that need not go first. Its
+  "Download now" button takes the wait back.
+- Woken before the phone's first unlock, the app cannot read the list. It leaves the file
+  alone, saves nothing, and tries again when opened.
 - A failed transfer starts again from the beginning. Force-quitting Casa stops it.
 - "Wait for Wi-Fi" starts when Casa is next open on Wi-Fi, not by itself in the background.
   The same goes for a retry after "someone is already downloading".
 - A finished file counts as Ready only if iOS says it plays offline and it has at least 97% of the
   running time. Files iOS removed show "Removed by iOS".
 - Watched means 90%, as in Jellyfin. "Delete after watching" is off by default and acts when
-  the player closes.
+  the player closes at or past 90%; closing a rewatch early keeps the file.
 - Positions go from the phone to casa. The phone does not fetch a newer position from casa.
 - Signing out hides a person's downloads and keeps the files.
 - Streaming fix made on the way: Jellyfin ignored the chosen audio and subtitle track unless
@@ -57,6 +62,14 @@ developer forums, **[assumed]** = not proven.
 5. Force-quit shows the stopped message; Download again works.
 6. Opening Casa with no network shows "Casa could not be loaded" with Downloads.
 7. A position watched offline appears in Jellyfin afterwards, for the right person.
+8. Closing the player with its X and with a swipe both save the position, and another title
+   plays afterwards. The code relies on `willEndFullScreenPresentation` being called for a
+   player presented this way, which Apple does not document.
+9. Pause, wait a few minutes, resume: Apple does not document `suspend()` for these transfers.
+10. On iOS 17 a finished file is found (`didFinishDownloadingTo`); iOS 18 and later also use
+    `willDownloadTo`.
+11. With several titles queued and the phone locked, see when the next one starts: Apple says
+    a transfer started in the background may be put off by iOS.
 
 ## Recommendation
 

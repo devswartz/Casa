@@ -72,13 +72,13 @@ final class DownloadCoreTests: XCTestCase {
 
     func testOneAtATimeAndAPausedOneHoldsTheQueue() {
         var i = index([rec("1"), rec("2")])
-        XCTAssertEqual(i.next()?.id, "1")
+        XCTAssertEqual(i.next(onCellular: false)?.id, "1")
         i.update("1") { $0.state = .downloading }
-        XCTAssertNil(i.next())
+        XCTAssertNil(i.next(onCellular: false))
         i.update("1") { $0.state = .paused }
-        XCTAssertNil(i.next())
+        XCTAssertNil(i.next(onCellular: false))
         i.update("1") { $0.state = .failed }
-        XCTAssertEqual(i.next()?.id, "2")
+        XCTAssertEqual(i.next(onCellular: false)?.id, "2")
     }
 
     func testCellularAsksOnlyWhenLargeAllowedAndOnCellular() {
@@ -145,13 +145,41 @@ final class DownloadCoreTests: XCTestCase {
     func testStoreKeepsAnUnreadableFileAndSaysSo() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = DownloadStore(folder: dir)
-        XCTAssertNil(store.load().problem)
+        XCTAssertNil(try store.load().problem)
         var i = index([rec("1")]); i.settings.cellular = false
         try store.save(i)
-        XCTAssertEqual(store.load().0, i)
+        XCTAssertEqual(try store.load().0, i)
         try Data("{".utf8).write(to: store.file)
-        XCTAssertNotNil(store.load().problem)
+        XCTAssertNotNil(try store.load().problem)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.contains("unreadable") }.count, 1)
         try FileManager.default.removeItem(at: dir)
+    }
+
+    func testOnCellularOneThatWaitsForWifiLetsAnotherGoFirst() {
+        var a = rec("1"); a.wifiOnly = true
+        var i = index([a, rec("2")])
+        XCTAssertEqual(i.next(onCellular: true)?.id, "2")
+        XCTAssertEqual(i.next(onCellular: false)?.id, "1")
+        i.settings.cellular = false
+        XCTAssertEqual(i.next(onCellular: true)?.id, "1", "nothing may go: the first is the one that says why")
+    }
+
+    func testPathIsKeptRelativeToHome() {
+        let home = "/var/mobile/Containers/Data/Application/A1"
+        for p in ["Library/x.movpkg", home + "/Library/x.movpkg", "/private" + home + "/Library/x.movpkg"] {
+            XCTAssertEqual(DownloadRules.relative(p, home: home), "Library/x.movpkg")
+            XCTAssertEqual(DownloadRules.relative(p, home: "/private" + home + "/"), "Library/x.movpkg")
+        }
+        XCTAssertEqual(DownloadRules.relative(home + "2/x", home: home), home + "2/x")
+    }
+
+    /// Before the first unlock after a restart the file is there and cannot be read.
+    func testStoreLeavesAFileItCannotReadNow() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DownloadStore(folder: dir)
+        try FileManager.default.createDirectory(at: store.file, withIntermediateDirectories: true)   // reading a folder fails
+        XCTAssertThrowsError(try store.load())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["downloads.json"])
     }
 }

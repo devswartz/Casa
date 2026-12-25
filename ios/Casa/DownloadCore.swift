@@ -130,6 +130,15 @@ enum DownloadRules {
         onCellular && settings.cellular && bytes >= largeOnCellular
     }
 
+    /// Relative to the app's home directory, whichever way iOS wrote the location:
+    /// already relative, absolute, or absolute through the /private link.
+    static func relative(_ path: String, home: String) -> String {
+        func plain(_ p: String) -> String { p.hasPrefix("/private/") ? String(p.dropFirst("/private".count)) : p }
+        let base = plain(home.hasSuffix("/") ? home : home + "/")
+        let full = plain(path)
+        return full.hasPrefix(base) ? String(full.dropFirst(base.count)) : path
+    }
+
     static func watched(position: Double, runtime: Double) -> Bool {
         runtime > 0 && position >= runtime * watchedAt
     }
@@ -197,10 +206,14 @@ struct DownloadIndex: Codable, Equatable {
         return .added(fresh.map(\.id))
     }
 
+    func needsWifi(_ r: DownloadRecord) -> Bool { r.wifiOnly || !settings.cellular }
+
     /// The next one to transfer. One at a time, and a paused one holds the queue: it owns the server's converter.
-    func next() -> DownloadRecord? {
+    /// On cellular, one that waits for Wi-Fi lets a later one that need not go first.
+    func next(onCellular: Bool) -> DownloadRecord? {
         if records.contains(where: { $0.state == .downloading || $0.state == .paused }) { return nil }
-        return records.first { $0.state == .waiting }
+        let waiting = records.filter { $0.state == .waiting }
+        return waiting.first { !onCellular || !needsWifi($0) } ?? waiting.first
     }
 
     /// Records a position. One event per title is enough: the newest says it all.
@@ -286,10 +299,13 @@ struct DownloadStore {
     let folder: URL
     var file: URL { folder.appendingPathComponent("downloads.json") }
 
-    func load() -> (DownloadIndex, problem: String?) {
+    /// Throws when the file is there but iOS will not hand it over now: after a
+    /// restart, until the phone is first unlocked. That file is fine, so it stays.
+    func load() throws -> (DownloadIndex, problem: String?) {
         guard FileManager.default.fileExists(atPath: file.path) else { return (DownloadIndex(), nil) }
+        let data = try Data(contentsOf: file)
         do {
-            return (try JSONDecoder().decode(DownloadIndex.self, from: Data(contentsOf: file)), nil)
+            return (try JSONDecoder().decode(DownloadIndex.self, from: data), nil)
         } catch {
             let aside = folder.appendingPathComponent("downloads-unreadable-\(Int(Date().timeIntervalSince1970)).json")
             try? FileManager.default.moveItem(at: file, to: aside)

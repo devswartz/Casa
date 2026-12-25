@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Network
 import UIKit
 
@@ -52,19 +53,24 @@ final class DownloadManager: NSObject, ObservableObject {
     private var retry: Timer?
 
     private var onCellular: Bool { path.map { $0.usesInterfaceType(.cellular) || $0.isExpensive } ?? false }
-    private var connected: Bool { path.map { $0.status == .satisfied } ?? true }
+    private var connected: Bool { path?.status == .satisfied }
 
     // MARK: - life
 
     /// At every launch, before iOS delivers a finished transfer. Creates the
-    /// sessions only for someone who has downloads.
+    /// sessions only for someone who has downloads. Until the list has been read
+    /// nothing is saved and no session is made; the next call tries again.
     func start() {
         guard !started else { return }
+        do { (index, problem) = try store.load() } catch {
+            problem = "The list of downloads could not be read: \(error.localizedDescription)"
+            return
+        }
         started = true
-        (index, problem) = store.load()
         net.pathUpdateHandler = { [weak self] p in
             MainActor.assumeIsolated {
                 self?.path = p
+                self?.tell()
                 self?.advance()
             }
         }
@@ -77,25 +83,34 @@ final class DownloadManager: NSObject, ObservableObject {
     func handleEvents(session identifier: String, completion: @escaping () -> Void) {
         completions[identifier] = completion
         start()
-        if let lane = Lane(rawValue: identifier) { _ = session(lane) }
+        // Without the list a finished file would look like nobody's and be deleted.
+        if started, let lane = Lane(rawValue: identifier) { _ = session(lane) }
     }
 
     /// The app came to the front: what iOS may have changed meanwhile, then anything waiting.
     func foreground() {
         start()
+        guard started else { return }
         refresh()
+        // Woken before the list could be read: its sessions are still to be made.
+        for id in completions.keys { if let lane = Lane(rawValue: id) { _ = session(lane) } }
         sync()
         advance()
     }
 
-    private func refresh() {
+    private func measure() {
         let values = try? URL.homeDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         free = values?.volumeAvailableCapacityForImportantUsage
+    }
+
+    private func refresh() {
+        measure()
         index.missing { FileManager.default.fileExists(atPath: Self.file($0).path) }
         save()
     }
 
     private func save(note: String? = nil) {
+        guard started else { return }       // never over a list that was not read
         do { try store.save(index) } catch {
             problem = "The list of downloads could not be saved: \(error.localizedDescription)"
         }
@@ -113,6 +128,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func handle(_ body: [String: Any]) {
         start()
+        guard started else { return tell(note: problem) }
         switch body["type"] as? String {
         case "hello":
             guard let person = body["person"] as? String, !person.isEmpty else { return }
@@ -229,10 +245,10 @@ final class DownloadManager: NSObject, ObservableObject {
         save()
     }
 
-    /// The player closed.
-    func stoppedWatching(_ id: String) {
+    /// The player closed. `toTheEnd`: this viewing got there; an earlier one does not count.
+    func stoppedWatching(_ id: String, toTheEnd: Bool) {
         sync()
-        if index.settings.deleteWatched, index.record(id)?.played == true { delete([id]) }
+        if index.settings.deleteWatched, toTheEnd { delete([id]) }
     }
 
     // MARK: - files
@@ -262,8 +278,14 @@ final class DownloadManager: NSObject, ObservableObject {
         let to = store.poster(id)
         api.dataTask(with: url) { data, response, _ in
             guard let data, (response as? HTTPURLResponse)?.statusCode == 200, UIImage(data: data) != nil else { return }
-            try? data.write(to: to, options: .atomic)
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.objectWillChange.send() } }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard self.index.record(id) != nil, (try? data.write(to: to, options: .atomic)) != nil else { return }
+                    // Fetched. The changed record is also what redraws its row.
+                    self.index.update(id) { $0.poster = nil }
+                    self.save()
+                }
+            }
         }.resume()
     }
 
@@ -327,22 +349,24 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: - the queue
 
+    /// Not before iOS has said what network this is; that calls here too.
     private func advance() {
-        guard started, starting == nil, let r = index.next() else { return }
-        let wait = r.wifiOnly || !index.settings.cellular
+        guard started, path != nil, starting == nil, let r = index.next(onCellular: onCellular) else { return }
+        let wait = index.needsWifi(r)
         if !connected || (wait && onCellular) {
             return hold(r.id, connected ? "Waiting for Wi-Fi. Open Casa on Wi-Fi to start it." : "Waiting for a connection.")
         }
+        measure()
         if let free, let why = DownloadRules.noRoom(need: r.estimatedBytes, free: free) { return fail(r.id, why) }
 
         starting = r.id
-        let background = UIApplication.shared.beginBackgroundTask(withName: "casa-download-start")
+        let time = BackgroundTime("casa-download-start")
         Task {
             await begin(r, lane: wait ? .wifi : .any)
             starting = nil
-            UIApplication.shared.endBackgroundTask(background)
             // Nothing to do if it is running or waits for a retry; goes on if it failed or was deleted.
-            if index.next()?.id != r.id { advance() }
+            if index.next(onCellular: onCellular)?.id != r.id { advance() }
+            time.end()
         }
     }
 
@@ -443,9 +467,9 @@ final class DownloadManager: NSObject, ObservableObject {
             tick()
             try? await Task.sleep(for: .seconds(3))
             // Arrived, but the app ended before it was checked.
-            for r in index.records where r.state == .downloading && r.path != nil && tasks[r.id] == nil { finish(r.id, error: nil) }
+            for r in index.records where (r.state == .downloading || r.state == .paused) && r.path != nil && tasks[r.id] == nil { finish(r.id, error: nil) }
             let known = Set(tasks.keys).union(checking)
-            for r in index.records where r.state == .downloading && !known.contains(r.id) { end(r) }
+            for r in index.records where (r.state == .downloading || r.state == .paused) && !known.contains(r.id) { end(r) }
             index.reconcile(running: known)
             save()
             advance()
@@ -483,7 +507,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     fileprivate func arrived(_ task: URLSessionTask, at location: URL) {
-        let relative = location.relativePath
+        let relative = DownloadRules.relative(location.relativePath, home: URL.homeDirectory.path)
         guard let id = record(of: task)?.id else { return removeFile(relative) }
         index.update(id) { $0.path = relative }
         save()
@@ -498,7 +522,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func finish(_ id: String, error: Error?) {
         guard let r = index.record(id), checking.insert(id).inserted else { return }
         end(r)
-        let background = UIApplication.shared.beginBackgroundTask(withName: "casa-download-finish")
+        let time = BackgroundTime("casa-download-finish")
         Task {
             var why = error.map(Self.words)
             if why == nil {
@@ -515,7 +539,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             refresh()
             advance()
-            UIApplication.shared.endBackgroundTask(background)
+            time.end()
         }
     }
 
@@ -558,6 +582,12 @@ extension DownloadManager: AVAssetDownloadDelegate {
         MainActor.assumeIsolated { arrived(assetDownloadTask, at: location) }
     }
 
+    /// iOS 18 and later say where it goes at the start; the call above is deprecated in iOS 27. Either is enough.
+    @available(iOS 18.0, *)
+    nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, willDownloadTo location: URL) {
+        MainActor.assumeIsolated { arrived(assetDownloadTask, at: location) }
+    }
+
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         MainActor.assumeIsolated { completed(task, error: error) }
     }
@@ -565,6 +595,23 @@ extension DownloadManager: AVAssetDownloadDelegate {
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         let identifier = session.configuration.identifier
         MainActor.assumeIsolated { eventsDone(identifier) }
+    }
+}
+
+/// Time to finish something after the app leaves the screen. iOS kills an app
+/// that has not given it back when it runs out, so that ends it too.
+@MainActor
+private final class BackgroundTime {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init(_ name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { self.end() }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }
 

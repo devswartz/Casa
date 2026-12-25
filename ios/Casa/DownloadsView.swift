@@ -147,7 +147,11 @@ private struct DownloadRow: View {
         case .downloading: icon("pause.circle", "Pause") { downloads.pause(record.id) }
         case .paused: icon("arrow.down.circle", "Resume") { downloads.resume(record.id) }
         case .failed, .removed: icon("arrow.clockwise.circle", "Download again") { downloads.resume(record.id) }
-        case .waiting: EmptyView()
+        case .waiting:
+            // "Wait for Wi-Fi" can be taken back; the setting above rules over it.
+            if record.wifiOnly, downloads.index.settings.cellular {
+                icon("arrow.down.circle", "Download now") { downloads.resume(record.id) }
+            }
         }
     }
 
