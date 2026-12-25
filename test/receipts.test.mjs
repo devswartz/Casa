@@ -176,12 +176,12 @@ test('pdfText + extractReceipt: a Costco PDF is read by the parser, no model nee
   assert.equal(ex.draft.total_cents, 5548);
 });
 
-test('extractReceipt: a Costco PDF that does not add up goes to Claude (PDF block) when configured', async () => {
+test('extractReceipt: a Costco PDF that does not add up goes to Claude (as text) when configured', async () => {
   const pdf = makePdf(WAREHOUSE.trim().split('\n').filter((l) => !/GROUND BEEF/.test(l)));
   const seen = [];
   const ex = await extractReceipt({ kind: 'pdf', buf: pdf }, async (input) => { seen.push(input.kind); return modelReceipt(); }, 'claude-haiku-5-5');
-  assert.deepEqual(seen, ['pdf']);
-  assert.equal(ex.extractor, 'claude-pdf:claude-haiku-5-5');
+  assert.deepEqual(seen, ['text']);
+  assert.equal(ex.extractor, 'claude-pdf-text:claude-haiku-5-5');
   assert.match(ex.draft.warnings[0], /Costco reader did not add up/);
   // Without a key the parser's draft is kept, with the reason shown.
   const alone = await extractReceipt({ kind: 'pdf', buf: pdf }, null, 'm');
@@ -403,7 +403,7 @@ test('routes: a photo with no Claude key fails visibly and is kept; retry with C
   const ok = await withLlm.call('POST', R, jpg, 'vida', { 'content-type': 'application/octet-stream' });
   assert.equal(ok.status, 201);
   assert.equal(ok.body.receipt.extractor, 'claude-vision:claude-haiku-5-5');
-  assert.equal(ok.body.receipt.chain, "Pick 'n Save");
+  assert.equal(ok.body.receipt.chain, 'Kroger');
   const retry = await withLlm.call('POST', `${R}/${ok.body.receipt.id}/retry`, {}, 'vida');
   assert.equal(retry.status, 200);
   assert.equal((await ctx.call('POST', R, Buffer.from('hello'), 'vida', { 'content-type': 'application/octet-stream' })).status, 415);

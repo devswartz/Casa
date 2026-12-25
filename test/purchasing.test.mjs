@@ -139,7 +139,7 @@ test('an outside number needs a chain, and the chain then stays whatever is read
     assert.equal(r.get(id).chain, 'Costco');
     assert.equal(r.db.prepare('SELECT dedupe_key FROM receipts WHERE id = ?').get(id).dedupe_key, 'Costco|2026-12-10|100', 'the duplicate check uses the kept chain');
   }
-  assert.throws(() => r.create({ ...imported, chain: 'Costco', external_id: 'A1' }), /UNIQUE/);
+  assert.throws(() => r.create({ ...imported, chain: 'Costco', external_id: 'A1' }), (e) => e.status === 409 && /already on receipt/.test(e.message));
   const no = await call('PUT', `/${id}`, { chain: 'Aldi' });
   assert.equal(no.status, 409);
   assert.match(no.body.error, /chain cannot be changed/);
@@ -209,7 +209,7 @@ test('an edited line keeps its id and links; a line id from another receipt is n
   assert.notEqual(r.get(b).lines[0].id, l1.id);
   assert.equal(r.get(b).lines[0].line_key, null);
   assert.equal(r.get(a).lines.length, 2);
-  assert.throws(() => { r.create({ source: 'csv', extractor: 'x', file: null, file_type: null, file_sha256: null, visibility: 'household', uploaded_by: 'devon', chain: 'Amazon', external_id: '1' }); r.create({ source: 'csv', extractor: 'x', file: null, file_type: null, file_sha256: null, visibility: 'household', uploaded_by: 'devon', chain: 'Amazon', external_id: '1' }); }, /UNIQUE/);
+  assert.throws(() => { r.create({ source: 'csv', extractor: 'x', file: null, file_type: null, file_sha256: null, visibility: 'household', uploaded_by: 'devon', chain: 'Amazon', external_id: '1' }); r.create({ source: 'csv', extractor: 'x', file: null, file_type: null, file_sha256: null, visibility: 'household', uploaded_by: 'devon', chain: 'Amazon', external_id: '1' }); }, (e) => e.status === 409);
   r.close();
 });
 

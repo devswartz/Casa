@@ -155,7 +155,7 @@ export class LlmSpend {
   /** The banner while a limit is stopping work in this area, else null. */
   notice(area: string): string | null {
     const why = this.reached(area);
-    return why && `${why[0]!.toUpperCase()}${why.slice(1)}, so casa is not asking Claude until it starts again or an admin raises it (Kitchen, Receipts, Claude budget). ${area === 'receipts' ? 'Receipts it could not read are kept and marked "Needs review".' : 'New list items stay as typed.'}`;
+    return why && `${why[0]!.toUpperCase()}${why.slice(1)}, so casa is not asking Claude until it starts again or an admin raises it (Kitchen, Receipts, Claude budget). ${['receipts', 'email', 'backfill'].includes(area) ? 'Receipts and emails it could not read are kept and marked "Needs review".' : 'New list items stay as typed.'}`;
   }
 
   /** An admin sets one of the existing limits. Zero stops all calls it covers. */

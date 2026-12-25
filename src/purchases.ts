@@ -2,7 +2,7 @@
  * Orders and the documents they came from (docs/receipts.md "Orders and
  * documents"): tables shared by the Kitchen and Money, in casa.db.
  *
- * Tables only for now: nothing fills them until mail and order imports exist.
+ * The tables only; src/receipts-intake.ts fills them from emails and order files.
  * A receipt points at its document and its order (`receipts.document_id`,
  * `receipts.order_id`).
  */

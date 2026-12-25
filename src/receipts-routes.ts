@@ -4,11 +4,12 @@ import { join } from 'node:path';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import {
-  ReceiptError, Receipts, headerFor, householdView, last4, scrubRaw, sha256, sureDuplicateNote, toCents,
+  ReceiptError, Receipts, canonChain, headerFor, householdView, last4, scrubRaw, sha256, sureDuplicateNote, toCents,
   type LineIn, type LineKind, type Receipt, type ReceiptDraft, type ReceiptSource,
 } from './receipts.js';
 import { LimitReached, type LlmSpend } from './llm-spend.js';
 import { extractReceipt, normDate, type ReceiptLlm } from './receipts-extract.js';
+import type { Doc, Intake, MailResult } from './receipts-intake.js';
 
 const UPLOAD_MAX = 20 * 1024 * 1024;
 const FILE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', 'image/gif', 'application/pdf', 'application/octet-stream'];
@@ -43,6 +44,8 @@ const TEXT_MIME = 'text/plain; charset=utf-8';
  */
 export function registerReceiptRoutes(app: FastifyInstance, deps: {
   receipts: Receipts;
+  /** Saved emails and the Amazon export; without it those routes do not exist. */
+  intake?: Intake;
   audit: Audit;
   /** The Kitchen surface (404 when closed). */
   surfaceAllowed: (role: string) => boolean;
@@ -100,7 +103,12 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   /** Faults to show above the receipts; what is about bank links only to people with Money access. */
   const notices = (finance: boolean): string[] => {
     const shared = finance ? receipts.sureDuplicates() : [];
-    return [deps.spend?.notice('receipts'), shared.length ? sureDuplicateNote(shared) : null].filter((n): n is string => !!n);
+    const docs = deps.intake?.counts(finance);
+    const limit = deps.spend?.notice('receipts') ?? (docs?.put_off ? deps.spend?.notice('email') ?? deps.spend?.notice('backfill') : null);
+    return [
+      limit, shared.length ? sureDuplicateNote(shared) : null,
+      docs?.attention ? `${docs.attention} imported ${docs.attention === 1 ? 'document needs' : 'documents need'} attention (Kitchen, Receipts, Imports).` : null,
+    ].filter((n): n is string => !!n);
   };
 
   /** The Claude limits and what is spent, for admins only. */
@@ -113,7 +121,14 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     try {
       const llm = deps.llm();
       const ex = await extractReceipt(input, llm && ((i) => llm(i, { receipt_id: id, user: p.user })), deps.model);
-      const check = receipts.saveDraft(id, ex.draft, { extractor: ex.extractor, by: p.user });
+      // The chain's own number says it is a receipt casa has, though the file is another one.
+      const twin = ex.external_id ? receipts.byExternal(ex.draft.chain, ex.external_id) : null;
+      if (twin && twin.id !== id) {
+        const reason = 'This receipt was already added: its own number is on another receipt.';
+        receipts.fail(id, ex.extractor, reason);
+        return { ok: false as const, status: 409, reason, finance, twin: twin.id };
+      }
+      const check = receipts.saveDraft(id, ex.draft, { extractor: ex.extractor, by: p.user, external_id: ex.external_id });
       return { ok: true as const, extractor: ex.extractor, check };
     } catch (e) {
       if (e instanceof LimitReached) {
@@ -151,6 +166,14 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     return reply.code(409).send({ error: seen ? `This receipt was already added (receipt ${id}).` : 'This receipt was already added.', receipt_id: seen ? id : null });
   };
 
+  /** An upload that was not read: its row stays to be tried again, unless it turned out to be a receipt casa already has. */
+  const unread = async (reply: FastifyReply, id: number, r: { status: number; reason: string; twin?: number }, finance: boolean) => {
+    if (r.twin == null) return reply.code(r.status).send({ error: r.reason, receipt_id: id });
+    const gone = receipts.delete(id);
+    if (gone?.file) await unlink(join(receipts.filesDir, gone.file)).catch(() => {});
+    return alreadyAdded(reply, r.twin, finance);
+  };
+
   const visibilityFor = (from: unknown, finance: boolean): 'household' | 'finance' =>
     from === 'money' && finance ? 'finance' : 'household';
 
@@ -166,7 +189,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
       if (added) return alreadyAdded(reply, id, finance);
       const r = await readInto(id, { kind: kind.kind, buf }, p, finance);
       log(p, 'POST /api/v1/receipts', String(id), { bytes: buf.length, kind: kind.kind, from: req.query?.from ?? null, ok: r.ok, extractor: r.ok ? r.extractor : null });
-      if (!r.ok) return reply.code(r.status).send({ error: r.reason, receipt_id: id });
+      if (!r.ok) return unread(reply, id, r, finance);
       return reply.code(201).send(out(receipts.get(id)!, finance, { check: r.check }));
     }));
   });
@@ -181,7 +204,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     if (added) return alreadyAdded(reply, id, finance);
     const r = await readInto(id, { kind: 'text', text }, p, finance);
     log(p, 'POST /api/v1/receipts/text', String(id), { chars: text.length, ok: r.ok });
-    if (!r.ok) return reply.code(r.status).send({ error: r.reason, receipt_id: id });
+    if (!r.ok) return unread(reply, id, r, finance);
     return reply.code(201).send(out(receipts.get(id)!, finance, { check: r.check }));
   }));
 
@@ -210,6 +233,71 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     if (!res.ok) return reply.code(res.status).send({ error: res.reason, receipt_id: r.id });
     return out(receipts.get(r.id)!, finance, { check: res.check });
   }));
+
+  /* ------------------------------------------------------------- imports */
+
+  if (deps.intake) {
+    const intake = deps.intake;
+    /** One audit row per email: where it came from and what became of it, never its subject or text. */
+    const logMail = (p: Principal, method: string, m: MailResult) => audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui', method, target: m.document_id == null ? null : String(m.document_id),
+      params: { domain: m.domain, bytes: m.bytes, dkim: m.dkim, outcome: m.outcome, event: m.event, receipt_id: m.receipt_id },
+      decision: m.outcome === 'ignored' || m.dkim === 'fail' ? 'deny' : 'allow', reason: m.reason ?? 'receipts',
+    });
+    const mailView = ({ domain: _d, dkim: _k, bytes: _b, visibility, ...m }: MailResult, finance: boolean) =>
+      (visibility === 'finance' && !finance ? { ...m, document_id: null, receipt_id: null, event: null, reason: 'It is about an order kept under Money.' } : m);
+    const docView = (d: Doc) => ({
+      id: d.id, kind: d.kind, chain: d.chain, received_at: d.received_at, status: d.status, reason: d.error, visibility: d.visibility,
+      kept: !!d.file, can_retry: d.kind === 'email' && !!d.file && (d.status === 'needs_review' || d.status === 'error'),
+    });
+    /** The document as this person may see it, like the list. */
+    const loadDoc = (v: unknown, finance: boolean): Doc | null => {
+      const id = idOf(v);
+      const d = id ? intake.doc(id) : null;
+      return d && (finance || (d.visibility === 'household' && d.status !== 'quarantined')) ? d : null;
+    };
+
+    app.register(async (sub) => {
+      sub.addContentTypeParser(['message/rfc822', 'application/mbox', 'application/octet-stream'], { parseAs: 'buffer', bodyLimit: UPLOAD_MAX }, (_req, body, done) => done(null, body));
+      sub.post('/api/v1/receipts/email', { bodyLimit: UPLOAD_MAX }, guard(async (req, reply, p, finance) => {
+        const buf = req.body;
+        if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'Send the saved email (.eml or .mbox) as the request body.' });
+        const all = await intake.email(buf, { user: p.user, visibility: visibilityFor(req.query?.from, finance) });
+        for (const m of all) logMail(p, 'POST /api/v1/receipts/email', m);
+        const n = (o: MailResult['outcome']) => all.filter((m) => m.outcome === o).length;
+        return { counts: { total: all.length, imported: n('imported'), present: n('present'), ignored: n('ignored'), failed: n('failed') }, messages: all.map((m) => mailView(m, finance)) };
+      }));
+    });
+
+    app.register(async (sub) => {
+      sub.addContentTypeParser(['text/csv', 'application/octet-stream'], { parseAs: 'buffer', bodyLimit: UPLOAD_MAX }, (_req, body, done) => done(null, body));
+      sub.post('/api/v1/receipts/import/amazon', { bodyLimit: UPLOAD_MAX }, fguard(async (req, reply, p) => {
+        const buf = req.body;
+        if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'Send the Amazon order history file (CSV) as the request body.' });
+        const dry = req.query?.dry_run === '1' || req.query?.dry_run === 'true';
+        const r = intake.csv(buf, { user: p.user, dry });
+        log(p, 'POST /api/v1/receipts/import/amazon', 'Amazon', { bytes: buf.length, dry_run: dry, rows: r.rows, receipts: r.receipts });
+        return r;
+      }));
+    });
+
+    app.get('/api/v1/receipts/documents', guard(async (_req, _reply, _p, finance) => ({ documents: intake.documents(finance).map(docView), total: intake.counts(finance).total })));
+
+    app.post('/api/v1/receipts/documents/:id/retry', guard(async (req, reply, p, finance) => {
+      const d = loadDoc(req.params.id, finance);
+      if (!d) return notFound(reply);
+      const m = await intake.retry(d.id, p.user);
+      logMail(p, 'POST /api/v1/receipts/documents/:id/retry', m);
+      return { message: mailView(m, finance), document: docView(intake.doc(d.id)!) };
+    }));
+
+    app.delete('/api/v1/receipts/documents/:id', guard(async (req, reply, p, finance) => {
+      const d = loadDoc(req.params.id, finance);
+      if (!d || !(await intake.delete(d.id))) return notFound(reply);
+      log(p, 'DELETE /api/v1/receipts/documents/:id', String(d.id), { kind: d.kind, chain: d.chain });
+      return { ok: true };
+    }));
+  }
 
   /* ------------------------------------------------------------- viewing */
 
@@ -271,7 +359,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     if (!cur || !view(cur, finance)) return notFound(reply);
     if (cur.status === 'confirmed') return reply.code(409).send({ error: 'This receipt is confirmed. Reopen it to edit.' });
     const draft = draftFromBody(req.body ?? {}, cur, finance);
-    if (cur.external_id != null && draft.chain !== cur.chain) return reply.code(409).send({ error: `The chain cannot be changed on this receipt: it was imported with ${cur.chain ?? 'the store'}'s own receipt number. Change the store name instead.` });
+    if (cur.external_id != null && canonChain(draft.chain) !== cur.chain) return reply.code(409).send({ error: `The chain cannot be changed on this receipt: it was imported with ${cur.chain ?? 'the store'}'s own receipt number. Change the store name instead.` });
     const check = receipts.saveDraft(cur.id, draft, { by: p.user, keepFinanceFrom: finance ? null : cur });
     if (finance && (req.body?.visibility === 'finance' || req.body?.visibility === 'household')) receipts.setVisibility(cur.id, req.body.visibility);
     log(p, 'PUT /api/v1/receipts/:id', String(cur.id), { lines: draft.lines.length, ok: check.ok });

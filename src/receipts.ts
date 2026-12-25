@@ -134,6 +134,28 @@ export interface Receipt {
   lines: Line[];
 }
 
+/* ---------------------------------------------------------- the chain */
+
+const CHAINS: readonly [RegExp, string][] = [
+  [/\bpick[\s-]*['’‘`]?\s*n\s*['’‘`]?[\s-]*save\b|\bmetro\s+market\b|\bkroger\b/i, 'Kroger'],
+  [/\bcostco\b/i, 'Costco'],
+  [/\bwal[\s-]?mart\b/i, 'Walmart'],
+  [/\bamazon\b/i, 'Amazon'],
+];
+
+/**
+ * One spelling per chain, whoever read the receipt: outside numbers, probable
+ * duplicates and remembered categories all compare it as text. Pick 'n Save
+ * and Metro Market are Kroger; the name on the receipt stays in `merchant`.
+ */
+export function canonChain(name: string | null | undefined): string | null {
+  const s = (name ?? '').trim();
+  return CHAINS.find(([re]) => re.test(s))?.[1] ?? (s || null);
+}
+
+/** The store's name as it was written, when the one spelling of its chain would lose it. */
+const storeName = (chain: string | null): string | null => (chain && canonChain(chain) !== chain.trim() ? chain.trim() : null);
+
 /* ------------------------------------------------------------ arithmetic */
 
 /** "12.99", "-3.00", "3.00-", "$1,234.50", 12.99 → cents; null when it is not an amount. */
@@ -418,6 +440,7 @@ export class Receipts {
     this.db.exec(EXTRA_INDEXES);
     this.externalIndex();
     ensurePurchaseTables(this.db);
+    this.oneSpelling();
     this.db.exec(`UPDATE receipts SET dedupe_key = chain || '|' || substr(purchased_at, 1, 10) || '|' || total_cents
       WHERE dedupe_key IS NULL AND chain != '' AND purchased_at != '' AND total_cents IS NOT NULL`);
     const shared = this.sureDuplicates();
@@ -430,6 +453,15 @@ export class Receipts {
   }
 
   close(): void { this.db.close(); }
+
+  /** Receipts saved before canonChain() get the one spelling too, or a new one would not match them. A row with an outside number was made with it. */
+  private oneSpelling(): void {
+    const up = this.db.prepare('UPDATE receipts SET chain = ?, merchant = COALESCE(merchant, ?), dedupe_key = NULL WHERE chain = ? AND external_id IS NULL');
+    for (const { chain } of this.db.prepare("SELECT DISTINCT chain FROM receipts WHERE chain != '' AND external_id IS NULL").all() as { chain: string }[]) {
+      const one = canonChain(chain);
+      if (one && one !== chain) up.run(one, storeName(chain), chain);
+    }
+  }
 
   /**
    * Make the unique index on the chain's own receipt number, replacing the
@@ -474,13 +506,22 @@ export class Receipts {
     return r ? { id: r.id, unread: r.status === 'failed' || (r.status !== 'confirmed' && r.error !== null) } : null;
   }
 
-  /** A new receipt row with no lines yet (status draft until a draft or a failure is written). */
+  /** The receipt with this chain's own number, however the chain is spelled. */
+  byExternal(chain: string | null, externalId: string): Receipt | null {
+    const r = this.db.prepare("SELECT id FROM receipts WHERE COALESCE(chain, '') = ? AND external_id = ?").get(canonChain(chain) ?? '', externalId) as { id: number } | undefined;
+    return r ? this.get(r.id) : null;
+  }
+
+  /** A new receipt row with no lines yet (status draft until a draft or a failure is written). The chain's own number a second time is a 409. */
   create(n: NewReceipt): number {
-    if (n.external_id != null && !n.chain?.trim()) throw new ReceiptError(400, 'A receipt with an outside number needs its chain: the number is only unique within one.');
+    const chain = canonChain(n.chain);
+    if (n.external_id != null && !chain) throw new ReceiptError(400, 'A receipt with an outside number needs its chain: the number is only unique within one.');
+    const have = n.external_id != null ? this.byExternal(chain, n.external_id) : null;
+    if (have) throw new ReceiptError(409, `${chain}'s number ${n.external_id} is already on receipt ${have.id}.`);
     const r = this.db.prepare(`INSERT INTO receipts (source, extractor, file, file_type, file_sha256, status, visibility, uploaded_by, uploaded_at,
         chain, external_id, document_id, order_id)
       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?)`).run(n.source, n.extractor, n.file, n.file_type, n.file_sha256, n.visibility, n.uploaded_by, isoNow(),
-      n.chain ?? null, n.external_id ?? null, n.document_id ?? null, n.order_id ?? null);
+      chain, n.external_id ?? null, n.document_id ?? null, n.order_id ?? null);
     return Number(r.lastInsertRowid);
   }
 
@@ -512,13 +553,19 @@ export class Receipts {
    * self-check. Replaces all lines (one that names its stored id stays that
    * line); refuses on a confirmed receipt. The chain of a receipt with an
    * outside number is half of its key, so it stays what it was.
+   * `external_id`: the chain's own number as just read, for a row that has none.
    * Returns the check so the caller can show it.
    */
-  saveDraft(id: number, draft: ReceiptDraft, opts: { extractor?: string; by?: string; finance?: boolean; keepFinanceFrom?: Receipt | null } = {}): CheckResult {
+  saveDraft(id: number, draft: ReceiptDraft, opts: { extractor?: string; by?: string; finance?: boolean; keepFinanceFrom?: Receipt | null; external_id?: string | null } = {}): CheckResult {
     const cur = this.db.prepare('SELECT status, chain, external_id FROM receipts WHERE id = ?').get(id) as { status: ReceiptStatus; chain: string | null; external_id: string | null } | undefined;
     if (!cur) throw new ReceiptError(404, 'No such receipt.');
     if (cur.status === 'confirmed') throw new ReceiptError(409, 'This receipt is confirmed. Reopen it to edit.');
-    const d = cur.external_id == null ? draft : { ...draft, chain: cur.chain };
+    const d = { ...draft, chain: cur.external_id == null ? canonChain(draft.chain) : cur.chain, merchant: draft.merchant ?? storeName(draft.chain) };
+    const own = cur.external_id ?? (d.chain ? opts.external_id ?? null : null);
+    if (own != null && own !== cur.external_id) {
+      const have = this.byExternal(d.chain, own);
+      if (have) throw new ReceiptError(409, `${d.chain}'s number ${own} is already on receipt ${have.id}.`);
+    }
     const lines = this.cleanLines(d.lines);
     // A person without Money access edits lines but never sees or sets the
     // budget categories; theirs are carried over from the stored lines by line text.
@@ -556,13 +603,13 @@ export class Receipts {
           subtotal_cents = ?, tax_cents = ?, total_cents = ?, currency = ?, items_sold = ?,
           payment_last4 = COALESCE(?, payment_last4), payment_method = COALESCE(?, payment_method),
           status = ?, check_delta_cents = ?, check_notes = ?, warnings = ?, error = NULL,
-          extractor = COALESCE(?, extractor), dedupe_key = ?
+          extractor = COALESCE(?, extractor), dedupe_key = ?, external_id = ?
         WHERE id = ?`).run(
         d.chain, d.merchant, d.store_number, d.location, d.purchased_at,
         d.subtotal_cents, d.tax_cents, d.total_cents, d.currency || 'USD', d.items_sold,
         d.payment_last4 ? last4(d.payment_last4) : null, d.payment_method,
         status, check.delta_cents, JSON.stringify(check.notes), JSON.stringify(d.warnings ?? []),
-        opts.extractor ?? null, key, id);
+        opts.extractor ?? null, key, own, id);
       this.db.prepare('DELETE FROM receipt_lines WHERE receipt_id = ?').run(id);
       const ins = this.db.prepare(`INSERT INTO receipt_lines (id, receipt_id, line_no, raw, kind, item_code, code_kind, description, qty, qty_unit,
           unit_price_cents, line_cents, discount_cents, applies_to, taxable, item_id, product_id, match_how, match_confidence, budget_category,
@@ -579,10 +626,14 @@ export class Receipts {
     return check;
   }
 
-  /** Other receipts with this dedupe key. A failed reading has no figures to compare and is left out. */
-  private sameKey(id: number, key: string | null): Receipt['duplicate_of'] {
+  /**
+   * Other receipts with this dedupe key. A failed reading has no figures to
+   * compare and is left out; two that each have the chain's own number are
+   * known to be different (the same number cannot be stored twice).
+   */
+  private sameKey(id: number, key: string | null, externalId: string | null): Receipt['duplicate_of'] {
     if (!key) return [];
-    return (this.db.prepare("SELECT id, visibility FROM receipts WHERE dedupe_key = ? AND id != ? AND status != 'failed' ORDER BY id").all(key, id) as { id: number; visibility: string }[])
+    return (this.db.prepare("SELECT id, visibility FROM receipts WHERE dedupe_key = ? AND id != ? AND status != 'failed' AND (external_id IS NULL OR ? IS NULL) ORDER BY id").all(key, id, externalId) as { id: number; visibility: string }[])
       .map((r) => ({ id: r.id, visibility: r.visibility === 'finance' ? 'finance' : 'household' }));
   }
 
@@ -604,7 +655,7 @@ export class Receipts {
     const r = this.db.prepare('SELECT * FROM receipts WHERE id = ?').get(id) as Record<string, any> | undefined;
     if (!r) return null;
     const lines = (this.db.prepare('SELECT * FROM receipt_lines WHERE receipt_id = ? ORDER BY line_no').all(id) as Record<string, any>[]).map(rowLine);
-    return rowReceipt(r, lines, this.sameKey(id, r.dedupe_key));
+    return rowReceipt(r, lines, this.sameKey(id, r.dedupe_key, r.external_id));
   }
 
   /** Newest first, without lines. */
@@ -616,7 +667,7 @@ export class Receipts {
     const rows = this.db.prepare(`SELECT r.*, (SELECT COUNT(*) FROM receipt_lines l WHERE l.receipt_id = r.id AND l.kind = 'item') AS line_count
       FROM receipts r ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY COALESCE(purchased_at, uploaded_at) DESC, id DESC LIMIT ?`).all(...args, Math.min(Math.max(opts.limit ?? 100, 1), 500)) as Record<string, any>[];
-    return rows.map((r) => { const { lines: _l, ...rest } = rowReceipt(r, [], this.sameKey(r.id, r.dedupe_key)); return { ...rest, line_count: Number(r.line_count) }; }) as any;
+    return rows.map((r) => { const { lines: _l, ...rest } = rowReceipt(r, [], this.sameKey(r.id, r.dedupe_key, r.external_id)); return { ...rest, line_count: Number(r.line_count) }; }) as any;
   }
 
   setVisibility(id: number, v: 'household' | 'finance'): void {

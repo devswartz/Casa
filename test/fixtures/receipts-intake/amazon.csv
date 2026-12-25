@@ -1,0 +1,11 @@
+Website,Order ID,Order Date,Purchase Order Number,Currency,Unit Price,Unit Price Tax,Shipping Charge,Total Discounts,Total Owed,Shipment Item Subtotal,Shipment Item Subtotal Tax,ASIN,Product Condition,Quantity,Payment Instrument Type,Order Status,Shipment Status,Ship Date,Shipping Option,Shipping Address,Billing Address,Carrier Name & Tracking Number,Product Name,Gift Message,Gift Sender Name,Gift Recipient Contact Details,Item Serial Number
+Amazon.com,111-0000001-0000001,2026-11-01T15:00:00Z,Not Applicable,USD,5.00,0.28,0,0,10.56,,,B000TEST01,New,2,Visa - 0000,Closed,Shipped,2026-11-02T18:20:01Z,standard,CANARY_NAME 1 CANARY_STREET,CANARY_NAME 1 CANARY_STREET,CARRIER(CANARY-TRACK-1),"Test coffee, ground","Love
+CANARY_NAME CANARY-GIFT",CANARY_NAME,canary@example.test 414-555-0100,CANARY-SERIAL
+Amazon.com,111-0000001-0000001,2026-11-01T15:00:00Z,Not Applicable,USD,12.00,0.66,0,-2.00,10.66,,,B000TEST02,New,1,Visa - 0000,Closed,Shipped,2026-11-02T21:05:00Z,standard,CANARY_NAME 1 CANARY_STREET,CANARY_NAME 1 CANARY_STREET,CARRIER(CANARY-TRACK-1),"Test ""large"" filters","Love
+CANARY_NAME CANARY-GIFT",CANARY_NAME,canary@example.test 414-555-0100,CANARY-SERIAL
+Amazon.com,111-0000001-0000001,2026-11-01T15:00:00Z,Not Applicable,USD,8.00,0.44,5.99,0,14.43,,,B000TEST03,New,1,Visa - 0000,Closed,Shipped,2026-11-06T03:30:00Z,standard,CANARY_NAME 1 CANARY_STREET,CANARY_NAME 1 CANARY_STREET,CARRIER(CANARY-TRACK-1),Test mug,"Love
+CANARY_NAME CANARY-GIFT",CANARY_NAME,canary@example.test 414-555-0100,CANARY-SERIAL
+Amazon.com,111-0000001-0000001,2026-11-01T15:00:00Z,Not Applicable,USD,3.00,0,0,0,0.00,,,B000TEST04,New,1,Visa - 0000,Cancelled,Shipped,Not Available,standard,CANARY_NAME 1 CANARY_STREET,CANARY_NAME 1 CANARY_STREET,CARRIER(CANARY-TRACK-1),Test spoon,"Love
+CANARY_NAME CANARY-GIFT",CANARY_NAME,canary@example.test 414-555-0100,CANARY-SERIAL
+Amazon.com,111-0000001-0000001,2026-11-01T15:00:00Z,Not Applicable,USD,4.00,0,0,0,4.00,,,B000TEST05,New,1,Visa - 0000,Closed,Shipped,Not Available,standard,CANARY_NAME 1 CANARY_STREET,CANARY_NAME 1 CANARY_STREET,CARRIER(CANARY-TRACK-1),Test bowl,"Love
+CANARY_NAME CANARY-GIFT",CANARY_NAME,canary@example.test 414-555-0100,CANARY-SERIAL

@@ -54,6 +54,8 @@ import Anthropic from '@anthropic-ai/sdk';
 import { Receipts } from './receipts.js';
 import { registerReceiptRoutes, type SureTxn } from './receipts-routes.js';
 import { claudeReceiptLlm } from './receipts-extract.js';
+import { Intake } from './receipts-intake.js';
+import { dkimVerifier } from './dkim.js';
 import { frigate, sure } from './upstreams.js';
 import { KitchenCatalog } from './kitchen-catalog.js';
 import { Spotify, TokenStore } from './spotify.js';
@@ -1125,8 +1127,13 @@ registerKitchenRoutes(app, {
    the same finance gate as the Money tab. */
 const receipts = new Receipts({ dataDir: env.dataDir, matcher: kitchenCatalog.receiptMatcher(), sink: kitchenCatalog.receiptPriceSink() });
 const receiptsLlm = claudeReceiptLlm({ apiKey: env.anthropicKey, model: env.receiptsModel, spend: kitchenCatalog.spend });
+const receiptsIntake = new Intake({ receipts, llm: () => receiptsLlm, model: env.receiptsModel, dkim: dkimVerifier() });
+/* Imported emails are kept only for a while (docs/receipts.md "Imports"). */
+const purgeMail = () => { void receiptsIntake.purge().catch((e) => console.error(`[receipts] removing old emails failed: ${e?.message ?? e}`)); };
+purgeMail();
+setInterval(purgeMail, 86_400_000).unref();
 registerReceiptRoutes(app, {
-  receipts, audit,
+  receipts, intake: receiptsIntake, audit,
   surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
   financeView: (p) => canSurface(policy, p.role, 'finance').allow,
   financeGate: (req, reply) => surfaceGate(policy, audit, req, reply, 'finance'),
