@@ -169,7 +169,7 @@ browserTest('in a browser: a refused Away puts the chip back AND keeps the reaso
   } finally { await browser.close(); srv.close(); }
 });
 
-test('in a browser: a refusal that arrives after leaving the page, or after another tap, changes nothing on screen', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+browserTest('in a browser: a refusal that arrives after leaving the page, or after another tap, changes nothing on screen', { timeout: 60000 }, async () => {
   const ha = fakeHa();
   const held = [];
   const srv = createServer((q, s) => {

@@ -169,8 +169,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   /** An upload that was not read: its row stays to be tried again, unless it turned out to be a receipt casa already has. */
   const unread = async (reply: FastifyReply, id: number, r: { status: number; reason: string; twin?: number }, finance: boolean) => {
     if (r.twin == null) return reply.code(r.status).send({ error: r.reason, receipt_id: id });
-    const gone = receipts.delete(id);
-    if (gone?.file) await unlink(join(receipts.filesDir, gone.file)).catch(() => {});
+    receipts.delete(id);
     return alreadyAdded(reply, r.twin, finance);
   };
 
