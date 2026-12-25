@@ -2,18 +2,14 @@
  * "Add to shopping list" on a recipe, in a real browser (headless Chromium, phone and desktop) against a
  * mocked API: the button only opens the picker (nothing posted, nothing ticked), Cancel / Escape / outside
  * close it, Add selected (N) posts just the ticked lines, an error stays in the sheet with the ticks kept.
- * Skipped, visibly, when playwright or a browser is not on this machine.
+ * Needs a browser: see browser.mjs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
-
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
+import { browserTest, pw } from './browser.mjs';
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
@@ -46,7 +42,7 @@ async function boot() {
 }
 
 for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['desktop', { width: 1400, height: 900 }]]) {
-  test(`pick ingredients for the list (${label})`, { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+  browserTest(`pick ingredients for the list (${label})`, { timeout: 90000 }, async () => {
     const browser = await pw.chromium.launch();
     const { srv, st, url } = await boot();
     try {

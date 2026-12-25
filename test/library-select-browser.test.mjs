@@ -3,18 +3,14 @@
  * Select mode (button, press-and-hold), tapping toggles instead of opening, select all, the count and bar,
  * "Share link" -> expiry -> ONE bundle request -> link with Copy and the share sheet; normal taps still open
  * an item; the Upload input is untouched; the landing page lists bundle links with Revoke.
- * Skipped, visibly, when playwright or a browser is not on this machine.
+ * Needs a browser: see browser.mjs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
-
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
+import { browserTest, pw } from './browser.mjs';
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
@@ -52,7 +48,7 @@ async function boot() {
 }
 
 for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['desktop', { width: 1400, height: 900 }]]) {
-  test(`select + share as one link (${label})`, { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+  browserTest(`select + share as one link (${label})`, { timeout: 90000 }, async () => {
     const browser = await pw.chromium.launch();
     const t = await boot();
     try {

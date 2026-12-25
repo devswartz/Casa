@@ -2,18 +2,14 @@
  * Deleting in a real browser that answers native dialogs the way the CasaHub web view does: it has no
  * dialog delegate, so window.confirm() shows nothing and returns false. (Playwright dismisses dialogs
  * by itself, which is the same.) Delete has to ask on casa's own sheet, and a refusal has to be seen.
- * The browser half is skipped, visibly, when playwright or a browser is not on this machine.
+ * The browser half needs a browser: see browser.mjs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
-
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
+import { browserTest, pw } from './browser.mjs';
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
@@ -48,7 +44,7 @@ async function boot() {
   return { srv, st, url: `http://localhost:${srv.address().port}/` };
 }
 
-test('delete a recipe on a phone: asks on the sheet, shows a refusal, then deletes', { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+browserTest('delete a recipe on a phone: asks on the sheet, shows a refusal, then deletes', { timeout: 90000 }, async () => {
   const browser = await pw.chromium.launch();
   const { srv, st, url } = await boot();
   try {

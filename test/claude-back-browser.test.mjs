@@ -8,22 +8,18 @@
  * (WKWebView history, which never sees the in-page back control) went to More.
  * start() now puts #claude underneath (claude-nav.js landOn).
  *
- * Headless Chromium against web/ with a mocked API (skipped, visibly, when
- * playwright or a browser is not on this machine).
+ * Headless Chromium against web/ with a mocked API (needs a browser: see browser.mjs).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
+import { browserTest, pw } from './browser.mjs';
 
 const WEB = new URL('../web/', import.meta.url).pathname;
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
 
-test('phone: More -> a push opens a chat -> back is the Claude list -> back is More', { skip: !HAVE && 'playwright/chromium not available' }, async () => {
+browserTest('phone: More -> a push opens a chat -> back is the Claude list -> back is More', async () => {
   const now = Date.now();
   const sess = { id: 'abc', title: 'Chat one', project: 'casa', runner: 'ct105', status: 'idle', updated_at: now, created_at: now };
   const ov = { accounts: [], sessions: [sess], runners: [{ name: 'ct105', online: true }], projects: [], needs: [] };

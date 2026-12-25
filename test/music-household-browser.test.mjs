@@ -5,14 +5,13 @@
  * speaker pipe, docs/music-rooms.md). Vida sees and controls Devon's stream,
  * plays her own private playlist on the rooms (read with her token, played on
  * Devon's account), "Started by" says who; a person with no Spotify link still
- * controls. Screenshots land in /tmp/mh-*.png. Skipped, visibly, when
- * playwright or a browser is not on this machine.
+ * controls. Screenshots land in /tmp/mh-*.png. Needs a browser:
+ * see browser.mjs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
 import Fastify from 'fastify';
 import { tmpDir } from './tmp.mjs';
@@ -22,12 +21,7 @@ import { MusicRooms, MusicHolds } from '../dist/music-rooms.js';
 import { registerMusicRoutes } from '../dist/music-routes.js';
 import { MusicBrowse, registerMusicBrowseRoutes, forPipe } from '../dist/music-browse.js';
 import { fakeHa, fakeBrowseSpotify, fakeHousehold, HH_ITEM, SPA } from './music-fixtures.mjs';
-
-let pw = null;
-for (const from of [process.env.PLAYWRIGHT_FROM, '/home/agent/x32-simulator'].filter(Boolean)) {
-  try { const p = createRequire(join(from, 'package.json'))('playwright'); if (existsSync(p.chromium.executablePath())) { pw = p; break; } pw ??= p; } catch { /* none */ }
-}
-const HAVE = pw && existsSync(pw.chromium.executablePath());
+import { browserTest, pw } from './browser.mjs';
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/json' };
 const SHOTS = process.env.MB_SHOTS ?? '/tmp';
@@ -104,7 +98,7 @@ async function phone(browser, t, who) {
 const shot = (page, name) => page.screenshot({ path: join(SHOTS, `mh-${name}.png`) });
 const nowText = (page) => page.locator('.mu-now').innerText();
 
-test('household Music: one speaker pipe, Vida plays her private playlist on Devon\'s stream, anyone controls (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 120000 }, async () => {
+browserTest('household Music: one speaker pipe, Vida plays her private playlist on Devon\'s stream, anyone controls (phone)', { timeout: 120000 }, async () => {
   const browser = await pw.chromium.launch();
   const t = await boot();
   try {

@@ -20,6 +20,7 @@ import http from 'node:http';
 import Fastify from 'fastify';
 import WebSocket from 'ws';
 import { startMockBB, PNG } from './imessage-mock.mjs';
+import { browserTest, pw } from './browser.mjs';
 
 const { readBBConfig, scrub, backoffMs, BBClient } = await import('../dist/imessage-bb.js');
 const { IMessage, normMessage, normChat, reactionOf, targetOf, normAddress, pushDecision, clipText, CATCHUP_PUSH_MAX_AGE_MS } = await import('../dist/imessage.js');
@@ -715,12 +716,7 @@ test('staging helpers: sizes, send-button rule, oversize files are staged with a
 /* ----------------------------------------- staged attachments (headless Chromium) */
 
 {
-  const { existsSync } = await import('node:fs');
-  const { createRequire } = await import('node:module');
-  let pw = null;
-  try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-  const HAVE = pw && existsSync(pw.chromium.executablePath());
-  test('real browser: paste/drop/pick stage in a tray; Enter sends attachments then the caption; failure keeps it with Retry', { skip: !HAVE && 'playwright/chromium not available' }, async () => {
+  browserTest('real browser: paste/drop/pick stage in a tray; Enter sends attachments then the caption; failure keeps it with Retry', async () => {
     const r = await rig();
     const { readFileSync } = await import('node:fs');
     const WEB = new URL('../web/', import.meta.url).pathname;
@@ -983,12 +979,7 @@ test('sending emoji through BlueBubbles keeps every code point (ZWJ, surrogate p
 });
 
 {
-  const { existsSync } = await import('node:fs');
-  const { createRequire } = await import('node:module');
-  let pw2 = null;
-  try { pw2 = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-  const HAVE2 = pw2 && existsSync(pw2.chromium.executablePath());
-  test('real browser: emoji picker inserts at the caret and keeps focus, :shortcodes complete, big emoji bubble, right-click tapback', { skip: !HAVE2 && 'playwright/chromium not available' }, async () => {
+  browserTest('real browser: emoji picker inserts at the caret and keeps focus, :shortcodes complete, big emoji bubble, right-click tapback', async () => {
     const r = await rig();
     const { readFileSync } = await import('node:fs');
     const WEB = new URL('../web/', import.meta.url).pathname;
@@ -1003,7 +994,7 @@ test('sending emoji through BlueBubbles keeps every code point (ZWJ, surrogate p
     web.all('/api/*', async (q, rep) => { const x = await r.app.inject({ method: q.method, url: q.url, payload: q.body, headers: { 'content-type': q.headers['content-type'] || 'application/json' } }); return rep.code(x.statusCode).headers({ 'content-type': x.headers['content-type'] }).send(x.rawPayload); });
     await web.listen({ port: 0, host: '127.0.0.1' });
     const url = `http://127.0.0.1:${web.server.address().port}/`;
-    const browser = await pw2.chromium.launch();
+    const browser = await pw.chromium.launch();
     try {
       const page = await browser.newPage({ viewport: { width: 1400, height: 860 } });
       await page.goto(`${url}#imessage/${encodeURIComponent('iMessage;-;+15550100001')}`);

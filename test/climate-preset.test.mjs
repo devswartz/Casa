@@ -8,11 +8,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
 import { presetFailure, upstreamDetail } from '../dist/climate-confirm.js';
 import { climateDetail } from '../dist/thing.js';
 import { actionFailure } from '../web/assets/thing-view.js';
+import { browserTest, pw } from './browser.mjs';
 
 const ID = 'climate.comfortsync';
 /** The real entity's attributes, preset_mode null and all. */
@@ -84,14 +84,10 @@ test('both ways to call a service check the preset', () => {
     assert.match(readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8'), /await presetFailure\(/, f);
   }
 });
-
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
-test('in a browser: a refused Away puts the chip back AND keeps the reason; an accepted one stays', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+browserTest('in a browser: a refused Away puts the chip back AND keeps the reason; an accepted one stays', { timeout: 60000 }, async () => {
   const ha = fakeHa();
   const posts = [];
   let detail = 'ComfortSync did not switch to Away.';

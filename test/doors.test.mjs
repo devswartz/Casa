@@ -3,16 +3,16 @@
  * reports, locks in one tap, unlocks only after an in-page confirmation, and
  * says plainly when a lock did not do what was asked (never optimistic).
  * Part 1 is pure (web/assets/doors.js); part 2 drives real headless Chromium
- * on a phone and a desktop viewport against a mocked API (skipped, visibly,
- * when playwright or a browser is not on this machine).
+ * on a phone and a desktop viewport against a mocked API (needs a
+ * browser: see browser.mjs).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
 import { doorFacts, settle, resultText } from '../web/assets/doors.js';
+import { browserTest, pw } from './browser.mjs';
 
 test('doorFacts: every HA lock state has words and only the moves that make sense', () => {
   assert.deepEqual([doorFacts('locked').canLock, doorFacts('locked').canUnlock], [false, true]);
@@ -41,10 +41,6 @@ test('resultText: plain sentences', () => {
   assert.match(resultText('Front Door', 'lock', { ok: false, why: 'jammed' }), /jammed/);
   assert.match(resultText('Front Door', 'unlock', { ok: false, why: 'timeout', state: 'locked' }), /still locked after 15 s/);
 });
-
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
@@ -84,8 +80,8 @@ async function boot(mode) {
 }
 
 for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['desktop', { width: 1400, height: 900 }]]) {
-  test(`real click (${label}): lock one door, unlock only after confirmation, failures are said plainly`,
-    { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+  browserTest(`real click (${label}): lock one door, unlock only after confirmation, failures are said plainly`,
+    { timeout: 90000 }, async () => {
       const browser = await pw.chromium.launch();
       const t = await boot('ok');
       try {
@@ -122,7 +118,7 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
     });
 }
 
-test('real click: HA down is an error, not success; a lock that never moves is reported after the wait', { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+browserTest('real click: HA down is an error, not success; a lock that never moves is reported after the wait', { timeout: 90000 }, async () => {
   const browser = await pw.chromium.launch();
   const down = await boot('down');
   try {

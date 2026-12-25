@@ -4,18 +4,14 @@
  * WKWebView ignored the old detached input, so nothing was ever sent), choosing a
  * file sends it at once, the panel keeps each file's status and a banner naming the
  * project, the list refreshes with the new item, and a failure shows the reason
- * with Retry. Skipped, visibly, when playwright or a browser is not on this machine.
+ * with Retry. Needs a browser: see browser.mjs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
-
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
+import { browserTest, pw } from './browser.mjs';
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
@@ -52,8 +48,8 @@ async function boot() {
 }
 
 for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['desktop', { width: 1400, height: 900 }]]) {
-  test(`real upload (${label}): choose a file, it is sent at once, the status stays, the list shows it; a failure shows the reason and Retry works`,
-    { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+  browserTest(`real upload (${label}): choose a file, it is sent at once, the status stays, the list shows it; a failure shows the reason and Retry works`,
+    { timeout: 90000 }, async () => {
       const browser = await pw.chromium.launch();
       const t = await boot();
       try {

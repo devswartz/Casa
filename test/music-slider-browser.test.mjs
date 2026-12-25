@@ -7,28 +7,16 @@
  * slider must follow the finger, never be re-rendered under it, send the level
  * throttled (newest answer wins) and always the final one, keep the let-go
  * value until the speaker agrees, and on a failure say why and go back.
- * Skipped, visibly, when playwright or a browser is not on this machine.
+ * Needs a browser: see browser.mjs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
+import { browserTest, pw } from './browser.mjs';
 
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-// The browser playwright expects, else any Chromium playwright has installed on this machine.
-const CHROME = (() => {
-  if (!pw) return null;
-  if (existsSync(pw.chromium.executablePath())) return pw.chromium.executablePath();
-  const root = join(homedir(), '.cache/ms-playwright');
-  const dirs = existsSync(root) ? readdirSync(root).filter((d) => /^chromium-\d+$/.test(d)).sort().reverse() : [];
-  return dirs.map((d) => join(root, d, 'chrome-linux64/chrome')).find((f) => existsSync(f)) ?? null;
-})();
-const HAVE = Boolean(CHROME);
-const launch = () => pw.chromium.launch({ executablePath: CHROME });
+const launch = () => pw.chromium.launch();
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
@@ -124,7 +112,7 @@ async function drag(page, sel, from, to, { steps = 20, ms = 40, up = true } = {}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-test('room slider: follows the finger, never re-rendered while held, throttled sends, newest answer wins, keeps the let-go value through stale reads', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+browserTest('room slider: follows the finger, never re-rendered while held, throttled sends, newest answer wins, keeps the let-go value through stale reads', { timeout: 60000 }, async () => {
   const browser = await launch();
   const t = await boot();
   try {
@@ -161,7 +149,7 @@ test('room slider: follows the finger, never re-rendered while held, throttled s
   } finally { await browser.close(); t.srv.close(); }
 });
 
-test('All rooms slider: the rooms move with it, the master stays where it was let go; a refused change says why and goes back', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+browserTest('All rooms slider: the rooms move with it, the master stays where it was let go; a refused change says why and goes back', { timeout: 60000 }, async () => {
   const browser = await launch();
   const t = await boot();
   try {
@@ -213,7 +201,7 @@ async function touchDrag(page, sel, from, to, steps = 12) {
   await at('touchEnd');
 }
 
-test('phone (390 px): every room a full-width card, a tall full-width slider of its own, separate big buttons, a finger drag moves it', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+browserTest('phone (390 px): every room a full-width card, a tall full-width slider of its own, separate big buttons, a finger drag moves it', { timeout: 60000 }, async () => {
   const browser = await launch();
   const t = await boot();
   const shots = process.env.MU_SHOTS; // a path prefix: screenshots for the report

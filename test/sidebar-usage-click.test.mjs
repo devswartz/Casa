@@ -7,15 +7,14 @@
  * branch. It only worked on the very first paint, before body had data-view.
  *
  * Part 1 pins the wiring in the source. Part 2 clicks for real in headless
- * Chromium against web/ with a mocked API (skipped, visibly, when playwright or
- * a browser is not on this machine).
+ * Chromium against web/ with a mocked API (needs a browser: see browser.mjs).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
+import { browserTest, pw } from './browser.mjs';
 
 const WEB = new URL('../web/', import.meta.url).pathname;
 const app = readFileSync(join(WEB, 'assets/app.js'), 'utf8');
@@ -32,11 +31,7 @@ test('wiring: usage is tested before tabs, tabs are buttons only, and it uses th
   assert.match(app, /function usageClick\(t\) \{\n  if \(t\.closest\('\[data-usage\]'\)\) \{ claudeGo\('claude\/usage'\)/, 'Details link path unchanged');
 });
 
-let pw = null;
-try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
-const HAVE = pw && existsSync(pw.chromium.executablePath());
-
-test('real click: the sidebar block opens #claude/usage from home, claude, lab and a session', { skip: !HAVE && 'playwright/chromium not available' }, async () => {
+browserTest('real click: the sidebar block opens #claude/usage from home, claude, lab and a session', async () => {
   const now = Date.now();
   const ov = { accounts: [{ name: 'personal', online: true, as_of: now, limits: { five_hour: { util: 0.3, resets_at: now + 3e6 }, seven_day: { util: 0.5, resets_at: now + 3e8 } }, problems: [] }], sessions: [], runners: [], projects: [], needs: [] };
   const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };

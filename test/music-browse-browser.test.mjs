@@ -8,25 +8,18 @@
  * songs that play now). The browse API is the real one
  * (src/music-browse.ts) over a fake Spotify (test/music-fixtures.mjs); the
  * rooms state and /music/play are mocked. Screenshots land in /tmp/ms-*.png.
- * Skipped, visibly, when playwright or a browser is not on this machine.
+ * Needs a browser: see browser.mjs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
 import { extname, join } from 'node:path';
 import Fastify from 'fastify';
 import { SpotifyError } from '../dist/spotify.js';
 import { MusicBrowse, registerMusicBrowseRoutes } from '../dist/music-browse.js';
 import { fakeBrowseSpotify } from './music-fixtures.mjs';
-
-let pw = null;
-// As the other browser tests; PLAYWRIGHT_FROM=<dir with node_modules/playwright> picks another copy whose browser is installed.
-for (const from of [process.env.PLAYWRIGHT_FROM, '/home/agent/x32-simulator'].filter(Boolean)) {
-  try { const p = createRequire(join(from, 'package.json'))('playwright'); if (existsSync(p.chromium.executablePath())) { pw = p; break; } pw ??= p; } catch { /* none */ }
-}
-const HAVE = pw && existsSync(pw.chromium.executablePath());
+import { browserTest, pw } from './browser.mjs';
 const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/json' };
 const SHOTS = process.env.MB_SHOTS ?? '/tmp';
@@ -103,7 +96,7 @@ async function phone(browser, t) {
 const shot = (page, name) => page.screenshot({ path: join(SHOTS, `ms-${name}.png`) });
 const sheetText = (page) => page.locator('.mb-sheet').innerText();
 
-test('Change music: browse like the Spotify app (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 120000 }, async () => {
+browserTest('Change music: browse like the Spotify app (phone)', { timeout: 120000 }, async () => {
   const browser = await pw.chromium.launch();
   const t = await boot();
   try {
@@ -223,7 +216,7 @@ test('Change music: browse like the Spotify app (phone)', { skip: !HAVE && 'play
   }
 });
 
-test('Change music: loading, a missing permission and a refused part show, never an empty page (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+browserTest('Change music: loading, a missing permission and a refused part show, never an empty page (phone)', { timeout: 90000 }, async () => {
   const browser = await pw.chromium.launch();
   const t = await boot({ missing: { devon: ['user-follow-read'] }, fail: { 'GET /me/albums': [429, 'rate_limited', 'Spotify is busy: try again in 30 s.'] } });
   try {
@@ -250,7 +243,7 @@ test('Change music: loading, a missing permission and a refused part show, never
   }
 });
 
-test('Change music: the search bar on every page (live, recent searches per person) and Recently played first (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 120000 }, async () => {
+browserTest('Change music: the search bar on every page (live, recent searches per person) and Recently played first (phone)', { timeout: 120000 }, async () => {
   const browser = await pw.chromium.launch();
   const t = await boot();
   try {
@@ -344,7 +337,7 @@ test('Change music: the search bar on every page (live, recent searches per pers
   }
 });
 
-test('Change music: without the recently-played permission Home shows Re-link, then Your playlists and Liked Songs big (phone)', { skip: !HAVE && 'playwright/chromium not available', timeout: 90000 }, async () => {
+browserTest('Change music: without the recently-played permission Home shows Re-link, then Your playlists and Liked Songs big (phone)', { timeout: 90000 }, async () => {
   const browser = await pw.chromium.launch();
   const t = await boot({ missing: { devon: ['user-read-recently-played'] } });
   try {
