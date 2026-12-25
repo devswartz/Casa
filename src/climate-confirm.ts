@@ -9,7 +9,7 @@
  */
 import type { HaClient } from './ha.js';
 
-type Ha = Pick<HaClient, 'states' | 'registryOf' | 'request' | 'isFixture'>;
+type Ha = Pick<HaClient, 'states' | 'registryOf' | 'request' | 'isFixture' | 'connected' | 'getJson'>;
 
 export const CONFIRM_MS = 10_000;
 /** An error already logged ends the wait early: no point holding the page. */
@@ -22,7 +22,7 @@ interface LogRow { name?: string; message?: string[] | string; level?: string; t
 
 const word = (p: string) => (p === 'none' ? 'no preset' : p.charAt(0).toUpperCase() + p.slice(1).replace(/_/g, ' '));
 
-/** The newest error this integration logged since `sinceMs`, or null. */
+/** The newest error this integration logged at or after `sinceMs` (HA's clock), or null. */
 async function loggedError(ha: Ha, entityId: string, sinceMs: number): Promise<string | null> {
   const platform = ha.registryOf(entityId)?.platform;
   if (!platform) return null;
@@ -31,10 +31,20 @@ async function loggedError(ha: Ha, entityId: string, sinceMs: number): Promise<s
   const hit = rows
     .filter((r) => (r.level === 'ERROR' || r.level === 'CRITICAL')
       && String(r.name ?? '').split('.').includes(platform)
-      && (r.timestamp ?? 0) * 1000 >= sinceMs - SKEW_MS)
+      && (r.timestamp ?? 0) * 1000 >= sinceMs)
     .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0))[0];
   const msg = Array.isArray(hit?.message) ? hit.message.at(-1) : hit?.message;
   return msg ? msg.split('\n')[0]!.slice(0, 200) : null;
+}
+
+interface Attrs { preset_mode?: unknown; friendly_name?: unknown }
+
+/** The entity's attributes read from HA itself, or null when it cannot be read. */
+async function readBack(ha: Ha, entityId: string): Promise<Attrs | null> {
+  try {
+    const r = await ha.getJson(`/api/states/${entityId}`);
+    return r.status === 200 ? (r.body as { attributes?: Attrs } | null)?.attributes ?? null : null;
+  } catch { return null; }
 }
 
 /**
@@ -48,7 +58,8 @@ export async function presetFailure(
   if (!entityId.startsWith('climate.') || service !== 'set_preset_mode' || ha.isFixture) return null;
   const want = String(data?.preset_mode ?? '');
   // An integration may report "no preset" as null as well as 'none'.
-  const now = () => String(ha.states.get(entityId)?.attributes?.preset_mode ?? 'none');
+  const preset = (a: Attrs | undefined) => String(a?.preset_mode ?? 'none');
+  const now = () => preset(ha.states.get(entityId)?.attributes);
   const name = String(ha.states.get(entityId)?.attributes?.friendly_name ?? entityId);
   const start = Date.now();
   let logged: string | null = null;
@@ -57,15 +68,25 @@ export async function presetFailure(
     const waited = Date.now() - start;
     if (!checked && waited >= Math.min(LOG_CHECK_MS, waitMs)) {
       checked = true;
+      // Strictly since this tap: an error just before it belongs to the last one.
       logged = await loggedError(ha, entityId, sinceMs);
       if (logged) break;
       continue;
     }
-    if (waited >= waitMs) { logged = await loggedError(ha, entityId, sinceMs); break; }
+    if (waited >= waitMs) { logged = await loggedError(ha, entityId, sinceMs - SKEW_MS); break; }
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
   if (now() === want) return null;
-  return `${name} did not switch to ${word(want)}; it still reports ${word(now())}. ${logged
+  // `states` is only as fresh as the live connection: while that is down it
+  // still holds the old preset, so HA itself is asked, or nothing is claimed.
+  let got = now();
+  if (!ha.connected) {
+    const a = await readBack(ha, entityId);
+    if (!a) return `Home Assistant accepted the request, but casa lost its live connection and could not confirm that ${name} switched to ${word(want)}.`;
+    got = preset(a);
+    if (got === want) return null;
+  }
+  return `${name} did not switch to ${word(want)}; it still reports ${word(got)}. ${logged
     ? `Home Assistant logged: “${logged}”`
     : `Home Assistant accepted the request, but nothing changed within ${Math.round(waitMs / 1000)} seconds.`}`;
 }

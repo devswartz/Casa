@@ -93,6 +93,13 @@ export function contextState(meter) {
   return { ctx: meter.ctx, hot, label: ktok(meter.ctx) };
 }
 
+/**
+ * Has a queued compaction happened? Judged on the conversation: the fixed base
+ * under it (~110K for a manager) never shrinks. `q.size` is compactSize() when asked.
+ */
+export const compactSize = (meter) => meter?.conversation ?? meter?.ctx ?? null;
+export const compactDone = (q, meter) => compactSize(meter) != null && compactSize(meter) < q.size * 0.8;
+
 /** model · mode · context, above the input. Tapping any of them opens the sheet. */
 export function composerChipsHtml({ s = null, ov = null, meter = null, ext = false } = {}) {
   const c = contextState(meter);

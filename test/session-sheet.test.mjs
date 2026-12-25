@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { askManagerDraft, composerChipsHtml, contextState, limitBanner, modelWord, readAlongHtml, sessionSheetHtml } from '../web/assets/session-sheet.js';
+import { askManagerDraft, compactDone, composerChipsHtml, contextState, limitBanner, modelWord, readAlongHtml, sessionSheetHtml } from '../web/assets/session-sheet.js';
 import { composerHtml, sessionHeadHtml } from '../web/assets/claude-view.js';
 
 const OV = { runners: [{ id: 'wp', machine: 'Work PC', account: 'work', online: true, features: ['handoff1'], models: [{ value: 'haiku', label: 'Haiku' }, { value: 'sonnet', label: 'Sonnet' }, { value: 'opus', label: 'Opus' }] }], accounts: [], sessions: [] };
@@ -147,4 +147,13 @@ test('app.js: Compact shows sending / queued state and a failure banner, never s
   assert.match(app, /Compact: sending…/);
   assert.match(app, /Will compact after this turn/);
   assert.match(app, /catch \(err\) \{ banner\(`compact: /);
+});
+
+test('"Compact queued" clears when the CONVERSATION has shrunk, however large the fixed base under it', () => {
+  const q = { sid: 's', size: 30_000 };
+  assert.equal(compactDone(q, { ok: true, ctx: 140_000, conversation: 30_000 }), false);
+  assert.equal(compactDone(q, { ok: true, ctx: 115_000, conversation: 5_000 }), true, '140K to 115K is a compaction');
+  assert.equal(compactDone({ sid: 's', size: 100_000 }, { ok: true, ctx: 20_000 }), true, 'an older casa: the context');
+  assert.equal(compactDone(q, null), false);
+  assert.equal(compactDone(q, { ok: false, error: 'x' }), false);
 });

@@ -24,7 +24,7 @@ const attrs = (preset = null) => ({
 });
 const fakeHa = ({ preset = null, log = [], fixture = false } = {}) => {
   const ha = {
-    isFixture: fixture, asked: 0, areaOf: () => null,
+    isFixture: fixture, connected: true, asked: 0, areaOf: () => null,
     states: new Map([[ID, { entity_id: ID, state: 'heat_cool', attributes: attrs(preset) }]]),
     registryOf: () => ({ platform: 'myicomfort' }),
     request: async (type) => { assert.equal(type, 'system_log/list'); ha.asked++; return log; },
@@ -70,6 +70,28 @@ test('other services, other domains and the demo house are not held up', async (
   assert.equal(await presetFailure(fakeHa(), ID, 'set_temperature', {}, Date.now()), null);
   assert.equal(await presetFailure(fakeHa(), 'fan.attic', 'set_preset_mode', away, Date.now()), null);
   assert.equal(await presetFailure(fakeHa({ fixture: true }), ID, 'set_preset_mode', away, Date.now()), null);
+});
+
+test('the live connection is down: Home Assistant itself is asked, so a switch that worked is not called a failure', async () => {
+  const ha = { ...fakeHa(), connected: false, getJson: async (path) => {
+    assert.equal(path, `/api/states/${ID}`);
+    return { status: 200, body: { entity_id: ID, state: 'heat_cool', attributes: attrs('away') } };
+  } };
+  assert.equal(await presetFailure(ha, ID, 'set_preset_mode', away, Date.now(), 300), null);
+});
+
+test('nothing can be read back: it says the switch is unconfirmed, not that it failed', async () => {
+  const ha = { ...fakeHa({ log: null }), connected: false, getJson: async () => { throw new Error('fetch failed'); } };
+  const why = await presetFailure(ha, ID, 'set_preset_mode', away, Date.now(), 300);
+  assert.match(why, /could not confirm that ComfortSync switched to Away/);
+  assert.doesNotMatch(why, /did not switch/);
+});
+
+test('a quick second try is not failed by the first try\'s error', async () => {
+  const t0 = Date.now();
+  const ha = fakeHa({ log: [row({ timestamp: (t0 - 1000) / 1000 })] });
+  setTimeout(() => ha.set('away'), 2200);
+  assert.equal(await presetFailure(ha, ID, 'set_preset_mode', away, t0, 4000), null);
 });
 
 test('the wording of a refusal', () => {
@@ -131,4 +153,52 @@ browserTest('in a browser: a refused Away puts the chip back AND keeps the reaso
     assert.match(await chip.getAttribute('class'), /\bsel\b/);
     assert.equal(await page.locator('.banner').count(), 0, 'the old failure is gone');
   } finally { await browser.close(); srv.close(); }
+});
+
+test('in a browser: a refusal that arrives after leaving the page, or after another tap, changes nothing on screen', { skip: !HAVE && 'playwright/chromium not available', timeout: 60000 }, async () => {
+  const ha = fakeHa();
+  const held = [];
+  const srv = createServer((q, s) => {
+    const [u] = q.url.split('?');
+    const j = (o, c = 200) => { s.writeHead(c, { 'content-type': 'application/json' }); s.end(JSON.stringify(o)); };
+    if (u === '/api/v1/me') return j({ user: 'devon', name: 'Devon', role: 'admin', surfaces: [{ name: 'home' }] });
+    if (u === '/api/v1/rooms') return j({ rooms: [] });
+    if (u === `/api/v1/thing/${ID}`) return j(climateDetail(ha, ha.states.get(ID)));
+    if (u === '/api/v1/action') { q.resume(); held.push((ok) => (ok ? j({ ok: true }) : j({ ok: false, detail: 'ComfortSync did not switch to Away.' }, 502))); return; }
+    if (u.startsWith('/api/')) return j({}, 404);
+    let f = join(WEB, u === '/' ? 'index.html' : u);
+    if (!existsSync(f) || u.includes('..')) f = join(WEB, 'index.html');
+    s.writeHead(200, { 'content-type': mime[extname(f)] || 'text/plain' }); s.end(readFileSync(f));
+  });
+  await new Promise((r) => srv.listen(0, r));
+  const taps = async (n) => { for (let i = 0; held.length < n && i < 200; i++) await new Promise((r) => setTimeout(r, 10)); assert.equal(held.length, n); };
+  const browser = await pw.chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(10_000);
+    await page.routeWebSocket(/\/api\/v1\/stream/, () => {});
+    const url = `http://localhost:${srv.address().port}/#home/${ID}`;
+    await page.goto(url);
+    const chip = (p) => page.locator(`[data-preset="${p}"]`);
+
+    // Away, then None before the answer: the first tap's refusal is no news.
+    await chip('away').click(); await taps(1);
+    await chip('none').click(); await taps(2);
+    held[1](true);
+    held[0](false);
+    await page.waitForTimeout(300);
+    assert.match(await chip('none').getAttribute('class'), /\bsel\b/);
+    assert.equal(await page.locator('.banner').count(), 0, 'no failure for a tap that was replaced');
+
+    // Away, then back to Home before the answer.
+    await chip('away').click(); await taps(3);
+    await page.evaluate(() => { location.hash = '#home'; });
+    await chip('away').waitFor({ state: 'detached' });
+    const words = () => page.evaluate(() => { const v = document.querySelector('#view-home').cloneNode(true); v.querySelectorAll('.banner').forEach((b) => b.remove()); return v.innerText; });
+    await page.waitForTimeout(200);
+    const home = await words();
+    held[2](false);
+    await page.locator('.banner').waitFor();
+    assert.equal(await words(), home, 'Home is left as it was');
+  } finally { await browser.close(); srv.close(); srv.closeAllConnections?.(); }
 });

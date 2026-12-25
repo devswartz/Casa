@@ -40,7 +40,7 @@ import { connLine, liveSocket } from './claude-live.js?v=133';
 import { DraftStore, draftKey, enterSends, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=133';
 import { goBack, goTo, landOn, replaceWith } from './claude-nav.js?v=133';
 import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=133';
-import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=133';
+import { askManagerDraft, compactDone, compactSize, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=133';
 import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=133';
 import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=133';
 import { alertsHtml } from './alerts-view.js?v=133';
@@ -117,7 +117,8 @@ function banner(msg, kind) {
 }
 
 /* --------------------------------------------------------------- actions */
-async function act(entityId, service, data) {
+/** `wanted`: false once a later tap replaced this one, so its refusal is no news. */
+async function act(entityId, service, data, wanted = () => true) {
   let r;
   try {
     r = await api('/api/v1/action', {
@@ -139,7 +140,11 @@ async function act(entityId, service, data) {
       return false;
     }
   }
-  if (!r.ok) { banner(actionFailure(friendly(entityId), await r.json().catch(() => null))); return false; }
+  if (!r.ok) {
+    const why = actionFailure(friendly(entityId), await r.json().catch(() => null));
+    if (wanted()) banner(why);
+    return false;
+  }
   return true;
 }
 
@@ -436,8 +441,16 @@ async function thingClick(ev) {
     d[field] = chosen;
     banner();                     // the last tap's failure is not this one's
     paintThing();
-    if (await act(id, service, { [arg]: chosen })) setTimeout(refreshThing, 4000);
-    else { d[field] = was; paintThing(); }
+    // The answer may take ten seconds (a preset is confirmed first): by then the
+    // page may be gone, re-read, or a later tap may be the one that counts.
+    const tap = THING.tap = {};
+    const last = () => THING.tap === tap;
+    if (await act(id, service, { [arg]: chosen }, last)) setTimeout(refreshThing, 4000);
+    else if (last() && S.view === 'home' && THING.id === id && THING.data) {
+      THING.data[field] = was;
+      paintThing();
+      refreshThing();             // `was` may itself be a tap that never took
+    }
     return;
   }
 
@@ -3461,13 +3474,13 @@ function usageClick(t) {
   if (t.closest('[data-ucompact]')) {
     confirmSheet({ title: 'Compact this session?', body: 'Claude Code summarises the conversation so far and continues from the summary. It runs in this session, on its subscription.', yes: 'Compact', onYes: async () => {
       const sid = CL.sid;
-      const ctx = CL.meter?.ctx ?? 0;
+      const size = compactSize(CL.meter) ?? 0;
       banner('Compact: sending…', 'ok');
       let ok = false;
       try { ok = await claudePost('compact'); } catch (err) { banner(`compact: ${err.message}`); }
       if (ok) {
-        // Visible state: queued behind the running turn, cleared once the context drops (or after 30 min).
-        CL.compactQ = { sid, ctx, at: Date.now() };
+        // Visible state: queued behind the running turn, cleared once the conversation shrinks (or after 30 min).
+        CL.compactQ = { sid, size, at: Date.now() };
         banner(CL.session && ['starting', 'running', 'waiting'].includes(CL.session.status) ? 'Will compact after this turn' : 'Compacting…', 'ok');
         usageLoadMeter(sid);
       }
@@ -3894,7 +3907,7 @@ function sessionSheetPaint() {
 function compactPending() {
   const q = CL.compactQ;
   if (!q) return false;
-  if (q.sid !== CL.sid || Date.now() - q.at > 30 * 60_000 || (CL.meter?.ctx != null && CL.meter.ctx < q.ctx * 0.8)) { CL.compactQ = null; return false; }
+  if (q.sid !== CL.sid || Date.now() - q.at > 30 * 60_000 || compactDone(q, CL.meter)) { CL.compactQ = null; return false; }
   return true;
 }
 
