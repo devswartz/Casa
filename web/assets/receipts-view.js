@@ -1,7 +1,8 @@
 /*
  * Receipts (docs/receipts.md), shown in two places:
  *
- *   #kitchen/receipts        the list, plus "Add a receipt" (photo / PDF, pasted text, typed in)
+ *   #kitchen/receipts        the list, plus "Add a receipt" (photos / PDFs, saved emails, the Amazon
+ *                            export, pasted text, typed in) and the imports with their problems
  *   #kitchen/receipts/<id>   one receipt: review and correct the draft, confirm,
  *                            reopen, delete; Money fields when the person has Money
  *   Money tab                a Receipts block for the month (moneyReceiptsHtml)
@@ -15,8 +16,8 @@
  * "Could not read" with casa's reason and a Retry; nothing turns into an
  * empty receipt quietly.
  */
-import { esc } from './parts.js?v=133';
-import { svg } from './icons.js?v=133';
+import { esc } from './parts.js?v=134';
+import { svg } from './icons.js?v=134';
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -160,6 +161,40 @@ export function duplicateHtml(r) {
   return `<div class="kcard kwarn"><p><b>Looks like receipt ${r.duplicate_of.map((d) => `#${d.id}`).join(' and ')}</b>: same store, day and total. If it is the same one, delete this one. If you really bought twice, confirm it.</p><div class="krow">${open}</div></div>`;
 }
 
+/** What a chosen file is, by its name: a receipt, a saved email (or a mailbox of them), or the Amazon order export. */
+export const uploadKind = (file) => (/\.(eml|mbox)$/i.test(file.name || '') || file.type === 'message/rfc822' ? 'email' : /\.csv$/i.test(file.name || '') ? 'amazon' : 'receipt');
+
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const OUTCOMES = [['added', 'added'], ['check', 'to check'], ['noted', 'noted on an order'], ['present', 'already there'], ['ignored', 'left out'], ['failed', 'not read']];
+
+/** What became of every file (and every email in a mailbox), by name, with the reason. */
+export function resultsHtml(list) {
+  if (!list?.length) return '';
+  const sum = OUTCOMES.map(([k, label]) => [list.filter((r) => r.outcome === k).length, label]).filter(([n]) => n).map(([n, label]) => `${n} ${label}`).join(', ');
+  const label = Object.fromEntries(OUTCOMES);
+  const rows = list.map((r) => {
+    const inner = `<span class="rrow-t"><b>${esc(r.name)}</b><small>${esc(r.text || '')}</small></span><span class="rrow-r"><span class="rstat ${{ added: 'ok', failed: 'bad', check: 'warn' }[r.outcome] || ''}">${esc(label[r.outcome] || r.outcome)}</span></span>`;
+    return r.receipt_id ? `<li><button type="button" class="rrow" data-go="kitchen/receipts/${Number(r.receipt_id)}">${inner}</button></li>` : `<li><div class="rrow">${inner}</div></li>`;
+  }).join('');
+  return `<div class="kcard" role="status"><h4>${esc(sum)}</h4><ul class="rlist">${rows}</ul><div class="krow end"><button type="button" class="kbtn ghost" data-receipt-results-close>Close</button></div></div>`;
+}
+
+const DOC = { stored: ['Not read yet', 'warn'], parsed: ['Read', 'done'], needs_review: ['Needs attention', 'warn'], quarantined: ['Kept aside', 'bad'], error: ['Could not read', 'bad'] };
+/** Emails and order files that came in: the ones with a problem first, each with its reason. */
+export function documentsHtml(d, busy = false) {
+  if (!d) return '';
+  if (d.error) return `<p class="kerr" role="alert">${esc(d.error)}</p>`;
+  if (!d.documents?.length) return '';
+  const wrong = (x) => (x.status === 'parsed' ? 1 : 0);
+  const row = (x) => `<li><div class="rrow"><span class="rrow-t"><b>${esc(x.chain || '')} ${x.kind === 'csv' ? 'order file' : 'email'}</b><small>added ${esc(dayOf(x.received_at))}${x.reason ? ` · ${esc(x.reason)}` : ''}</small></span>
+    <span class="rrow-r"><span class="rstat ${(DOC[x.status] || ['', ''])[1]}">${esc((DOC[x.status] || [x.status])[0])}</span>
+      <span class="krow">${x.can_retry ? `<button type="button" class="kbtn" data-doc-retry="${Number(x.id)}"${busy ? ' disabled' : ''}>Try again</button>` : ''}<button type="button" class="kbtn ghost" data-doc-del="${Number(x.id)}"${busy ? ' disabled' : ''}>Delete</button></span></span></div></li>`;
+  const list = [...d.documents].sort((a, b) => wrong(a) - wrong(b));
+  return `<details class="kcard"${list.some((x) => !wrong(x)) ? ' open' : ''}><summary><b>Imports</b></summary>
+    <p class="rsmall">Emails and order files casa read. An email itself is removed after 30 days; deleting it here keeps its receipts.${d.total > list.length ? ` The newest ${list.length} of ${d.total} are shown.` : ''}</p>
+    <ul class="rlist">${list.map(row).join('')}</ul></details>`;
+}
+
 /** One row of a receipts list (Kitchen and Money both use it). */
 export function receiptRowHtml(r) {
   return `<li><button type="button" class="rrow" data-go="kitchen/receipts/${r.id}">
@@ -197,7 +232,7 @@ export function moneyReceiptsHtml(d, err, busy = false) {
 export function createReceipts({ call, json, say, paint, go, ask }) {
   const R = {
     list: null, listErr: null, notices: [], budget: null, reader: null, finance: false,
-    cur: null, curErr: null, edit: null, check: null, busy: null, adding: null,
+    cur: null, curErr: null, edit: null, check: null, busy: null, adding: null, results: null, docs: null,
     cands: null, candsErr: null, cats: null,
   };
   const setCur = (r, finance) => {
@@ -208,6 +243,8 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
 
   async function loadList() {
     try { const d = await call('/api/v1/receipts'); R.list = d.receipts; R.reader = d.reader; R.notices = d.notices || []; R.budget = d.budget || null; R.finance = d.finance; R.listErr = null; } catch (e) { R.listErr = e.message; }
+    paint();
+    try { R.docs = await call('/api/v1/receipts/documents'); } catch (e) { R.docs = { error: `Imports could not be loaded: ${e.message}` }; }
     paint();
   }
   async function loadOne(id) {
@@ -238,6 +275,50 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
   }
   const upload = (file, from = 'kitchen') => call(`/api/v1/receipts?from=${from}`, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
 
+  const send = (url, file, type) => call(url, { method: 'POST', headers: { 'Content-Type': type }, body: file });
+
+  /** One file → what became of it: a row, or one per email of a mailbox. */
+  async function bringIn(file) {
+    const name = file.name || 'Photo';
+    const kind = uploadKind(file);
+    if (kind === 'email') {
+      const mbox = /\.mbox$/i.test(name);
+      const { messages } = await send('/api/v1/receipts/email', file, mbox ? 'application/mbox' : 'message/rfc822');
+      return messages.map((m) => ({
+        name: mbox ? `${name}, email ${m.n}` : name, receipt_id: m.receipt_id, text: m.reason || 'A new receipt to check and confirm.',
+        outcome: m.outcome !== 'imported' ? m.outcome : !m.receipt_id ? 'noted' : m.reason ? 'check' : 'added',
+      }));
+    }
+    if (kind === 'amazon') {
+      const url = '/api/v1/receipts/import/amazon';
+      const dry = await send(`${url}?dry_run=1`, file, 'text/csv');
+      const skipped = [dry.receipts.present && `${dry.receipts.present} already there`, dry.rows.cancelled && `${plural(dry.rows.cancelled, 'row')} cancelled`, dry.rows.pending && `${plural(dry.rows.pending, 'row')} not shipped yet`, dry.rows.failed && `${plural(dry.rows.failed, 'row')} casa cannot read`].filter(Boolean).join(', ');
+      if (dry.receipts.new && !(await ask(`Add ${plural(dry.receipts.new, 'receipt')} from this Amazon file, to check and confirm?${skipped ? ` Left out: ${skipped}.` : ''}`, 'Add'))) return [{ name, outcome: 'ignored', text: 'You chose not to add it.' }];
+      const d = await send(url, file, 'text/csv');
+      return [
+        { name, outcome: d.receipts.new ? d.receipts.needs_review ? 'check' : 'added' : d.rows.failed ? 'failed' : d.receipts.present ? 'present' : 'ignored',
+          text: `${plural(d.receipts.new, 'new receipt')}${d.receipts.needs_review ? `, ${d.receipts.needs_review} not adding up` : ''}${skipped ? `. Left out: ${skipped}` : ''}. ${d.notes.join(' ')}` },
+        ...d.present.filter((p) => p.note !== 'already present').map((p) => ({ name, outcome: 'check', receipt_id: p.receipt_id, text: `Already there, but it ${p.note}` })),
+        ...d.failed_rows.map((f) => ({ name: `${name}, row ${f.row}`, outcome: 'failed', text: f.reason })),
+      ];
+    }
+    const d = await upload(file);
+    return [{ name, receipt_id: d.receipt.id, outcome: d.check?.ok === false ? 'check' : 'added', text: `${storeOf(d.receipt)}, ${money(d.receipt.total_cents)}${d.check?.ok === false ? '. It does not add up yet.' : ''}` }];
+  }
+
+  /** Several files, or an import: one after the other, and the list says what became of each. */
+  async function addAll(files) {
+    R.busy = 'add'; R.results = []; paint();
+    for (const file of files) {
+      try { R.results.push(...await bringIn(file)); } catch (e) {
+        R.results.push({ name: file.name || 'Photo', outcome: e.status === 409 ? 'present' : 'failed', receipt_id: e.data?.receipt_id, text: e.message });
+      }
+      paint();
+    }
+    R.busy = null; R.list = null;
+    await loadList();
+  }
+
   /* --------------------------------------------------------------- paint */
 
   function listHtml() {
@@ -245,10 +326,11 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
     const add = `<div class="kcard">
       <h4>Add a receipt</h4>
       <div class="krow small">
-        <label class="kbtn pri${busy ? ' dis' : ''}">${svg('photo_library')}<span>${busy ? 'Reading…' : 'Photo or PDF'}</span><input type="file" accept="image/*,application/pdf" data-receipt-file hidden${busy ? ' disabled' : ''}></label>
+        <label class="kbtn pri${busy ? ' dis' : ''}">${svg('photo_library')}<span>${busy ? 'Reading…' : 'Choose files'}</span><input type="file" multiple accept="image/*,application/pdf,message/rfc822,.eml,.mbox${R.finance ? ',text/csv,.csv' : ''}" data-receipt-file hidden${busy ? ' disabled' : ''}></label>
         <button type="button" class="kbtn ghost" data-receipt-adding="text"${busy ? ' disabled' : ''}>${svg('description')}<span>Paste text</span></button>
         <button type="button" class="kbtn ghost" data-receipt-manual${busy ? ' disabled' : ''}>${svg('add')}<span>Type it in</span></button>
       </div>
+      <p class="rsmall">Photos, PDFs and saved emails (.eml, .mbox)${R.finance ? ', or the Amazon order history (CSV)' : ''}. You can choose several at once.</p>
       ${R.adding === 'text' ? `<form data-receipt-text class="krow"><label class="kfield grow"><span>Receipt text (an emailed or online receipt)</span><textarea name="text" rows="6" required></textarea></label>
         <div class="krow end"><button type="button" class="kbtn" data-receipt-adding="">Cancel</button><button type="submit" class="kbtn pri"${busy ? ' disabled' : ''}>Read it</button></div></form>` : ''}
       ${R.reader === 'parser-only' ? '<p class="rsmall">Photos and PDFs need the Claude reader, which is not set up on this server (ANTHROPIC_API_KEY). Costco text still reads; anything else can be typed in.</p>' : ''}
@@ -258,7 +340,7 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
     else if (!R.list) body = '<p class="empty">Loading…</p>';
     else if (!R.list.length) body = '<p class="empty">No receipts yet. Add a photo of one, or the PDF from an online order.</p>';
     else body = `<ul class="rlist kcard">${R.list.map(receiptRowHtml).join('')}</ul>`;
-    return noticesHtml(R.notices) + add + body + budgetHtml(R.budget);
+    return noticesHtml(R.notices) + add + resultsHtml(R.results) + body + documentsHtml(R.docs, !!R.busy) + budgetHtml(R.budget);
   }
 
   const inp = (f, v, attrs = '') => `<input data-rf="${f}" value="${esc(v)}" ${attrs}>`;
@@ -392,6 +474,22 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
       R.busy = null; paint();
       return true;
     }
+    if (t.closest('[data-receipt-results-close]')) { R.results = null; paint(); return true; }
+    const again = t.closest('[data-doc-retry]');
+    if (again) {
+      await act('doc', async () => {
+        const { message: m } = await call(`/api/v1/receipts/documents/${again.dataset.docRetry}/retry`, json('POST'));
+        say(m.reason || 'Read. There is a new receipt to check and confirm.', m.outcome === 'failed');
+        await loadList();
+      });
+      return true;
+    }
+    const drop = t.closest('[data-doc-del]');
+    if (drop) {
+      if (!(await ask('Delete this import? Receipts that came from it stay.', 'Delete'))) return true;
+      await act('doc', async () => { await call(`/api/v1/receipts/documents/${drop.dataset.docDel}`, { method: 'DELETE' }); say('Import deleted.'); await loadList(); });
+      return true;
+    }
     if (!r) return false;
     if (t.closest('[data-line-add]') && R.edit) {
       R.edit.lines.push({ raw: '', kind: 'item', item_code: '', description: '', qty: '', qty_unit: '', amount: '', unit_price: '', applies_to: '', budget_category: '', item_id: null, product_id: null, match_how: null, match_confidence: null });
@@ -474,7 +572,11 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
 
   async function onChange(ev) {
     const t = ev.target;
-    if (t.matches('[data-receipt-file]') && t.files?.[0]) { await added(upload(t.files[0])); return true; }
+    if (t.matches('[data-receipt-file]') && t.files?.length) {
+      const files = [...t.files];
+      if (files.length === 1 && uploadKind(files[0]) === 'receipt') await added(upload(files[0])); else await addAll(files);
+      return true;
+    }
     if (t.matches('[data-lf="kind"],[data-lf="applies_to"],[data-rf="visibility"]')) { onInput(ev); paint(); return true; }
     const cat = t.closest('[data-line-cat]');
     if (cat && R.cur) {

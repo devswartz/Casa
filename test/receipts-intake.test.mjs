@@ -231,3 +231,95 @@ test('23 (PDF). a PDF with text goes to Claude as redacted text, a scan as the f
   assert.equal((await pdf(w, [' '])).status, 201);
   assert.equal(seen[1].input.kind, 'pdf', 'no text layer: as before');
 });
+
+/* ------------------------------------------------------------------ web */
+
+/** The receipts screen over a fake `call`, with a file input like the browser's. */
+async function screen(call, { ask = async () => true } = {}) {
+  const W = await import('../web/assets/receipts-view.js');
+  const s = { out: '', went: [], said: [], asked: [] };
+  const ctl = W.createReceipts({
+    call, json: (method, body) => ({ method, body }), say: (t, bad) => s.said.push([t, !!bad]), go: (r) => s.went.push(r),
+    ask: (m) => { s.asked.push(m); return ask(m); }, paint: () => { s.out = ctl.html(['kitchen', 'receipts']); },
+  });
+  s.pick = (...files) => ctl.onChange({ target: { matches: (q) => q === '[data-receipt-file]', closest: () => null, files } });
+  s.click = (key, value) => ctl.onClick({ target: { closest: (q) => (q === `[data-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}]` ? { dataset: { [key]: value } } : null) } });
+  ctl.route(['kitchen', 'receipts']);
+  await new Promise((r) => setTimeout(r, 5));
+  return s;
+}
+const LISTED = { '/api/v1/receipts': { receipts: [], finance: true, notices: [], reader: 'claude' }, '/api/v1/receipts/documents': { documents: [], total: 0 } };
+const refuse = (status, message, data) => { throw Object.assign(new Error(message), { status, data }); };
+
+test('web: several files are added one after the other, and each says what became of it', async () => {
+  const sent = [];
+  const s = await screen(async (path, opts) => {
+    if (LISTED[path]) return LISTED[path];
+    sent.push([path, opts.headers['Content-Type'], opts.body.name]);
+    if (path === '/api/v1/receipts/email') {
+      return { counts: {}, messages: [
+        { n: 1, outcome: 'imported', reason: null, receipt_id: 5 }, { n: 2, outcome: 'imported', reason: 'Shipped.', receipt_id: null },
+        { n: 3, outcome: 'present', reason: 'Already there.', receipt_id: 4 }, { n: 4, outcome: 'ignored', reason: 'Not about an order.', receipt_id: null },
+      ] };
+    }
+    if (opts.body.name === 'twice.pdf') refuse(409, 'Already added as receipt #2.', { receipt_id: 2 });
+    if (opts.body.name === 'bad.jpg') refuse(422, 'This is not a receipt.', { receipt_id: 9 });
+    return { receipt: { id: 1, merchant: '<i>Costco</i>', total_cents: 1050 }, check: { ok: true } };
+  });
+  assert.match(s.out, /type="file" multiple/);
+  await s.pick({ name: 'a.jpg', type: 'image/jpeg' }, { name: 'twice.pdf', type: 'application/pdf' }, { name: 'bad.jpg', type: 'image/jpeg' }, { name: 'orders.mbox', type: '' });
+  assert.deepEqual(sent.map((x) => x[2]), ['a.jpg', 'twice.pdf', 'bad.jpg', 'orders.mbox']);
+  assert.deepEqual(sent[3].slice(0, 2), ['/api/v1/receipts/email', 'application/mbox']);
+  assert.match(s.out, /<h4>2 added, 1 noted on an order, 2 already there, 1 left out, 1 not read<\/h4>/);
+  for (const want of [/twice\.pdf<\/b><small>Already added as receipt #2\./, /bad\.jpg<\/b><small>This is not a receipt\./, /orders\.mbox, email 4<\/b><small>Not about an order\./, /data-go="kitchen\/receipts\/5"/]) assert.match(s.out, want);
+  assert.doesNotMatch(s.out, /<i>Costco/);
+  assert.deepEqual(s.went, [], 'the list stays open');
+  await s.click('receiptResultsClose');
+  assert.doesNotMatch(s.out, /twice\.pdf/);
+});
+
+test('web: one photo still opens its receipt', async () => {
+  const s = await screen(async (path) => LISTED[path] || { receipt: { id: 8 }, check: { ok: true } });
+  await s.pick({ name: 'a.jpg', type: 'image/jpeg' });
+  assert.deepEqual(s.went, ['kitchen/receipts/8']);
+});
+
+test('web: the Amazon file is counted first and nothing is added when the person says no', async () => {
+  const sent = [];
+  const reply = { rows: { total: 9, imported: 5, present: 0, cancelled: 1, pending: 0, failed: 1 }, receipts: { new: 3, present: 0, needs_review: 1 }, present: [{ receipt_id: 6, note: 'was typed in differently' }], failed_rows: [{ row: 7, order_id: null, reason: 'No date.' }], notes: [] };
+  let yes = false;
+  const s = await screen(async (path) => { if (LISTED[path]) return LISTED[path]; sent.push(path); return reply; }, { ask: async () => yes });
+  await s.pick({ name: 'orders.csv', type: 'text/csv' });
+  assert.deepEqual(sent, ['/api/v1/receipts/import/amazon?dry_run=1']);
+  assert.match(s.asked[0], /Add 3 receipts from this Amazon file.*1 row cancelled, 1 row casa cannot read/);
+  assert.match(s.out, /You chose not to add it/);
+  yes = true;
+  await s.pick({ name: 'orders.csv', type: 'text/csv' });
+  assert.equal(sent.at(-1), '/api/v1/receipts/import/amazon');
+  assert.match(s.out, /3 new receipts, 1 not adding up/);
+  assert.match(s.out, /orders\.csv, row 7<\/b><small>No date\./);
+  assert.match(s.out, /data-go="kitchen\/receipts\/6"/);
+});
+
+test('web: imports show their reason, can be tried again or deleted, and a failure to load is an error', async () => {
+  const W = await import('../web/assets/receipts-view.js');
+  assert.match(W.documentsHtml({ error: 'Imports could not be loaded: boom' }), /role="alert">Imports could not be loaded: boom/);
+  const calls = [];
+  const docs = { documents: [
+    { id: 1, kind: 'csv', chain: 'Amazon', received_at: '2026-12-24T10:00:00Z', status: 'parsed', reason: null, can_retry: false },
+    { id: 2, kind: 'email', chain: '<b>x</b>', received_at: '2026-12-24T10:00:00Z', status: 'needs_review', reason: 'Not read yet: limit.', can_retry: true },
+  ], total: 2 };
+  const s = await screen(async (path, opts) => {
+    if (path.endsWith('/documents')) return docs;
+    if (LISTED[path]) return LISTED[path];
+    calls.push([opts.method, path]);
+    return { ok: true, message: { outcome: 'failed', reason: 'Still at the limit.' } };
+  });
+  assert.ok(s.out.indexOf('Not read yet: limit.') < s.out.indexOf('order file</b>'), 'problems first');
+  assert.doesNotMatch(s.out, /<b>x<\/b>/);
+  assert.equal((s.out.match(/data-doc-retry/g) || []).length, 1);
+  await s.click('docRetry', '2');
+  await s.click('docDel', '2');
+  assert.deepEqual(calls, [['POST', '/api/v1/receipts/documents/2/retry'], ['DELETE', '/api/v1/receipts/documents/2']]);
+  assert.deepEqual(s.said[0], ['Still at the limit.', true]);
+});

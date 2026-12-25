@@ -11,18 +11,30 @@ Code:
 - `src/receipts.ts`: the store, the arithmetic check, tax allocation and the price hook.
 - `src/receipts-extract.ts`: reading. There is a Costco parser, plus Claude
   vision/PDF reading for everything else.
+- `src/receipts-intake.ts`: importing saved emails and the Amazon export
+  (`src/receipts-amazon.ts`), with `src/mime.ts` (email files) and
+  `src/dkim.ts` (the shop's signature).
+- `src/receipts-redact.ts`: what is taken out before Claude reads a text.
 - `src/receipts-routes.ts`: the HTTP API.
 - `web/assets/receipts-view.js`: the screens.
 - Tests: `test/receipts.test.mjs`, `test/purchasing.test.mjs` (old-database
-  start-up, refunds, duplicates).
+  start-up, refunds, duplicates), `test/receipts-intake.test.mjs` (Amazon,
+  Costco's number, chains, the screens), `test/receipts-email.test.mjs`,
+  `test/dkim.test.mjs`. All fixtures are made up.
 
 ## Where people use it
 
 - **More → Kitchen → Receipts** (`#kitchen/receipts`). Both Devon and Vida
   see the household's receipts here. There are three ways to add one:
-  - **Photo or PDF**: a camera photo, or the PDF of an online order.
+  - **Choose files**: camera photos, PDFs of online orders, saved emails
+    (`.eml`, `.mbox`) and, with Money, the Amazon order history (CSV). Several
+    can be chosen at once; they are added one after the other, and a list says
+    what became of each, by file name. One photo or PDF alone opens its draft.
   - **Paste text**: an emailed or online receipt.
   - **Type it in**: an empty draft.
+  - **Imports**, below the list: the emails and order files casa has read,
+    problems first, each with its reason, **Try again** and **Delete**
+    (deleting one keeps its receipts).
 - **One receipt** (`#kitchen/receipts/<id>`):
   - **Draft**: review and correct it. Store, date, totals and lines can all
     be edited, and lines can be added or removed. A discount is a line of its
@@ -61,13 +73,20 @@ Code:
   - Sure being unreachable is an error with the reason, never "no matching
     transaction".
 - **Duplicates**: the same file or pasted text twice gets a 409 naming the first
-  receipt. An earlier *failed* or put-off one is read again instead.
+  receipt. An earlier *failed* or put-off one is read again instead. So does
+  another file of a receipt whose own number casa already has: the new upload
+  is not kept.
+- **One spelling per chain** (`canonChain`): "Pick 'n Save", "Pick n Save" and
+  Kroger are all `Kroger`; Costco, Walmart and Amazon likewise. The store's
+  name as printed stays in `merchant`. Receipts saved earlier are changed once,
+  at start.
 - **Probable duplicates**: a draft with the same chain, day and total as
   another receipt (`dedupe_key`) shows as *needs review* with "Looks like
   receipt #N". casa never merges or deletes; a person deletes it or confirms
   it (bought twice). It is worked out when shown (`headerFor`), so it clears
   by itself when the other one goes, and someone without Money is never told
-  about a Money-only receipt.
+  about a Money-only receipt. Two receipts with different numbers of their own
+  are never probable duplicates of each other.
 - **Refunds** are lines of kind `refund`, always negative. They count in the
   check, in Money's categories and totals (`refunds_cents` in the month
   summary), and never become a price. Tax given back (negative tax) is shared
@@ -82,6 +101,8 @@ Code:
 |---|---|---|
 | Household receipts (the default) | everything | everything except card, payment method, budget categories and bank link |
 | Receipts added from Money (`visibility: finance`) | yes | no (404) |
+| Emails added from Kitchen | yes | yes, except those put aside |
+| The Amazon export and what came from it | yes | no |
 | Money block, categories, Sure candidates/link | yes | no (the Money gate: 404 / step-up) |
 
 - `financeView` is the same `finance` surface check the Money tab uses.
@@ -102,9 +123,11 @@ Code:
      It reads item rows (`[E] <code> <desc> <amount> [tax letter]`), the
      `/<code> <amount>-` discount rows, `N @ price` quantities, weights,
      SUBTOTAL/TAX/TOTAL, `**** <last4>`, and the date, store number and
-     location.
-   - Any other text goes to Claude as text (`claude-text:<model>`).
-2. **PDF with no usable text** goes to Claude as a document block
+     location. The receipt's own number (the `TC#` line, or the digits under
+     the barcode) becomes `external_id`.
+   - Any other text goes to Claude as text (`claude-text:<model>`, from a PDF
+     `claude-pdf-text:<model>`). The text of a PDF is redacted first (below).
+2. **PDF with no usable text** (a scan) goes to Claude as a document block
    (`claude-pdf:<model>`).
 3. **Photo** (`claude-vision:<model>`):
    - The image is turned to its EXIF orientation first.
@@ -123,6 +146,17 @@ About the model:
   or returned.
 - Without a key, Costco text still reads. Photos and PDFs fail visibly with
   a 503 that says so.
+
+### What Claude is sent
+
+- **Emails and the text of a PDF** are redacted first (`redact`, version
+  `v1`, written on every call in `llm_spend`): names and addresses behind
+  labels such as "Ship to", street and city lines, and card and member numbers.
+  Product names and amounts stay; a line with an amount is never dropped whole.
+- **Photos and scanned PDFs** go as they are: casa cannot redact a picture.
+- **Pasted text** has card and member numbers masked, nothing else.
+- **The Amazon export** and Costco text are read by casa itself; Claude never
+  sees them (unless the Costco reader finds no items).
 
 ### What Claude costs
 
@@ -157,6 +191,10 @@ At a limit:
 The cost of a call is known only afterwards, so the last call before a limit
 can go slightly over it. A call that got no answer (network error, timeout)
 is recorded at cost 0.
+
+Each reading names its area: `receipts`, `email`, or `backfill` for a
+mailbox file (`.mbox`).
+The banner names the limit that was reached for each of them.
 
 Shopping-list matching obeys the same limits. The Crouton rebuild is counted
 but keeps its own token cap. Recipe import is not counted yet.
@@ -201,13 +239,15 @@ first design are added in place (`EXTRA_COLS`).
     stay unmatched and keep their raw text.
 
 ### Orders and documents
-`src/purchases.ts`, tables only: nothing fills them yet.
+The tables are in `src/purchases.ts`; `src/receipts-intake.ts` fills them.
 - `source_documents`: a file or mail as it came in, once per content
   (`sha256`) and per mail (`message_id`).
 - `purchase_orders` (one per chain and order number), `purchase_order_lines`
   and `order_events` (one per `idem_key`, so reading a mail twice changes
-  nothing). Deleting an order deletes its lines and events; a document an
-  event came from cannot be deleted.
+  nothing). Stronger evidence replaces weaker for the same event: a receipt,
+  then an email about money, then the rest. Deleting an order deletes its
+  lines and events; a document an event came from cannot be deleted with
+  plain SQL (the Imports list handles that).
 
 Indexes on added columns are made after the columns (`EXTRA_INDEXES`), never
 in `SCHEMA`: on an existing database `SCHEMA` runs before they exist.
@@ -216,6 +256,38 @@ One bank transaction belongs to one receipt (`receipts_sure_txn`). If the
 database already holds two receipts on one transaction, casa changes neither:
 it skips that index, logs it, shows it above the receipts to people with
 Money, and makes the index once one is unlinked.
+
+### Imports
+
+Everything imported becomes a draft, or *needs review* when it does not add up.
+Nothing is balanced and nothing counts until a person confirms it. Every row or
+email ends as imported, already present, ignored or failed, with the reason.
+
+**Amazon order history** (CSV, Money only, no Claude):
+- One draft per order and ship date. Columns are found by name; a missing one
+  refuses the whole file and names it.
+- Cancelled rows and rows not shipped yet are counted and left out. A row casa
+  cannot read fails its whole group, by row number; the rest still imports.
+- The app counts first (`?dry_run=1`) and asks before adding. The same file
+  twice adds nothing. A receipt whose amounts changed in a newer file is
+  reported, never overwritten.
+- Amazon's separate returns file is not imported.
+
+**Emails** (`.eml`, or `.mbox` with many):
+- Only from amazon.com, walmart.com, costco.com, kroger.com and picknsave.com.
+  An email from anyone else is ignored and not stored.
+- The shop's DKIM signature is checked. A wrong one puts the email aside,
+  unread. A missing one, or an old one whose key is gone, is read with a
+  warning on the draft.
+- Order data in the email (schema.org) is read by casa; otherwise Claude reads
+  the redacted text. An order confirmation is an estimate: it is noted on the
+  order and never makes a receipt.
+- PDFs attached to an email are not read: the reason asks for them to be
+  uploaded.
+- One upload reads for about 75 seconds; the rest is reported as not read, and
+  sending the same file again goes on where it stopped.
+- Emails are kept in `<data dir>/receipts/mail/` for 30 days, those put aside
+  for 14, then only the file is removed (checked at start and daily).
 
 ### Prices into the Kitchen
 Only `item` lines give a price (never a refund, discount or fee), with the
@@ -261,6 +333,11 @@ anything. `{txn_id: null}` unlinks.
 | POST | `/text` `{text, from}` | pasted receipt text (kept, so `/retry` works) |
 | POST | `/manual` `{from}` | an empty draft to type in |
 | POST | `/<id>/retry` | read the stored original again |
+| POST | `/email?from=kitchen\|money` | raw `.eml` or `.mbox` (≤ 20 MB) → `{counts, messages: [{n, outcome, reason, document_id, receipt_id, event}]}` |
+| POST † | `/import/amazon?dry_run=1` | raw CSV (≤ 20 MB) → `{dry_run, rows, receipts, present, failed_rows, notes}`; `dry_run` writes nothing |
+| GET | `/documents` | the imports → `{documents, total}` |
+| POST | `/documents/<id>/retry` | read a stored email again → `{message, document}` |
+| DELETE | `/documents/<id>` | the import and its email; receipts stay |
 | GET | `/` · `/<id>` · `/<id>/file` · `/prices` | list (`reader: claude\|parser-only`), one, the original, paid prices |
 | PUT | `/<id>` | the edited draft (amounts as `"12.99"` strings or integer cents) → `{receipt, check}` |
 | PATCH | `/<id>/lines/<n>` | `item_id`, `product_id`, † `budget_category` (works on confirmed receipts too) |
@@ -282,6 +359,10 @@ The list also returns `notices` (banners, for everyone) and, for admins,
 
   The Costco parser was built from known layouts (`test/fixtures/receipts/`),
   not from Devon's own receipts.
+- **Emails.** Reading a shop's own layout without Claude waits for real
+  samples (`templates` in `Intake` is where such a reader goes).
+- **How long emails are kept** (30 and 14 days) is a proposal Devon has not
+  confirmed.
 - **Costco meaning.** What the `E` prefix and the tax letters mean (A/E/…).
   For now `Y`/`T`/`A` mark a line taxable, `N`
   not taxable, anything else unknown; `E` is ignored.
