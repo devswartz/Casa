@@ -33,6 +33,10 @@ npm run build && timeout 600 npm test      # casa
 cd runner && timeout 600 npm test          # runner
 ```
 Always `timeout`. Check the passed count is what it should be, not merely 0 failed.
+Browser tests FAIL without playwright's Chromium, and the failure names the
+install command (`test/browser.mjs`; CT105 takes playwright from
+`/home/agent/x32-simulator`). `CASA_BROWSER_TESTS=skip` skips them on purpose;
+the image build (no `.git`) skips them.
 Merge to main only from a reviewed branch: `git rebase origin/main && git push origin <br>:main`.
 
 ## Deploy (PULL, one at a time)
@@ -75,8 +79,10 @@ project's cap for that long, then it reverts by itself. 20 is the most. Only
 Devon's answer sets it; agents' PATCH above 10 is refused (403 needs_devon); `{"approved":null}` ends one early
 (runner README "Tiered worker cap"). Per-worker budget:
 default 240 min / 12M units, at most 24 h / 100M units (`start_worker` `budget`;
-a manager raises it with `message_worker`). Each git command a runner runs for
-worktrees and merges gets 10 min (env `CASA_GIT_TIMEOUT_MS`, ms). A runner's
+a manager raises it with `message_worker`). `git worktree add`
+gets 30 min (`worktreeAddTimeoutSeconds` in the runner config); every other git
+command for worktrees and merges gets 10 (`gitTimeoutSeconds`; runner README
+"Git time limits"). A runner's
 dependencies live in `runner/.deps/<lockhash>-<id>/`; `runner/node_modules` is
 a junction/symlink to the current one (`node src/deps.mjs ensure|repair|check`;
 runner README "Dependencies").
@@ -152,10 +158,9 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 - **Heavy work belongs on homepc** (CT105 froze on a Stavro ffmpeg 2026-12-17).
   Runner memory caps are `memoryCaps` in config.jsonc; wake has fallback relays
   via `CASA_CLAUDE_WAKE`; `start_worker` accepts `machine:"homepc"`.
-- **Work PC runner offline** (endpoint security killed it; do not work around
-  it). When back: update it, resume Product Encyclopedia manager `997ad8f2` and
-  workers `c39ea077` / `582bd1a2`, retry its handoff (#1 failed self-check;
-  nothing archived).
+- **Work PC runner is online** (Devon's rule, 2026-12-24): Casa work runs there
+  only outside 6am-3pm US Central and must not bog the PC; heavy jobs stay on
+  homepc. Limits there: `maxWorkers` 2, `selfMax` 2.
 - homepc asleep and behind; updates when it wakes. iPad layout unchecked by Devon.
 - **Play on TV** and the "it's ready" push are not built.
 - Nits: "1 chapters" pluralisation; place-alerts subtitle clipped.
