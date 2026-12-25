@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import {
-  ReceiptError, Receipts, headerFor, householdView, last4, sha256, sureDuplicateNote, toCents,
-  type LineIn, type LineKind, type Receipt, type ReceiptDraft,
+  ReceiptError, Receipts, headerFor, householdView, last4, scrubRaw, sha256, sureDuplicateNote, toCents,
+  type LineIn, type LineKind, type Receipt, type ReceiptDraft, type ReceiptSource,
 } from './receipts.js';
 import { LimitReached, type LlmSpend } from './llm-spend.js';
 import { extractReceipt, normDate, type ReceiptLlm } from './receipts-extract.js';
@@ -32,6 +32,7 @@ export function sniff(buf: Buffer): { kind: 'pdf' | 'image'; ext: string } | nul
 }
 
 const MIME: Record<string, string> = { pdf: 'application/pdf', jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', heic: 'image/heic' };
+const TEXT_MIME = 'text/plain; charset=utf-8';
 
 /**
  * The Receipts API (docs/receipts.md). Everyone the Kitchen surface lets in
@@ -126,6 +127,30 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     }
   };
 
+  /**
+   * Keep the original (photo, PDF or pasted text) before anything is read, so
+   * a refused or failed reading can be tried again. The same content again is
+   * the same receipt: `added` when it was already read, otherwise its row is reused.
+   */
+  const keep = async (buf: Buffer, o: { source: ReceiptSource; ext: string; mime: string | null }, from: unknown, p: Principal, finance: boolean): Promise<{ id: number; added: boolean }> => {
+    const sha = sha256(buf);
+    const before = receipts.bySha(sha);
+    if (before && !before.unread) return { id: before.id, added: true };
+    const file = `${sha}.${o.ext}`;
+    await writeFile(join(receipts.filesDir, file), buf, { mode: 0o600 });
+    // Looked up again: the same content may have been added while the file was written.
+    const dup = receipts.bySha(sha);
+    if (dup) return { id: dup.id, added: !dup.unread };
+    return {
+      added: false,
+      id: receipts.create({ source: o.source, extractor: 'pending', file, file_type: o.mime, file_sha256: sha, visibility: visibilityFor(from, finance), uploaded_by: p.user }),
+    };
+  };
+  const alreadyAdded = (reply: FastifyReply, id: number, finance: boolean) => {
+    const seen = load(id, finance);
+    return reply.code(409).send({ error: seen ? `This receipt was already added (receipt ${id}).` : 'This receipt was already added.', receipt_id: seen ? id : null });
+  };
+
   const visibilityFor = (from: unknown, finance: boolean): 'household' | 'finance' =>
     from === 'money' && finance ? 'finance' : 'household';
 
@@ -137,18 +162,8 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
       if (!Buffer.isBuffer(buf) || !buf.length) return reply.code(400).send({ error: 'Send the receipt photo or PDF as the request body.' });
       const kind = sniff(buf);
       if (!kind) return reply.code(415).send({ error: 'That file is not a photo or a PDF casa can read (JPEG, PNG, WebP, HEIC or PDF).' });
-      const sha = sha256(buf);
-      const dup = receipts.bySha(sha);
-      if (dup && !dup.unread) {
-        const seen = load(dup.id, finance);
-        return reply.code(409).send({ error: seen ? `This receipt was already added (receipt ${dup.id}).` : 'This receipt was already added.', receipt_id: seen ? dup.id : null });
-      }
-      const file = `${sha}.${kind.ext}`;
-      await writeFile(join(receipts.filesDir, file), buf, { mode: 0o600 });
-      const id = dup?.id ?? receipts.create({
-        source: kind.kind === 'pdf' ? 'pdf' : 'photo', extractor: 'pending', file, file_type: MIME[kind.ext] ?? null,
-        file_sha256: sha, visibility: visibilityFor(req.query?.from, finance), uploaded_by: p.user,
-      });
+      const { id, added } = await keep(buf, { source: kind.kind === 'pdf' ? 'pdf' : 'photo', ext: kind.ext, mime: MIME[kind.ext] ?? null }, req.query?.from, p, finance);
+      if (added) return alreadyAdded(reply, id, finance);
       const r = await readInto(id, { kind: kind.kind, buf }, p, finance);
       log(p, 'POST /api/v1/receipts', String(id), { bytes: buf.length, kind: kind.kind, from: req.query?.from ?? null, ok: r.ok, extractor: r.ok ? r.extractor : null });
       if (!r.ok) return reply.code(r.status).send({ error: r.reason, receipt_id: id });
@@ -157,13 +172,13 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
   });
 
   app.post('/api/v1/receipts/text', guard(async (req, reply, p, finance) => {
-    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return reply.code(400).send({ error: 'Paste the receipt text.' });
-    if (text.length > 60_000) return reply.code(413).send({ error: 'That is too much text for one receipt.' });
-    const id = receipts.create({
-      source: 'text', extractor: 'pending', file: null, file_type: null, file_sha256: null,
-      visibility: visibilityFor(req.body?.from, finance), uploaded_by: p.user,
-    });
+    const pasted = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!pasted) return reply.code(400).send({ error: 'Paste the receipt text.' });
+    if (pasted.length > 60_000) return reply.code(413).send({ error: 'That is too much text for one receipt.' });
+    // Masked row by row: over the whole text a row of stars would swallow the item number on the next one.
+    const text = pasted.split(/\r?\n/).map(scrubRaw).join('\n');
+    const { id, added } = await keep(Buffer.from(text), { source: 'text', ext: 'txt', mime: TEXT_MIME }, req.body?.from, p, finance);
+    if (added) return alreadyAdded(reply, id, finance);
     const r = await readInto(id, { kind: 'text', text }, p, finance);
     log(p, 'POST /api/v1/receipts/text', String(id), { chars: text.length, ok: r.ok });
     if (!r.ok) return reply.code(r.status).send({ error: r.reason, receipt_id: id });
@@ -188,9 +203,9 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     if (!r.file) return reply.code(409).send({ error: 'There is no stored file to read again.' });
     let buf: Buffer;
     try { buf = await readFile(join(receipts.filesDir, r.file)); } catch { return reply.code(410).send({ error: 'The original file is missing from the server.' }); }
-    const kind = sniff(buf);
+    const kind = r.file_type === TEXT_MIME ? 'text' : sniff(buf)?.kind;
     if (!kind) return reply.code(415).send({ error: 'The stored file is not a photo or a PDF.' });
-    const res = await readInto(r.id, { kind: kind.kind, buf }, p, finance);
+    const res = await readInto(r.id, kind === 'text' ? { kind, text: buf.toString('utf8') } : { kind, buf }, p, finance);
     log(p, 'POST /api/v1/receipts/:id/retry', String(r.id), { ok: res.ok });
     if (!res.ok) return reply.code(res.status).send({ error: res.reason, receipt_id: r.id });
     return out(receipts.get(r.id)!, finance, { check: res.check });
@@ -243,6 +258,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     try { buf = await readFile(join(receipts.filesDir, r.file)); } catch { return reply.code(410).send({ error: 'The original file is missing from the server.' }); }
     return reply.header('Content-Type', r.file_type ?? 'application/octet-stream')
       .header('Cache-Control', 'private, max-age=86400')
+      .header('X-Content-Type-Options', 'nosniff')
       .header('Content-Disposition', `inline; filename="receipt-${r.id}.${r.file.split('.').pop()}"`)
       .send(buf);
   }));
@@ -255,6 +271,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     if (!cur || !view(cur, finance)) return notFound(reply);
     if (cur.status === 'confirmed') return reply.code(409).send({ error: 'This receipt is confirmed. Reopen it to edit.' });
     const draft = draftFromBody(req.body ?? {}, cur, finance);
+    if (cur.external_id != null && draft.chain !== cur.chain) return reply.code(409).send({ error: `The chain cannot be changed on this receipt: it was imported with ${cur.chain ?? 'the store'}'s own receipt number. Change the store name instead.` });
     const check = receipts.saveDraft(cur.id, draft, { by: p.user, keepFinanceFrom: finance ? null : cur });
     if (finance && (req.body?.visibility === 'finance' || req.body?.visibility === 'household')) receipts.setVisibility(cur.id, req.body.visibility);
     log(p, 'PUT /api/v1/receipts/:id', String(cur.id), { lines: draft.lines.length, ok: check.ok });

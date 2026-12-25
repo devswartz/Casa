@@ -372,10 +372,12 @@ const EXTRA_COLS: Record<string, Record<string, string>> = {
 
 /** Indexes on EXTRA_COLS columns: only after those columns exist (never inside SCHEMA, which runs first). */
 const EXTRA_INDEXES = `
-CREATE UNIQUE INDEX IF NOT EXISTS receipts_external ON receipts(chain, external_id) WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS receipts_dedupe ON receipts(dedupe_key);
 CREATE UNIQUE INDEX IF NOT EXISTS receipt_lines_key ON receipt_lines(receipt_id, line_key) WHERE line_key IS NOT NULL;
 `;
+
+/** A missing chain counts as a value here: SQLite treats NULLs as different, which would let the same number in twice. */
+const EXTERNAL_INDEX = "CREATE UNIQUE INDEX receipts_external ON receipts(COALESCE(chain, ''), external_id) WHERE external_id IS NOT NULL";
 
 /** Same store, same day, same total: probably the same receipt. null when any of the three is missing. */
 export function dedupeKey(r: { chain: string | null; purchased_at: string | null; total_cents: number | null }): string | null {
@@ -414,6 +416,7 @@ export class Receipts {
       for (const [c, type] of Object.entries(cols)) if (!have.has(c)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${c} ${type}`);
     }
     this.db.exec(EXTRA_INDEXES);
+    this.externalIndex();
     ensurePurchaseTables(this.db);
     this.db.exec(`UPDATE receipts SET dedupe_key = chain || '|' || substr(purchased_at, 1, 10) || '|' || total_cents
       WHERE dedupe_key IS NULL AND chain != '' AND purchased_at != '' AND total_cents IS NOT NULL`);
@@ -427,6 +430,29 @@ export class Receipts {
   }
 
   close(): void { this.db.close(); }
+
+  /**
+   * Make the unique index on the chain's own receipt number, replacing the
+   * older one that let duplicates without a chain through. If stored rows
+   * already clash, nothing is changed (the older index stays), the fault is
+   * logged, and the next start tries again.
+   */
+  private externalIndex(): void {
+    const current = () => (this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'receipts_external'").get() as { sql: string } | undefined)?.sql === EXTERNAL_INDEX;
+    if (current()) return;
+    try {
+      this.db.transaction(() => {
+        if (current()) return; // another process was first
+        this.db.exec('DROP INDEX IF EXISTS receipts_external');
+        this.db.exec(EXTERNAL_INDEX);
+      }).immediate();
+    } catch (e) {
+      if ((e as { code?: string }).code !== 'SQLITE_CONSTRAINT_UNIQUE') throw e;
+      const rows = this.db.prepare(`SELECT group_concat(id, ' and ') AS ids FROM (SELECT * FROM receipts WHERE external_id IS NOT NULL ORDER BY id)
+        GROUP BY COALESCE(chain, ''), external_id HAVING count(*) > 1`).all() as { ids: string }[];
+      console.error(`[receipts] The same outside number is on more than one receipt: ${rows.map((r) => `receipts ${r.ids}`).join('; ')}. Delete the extra one, then restart casa.`);
+    }
+  }
 
   /**
    * Bank transactions linked to more than one receipt. While there are any,
@@ -450,6 +476,7 @@ export class Receipts {
 
   /** A new receipt row with no lines yet (status draft until a draft or a failure is written). */
   create(n: NewReceipt): number {
+    if (n.external_id != null && !n.chain?.trim()) throw new ReceiptError(400, 'A receipt with an outside number needs its chain: the number is only unique within one.');
     const r = this.db.prepare(`INSERT INTO receipts (source, extractor, file, file_type, file_sha256, status, visibility, uploaded_by, uploaded_at,
         chain, external_id, document_id, order_id)
       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?)`).run(n.source, n.extractor, n.file, n.file_type, n.file_sha256, n.visibility, n.uploaded_by, isoNow(),
@@ -483,13 +510,15 @@ export class Receipts {
   /**
    * Write a draft (from an extractor or a person's edit): header, lines, the
    * self-check. Replaces all lines (one that names its stored id stays that
-   * line); refuses on a confirmed receipt.
+   * line); refuses on a confirmed receipt. The chain of a receipt with an
+   * outside number is half of its key, so it stays what it was.
    * Returns the check so the caller can show it.
    */
-  saveDraft(id: number, d: ReceiptDraft, opts: { extractor?: string; by?: string; finance?: boolean; keepFinanceFrom?: Receipt | null } = {}): CheckResult {
-    const cur = this.db.prepare('SELECT status FROM receipts WHERE id = ?').get(id) as { status: ReceiptStatus } | undefined;
+  saveDraft(id: number, draft: ReceiptDraft, opts: { extractor?: string; by?: string; finance?: boolean; keepFinanceFrom?: Receipt | null } = {}): CheckResult {
+    const cur = this.db.prepare('SELECT status, chain, external_id FROM receipts WHERE id = ?').get(id) as { status: ReceiptStatus; chain: string | null; external_id: string | null } | undefined;
     if (!cur) throw new ReceiptError(404, 'No such receipt.');
     if (cur.status === 'confirmed') throw new ReceiptError(409, 'This receipt is confirmed. Reopen it to edit.');
+    const d = cur.external_id == null ? draft : { ...draft, chain: cur.chain };
     const lines = this.cleanLines(d.lines);
     // A person without Money access edits lines but never sees or sets the
     // budget categories; theirs are carried over from the stored lines by line text.
@@ -632,19 +661,19 @@ export class Receipts {
     this.db.transaction(() => {
       const up = this.db.prepare('UPDATE receipt_lines SET tax_alloc_cents = ?, confirmed_by = ?, confirmed_at = ? WHERE id = ?');
       for (const l of r.lines) up.run(l.kind === 'discount' ? null : (tax.get(l.line_no) ?? 0), by, now, l.id);
-      this.db.prepare("UPDATE receipts SET status = 'confirmed', confirmed_by = ?, confirmed_at = ?, check_delta_cents = 0 WHERE id = ?").run(by, now, id);
+      this.db.prepare("UPDATE receipts SET status = 'confirmed', confirmed_by = ?, confirmed_at = ?, check_delta_cents = 0, error = NULL WHERE id = ?").run(by, now, id);
     })();
     const done = this.get(id)!;
     return { receipt: done, prices: this.recordPrices(done, by) };
   }
 
-  /** Back to draft for editing; its recorded prices are withdrawn until it is confirmed again. */
+  /** Back to draft for editing, its lines counting as read (no old reading error); its recorded prices are withdrawn until it is confirmed again. */
   reopen(id: number): Receipt {
     const r = this.get(id);
     if (!r) throw new ReceiptError(404, 'No such receipt.');
     if (r.status !== 'confirmed') throw new ReceiptError(409, 'Only a confirmed receipt can be reopened.');
     this.sink.forget(r.lines.map((l) => l.id));
-    this.db.prepare("UPDATE receipts SET status = 'draft', confirmed_by = NULL, confirmed_at = NULL WHERE id = ?").run(id);
+    this.db.prepare("UPDATE receipts SET status = 'draft', error = NULL, confirmed_by = NULL, confirmed_at = NULL WHERE id = ?").run(id);
     this.db.prepare('UPDATE receipt_lines SET confirmed_by = NULL, confirmed_at = NULL, tax_alloc_cents = NULL WHERE receipt_id = ?').run(id);
     return this.get(id)!;
   }

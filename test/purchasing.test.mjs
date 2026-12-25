@@ -3,7 +3,7 @@
 // documents, which prices may be compared, and the spending cap on reading.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
@@ -90,6 +90,64 @@ test('a bank transaction on two receipts: casa still starts, says so, changes no
   s.stop();
 });
 
+/* ------------------------------------------- the chain's own receipt number */
+
+const OLD_EXTERNAL = 'DROP INDEX receipts_external; CREATE UNIQUE INDEX receipts_external ON receipts(chain, external_id) WHERE external_id IS NOT NULL';
+const externalSql = (db) => db.prepare("SELECT sql FROM sqlite_master WHERE name = 'receipts_external'").get().sql;
+const imported = { source: 'csv', extractor: 'x', file: null, file_type: null, file_sha256: null, visibility: 'household', uploaded_by: 'devon' };
+
+test('an outside receipt number is unique also without a chain; the older index is replaced once', () => {
+  const dir = oldDb();
+  let s = start(dir);
+  s.db.exec(OLD_EXTERNAL);
+  s.stop();
+  for (let i = 0; i < 2; i++) { s = start(dir); assert.match(externalSql(s.db), /COALESCE/i); s.stop(); }
+  s = start(dir);
+  const put = s.db.prepare("INSERT INTO receipts (chain, external_id, source, extractor, uploaded_by, uploaded_at) VALUES (?, ?, 'csv', 'x', 'devon', '2026-12-20')");
+  put.run(null, 'A1');
+  assert.throws(() => put.run(null, 'A1'), /UNIQUE/);
+  assert.throws(() => put.run('', 'A1'), /UNIQUE/);
+  put.run('Aldi', 'A1');
+  put.run(null, null); put.run(null, null);
+  assert.equal(s.db.pragma('integrity_check')[0].integrity_check, 'ok');
+  s.stop();
+});
+
+test('receipts already sharing an outside number: casa starts, says so, changes nothing, and tightens the index once sorted out', () => {
+  const dir = oldDb();
+  let s = start(dir);
+  s.db.exec(OLD_EXTERNAL);
+  s.db.exec("UPDATE receipts SET chain = NULL, external_id = 'A1'");
+  s.stop();
+  const { v, said } = quiet(() => start(dir));
+  assert.match(said.join('\n'), /same outside number.*receipts 1 and 2/);
+  assert.doesNotMatch(externalSql(v.db), /COALESCE/i, 'the older index stays');
+  assert.deepEqual([1, 2].map((id) => v.receipts.get(id).external_id), ['A1', 'A1']);
+  v.db.exec('UPDATE receipts SET external_id = NULL WHERE id = 2');
+  v.stop();
+  s = start(dir);
+  assert.match(externalSql(s.db), /COALESCE/i);
+  s.stop();
+});
+
+test('an outside number needs a chain, and the chain then stays whatever is read or typed later', async () => {
+  const { receipts: r, call } = await api();
+  for (const chain of [undefined, null, ' ']) assert.throws(() => r.create({ ...imported, external_id: 'A1', chain }), (e) => e.status === 400 && /chain/.test(e.message));
+  const id = r.create({ ...imported, chain: 'Costco', external_id: 'A1' });
+  for (const chain of [null, 'Aldi']) {
+    r.saveDraft(id, draft({ chain }));
+    assert.equal(r.get(id).chain, 'Costco');
+    assert.equal(r.db.prepare('SELECT dedupe_key FROM receipts WHERE id = ?').get(id).dedupe_key, 'Costco|2026-12-10|100', 'the duplicate check uses the kept chain');
+  }
+  assert.throws(() => r.create({ ...imported, chain: 'Costco', external_id: 'A1' }), /UNIQUE/);
+  const no = await call('PUT', `/${id}`, { chain: 'Aldi' });
+  assert.equal(no.status, 409);
+  assert.match(no.body.error, /chain cannot be changed/);
+  assert.equal((await call('PUT', `/${id}`, { chain: 'Costco', merchant: 'Costco Madison' })).body.receipt.merchant, 'Costco Madison');
+  const own = add(r, draft());
+  assert.equal((await call('PUT', `/${own}`, { chain: 'Lidl' })).body.receipt.chain, 'Lidl', 'without an outside number it is free to change');
+});
+
 /* ---------------------------------------------------------------- refunds */
 
 test('refunds: always money back, in the check, the tax, the prices and the Money totals', () => {
@@ -166,7 +224,7 @@ async function api({ receipts = fresh(), ...deps } = {}) {
     llm: () => null, model: 'claude-haiku-5-5', sureTxns: null, ...deps,
   });
   await f.ready();
-  const call = async (method, url, body, who = 'devon', headers = {}) => { const r = await f.inject({ method, url: `/api/v1/receipts${url}`, payload: body, headers: { 'x-who': who, ...headers } }); return { status: r.statusCode, body: r.json() }; };
+  const call = async (method, url, body, who = 'devon', headers = {}) => { const r = await f.inject({ method, url: `/api/v1/receipts${url}`, payload: body, headers: { 'x-who': who, ...headers } }); return { status: r.statusCode, body: /json/.test(r.headers['content-type']) ? r.json() : r.body }; };
   return { receipts, audit, call };
 }
 
@@ -403,6 +461,65 @@ test('at a limit: no call, the refusal recorded, the receipt kept for review, a 
   r = await up();
   assert.deepEqual([r.status, r.body.receipt.id, r.body.receipt.error, r.body.receipt.lines.length], [201, kept.id, null, 1]);
   assert.equal((await up()).status, 409);
+});
+
+test('pasted text is kept like a photo: put off at a limit or after a failed call it can be read again', async () => {
+  const p = await paid();
+  p.spend.setCap('all', 'day', 0, 'devon');
+  const paste = (text = TEXT) => p.call('POST', '/text', { text });
+  let r = await paste();
+  assert.equal(r.status, 429);
+  const id = r.body.receipt_id;
+  const kept = p.receipts.get(id);
+  assert.deepEqual([kept.status, kept.source, kept.file_type], ['needs_review', 'text', 'text/plain; charset=utf-8']);
+  const file = await p.call('GET', `/${id}/file`);
+  assert.equal(file.status, 200);
+  assert.equal(String(file.body), TEXT);
+  assert.equal((await p.call('POST', `/${id}/retry`)).status, 429, 'still at the limit, not "no stored file"');
+  p.spend.setCap('all', 'day', 500_000, 'devon');
+  r = await p.call('POST', `/${id}/retry`);
+  assert.deepEqual([r.status, r.body.receipt?.lines.length, r.body.receipt?.error], [200, 1, null]);
+  // The same text again is the same receipt, as with a photo.
+  r = await paste();
+  assert.deepEqual([r.status, r.body.receipt_id], [409, id]);
+  assert.equal((await p.call('DELETE', `/${id}`)).status, 200);
+  assert.deepEqual(readdirSync(p.receipts.filesDir), []);
+
+  const q = await paid({ over: { throws: new Error('down') } });
+  const bad = await q.call('POST', '/text', { text: TEXT });
+  assert.equal(bad.status, 502);
+  assert.equal(q.receipts.get(bad.body.receipt_id).status, 'failed');
+  assert.equal((await q.call('POST', `/${bad.body.receipt_id}/retry`)).status, 502, 'it asks Claude again');
+  assert.equal(q.client.calls, 2);
+  assert.equal((await q.call('POST', '/text', { text: TEXT })).body.receipt_id, bad.body.receipt_id, 'pasting it again uses the same receipt');
+});
+
+test('stored pasted text has card and member numbers masked and every line intact', async () => {
+  const p = await paid();
+  p.spend.setCap('all', 'day', 0, 'devon');
+  const r = await p.call('POST', '/text', { text: 'Shop\nMember 111222333444\n********\n1234 MILK 5.99\nMember\n1234567 BREAD 3.00\nVISA 4111111111111111' });
+  const text = String((await p.call('GET', `/${r.body.receipt_id}/file`)).body);
+  assert.equal(text, 'Shop\nMember ****\n********\n1234 MILK 5.99\nMember\n1234567 BREAD 3.00\nVISA ****1111');
+});
+
+test('a limit message goes when the receipt is confirmed: reopened, the same file is not read over its lines', async () => {
+  const p = await paid();
+  const png = await sharp({ create: { width: 40, height: 40, channels: 3, background: '#fff' } }).png().toBuffer();
+  const up = () => p.call('POST', '', png, 'devon', { 'content-type': 'image/png' });
+  const { id } = (await up()).body.receipt;
+  p.spend.setCap('all', 'day', 0, 'devon');
+  const refuse = async () => { assert.equal((await p.call('POST', `/${id}/retry`)).status, 429); assert.match(p.receipts.get(id).error, /^Not read yet/); };
+  await refuse();
+  assert.equal((await p.call('POST', `/${id}/confirm`)).status, 200);
+  assert.equal(p.receipts.get(id).error, null);
+  // One confirmed before this was fixed still carries the message: reopening clears it.
+  p.db.prepare("UPDATE receipts SET error = 'Not read yet. x' WHERE id = ?").run(id);
+  assert.equal((await p.call('POST', `/${id}/reopen`)).body.receipt.error, null);
+  p.spend.setCap('all', 'day', 500_000, 'devon');
+  const calls = p.client.calls;
+  assert.equal((await up()).status, 409);
+  assert.equal(p.client.calls, calls);
+  assert.equal(p.receipts.get(id).lines.length, 1);
 });
 
 test('limits: a day and a month end by themselves, a one-off holds only its own work, one area can have its own', async () => {

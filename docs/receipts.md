@@ -53,15 +53,15 @@ Code:
     409, until the receipt adds up.
   - The check never rounds and never makes a fix-up line to cover a gap.
 - **Failures are visible.**
-  - A photo or PDF that could not be read is kept as **Could not read**,
+  - A photo, PDF or pasted text that could not be read is kept as **Could not read**,
     with casa's reason: no API key, not a receipt, model error, unreadable
     PDF and so on.
   - **Read it again** retries a failed read; **Type it in** turns it into a
     blank draft.
   - Sure being unreachable is an error with the reason, never "no matching
     transaction".
-- **Duplicates**: the same file twice gets a 409 naming the first receipt. An
-  earlier *failed* upload of the same file is read again instead.
+- **Duplicates**: the same file or pasted text twice gets a 409 naming the first
+  receipt. An earlier *failed* or put-off one is read again instead.
 - **Probable duplicates**: a draft with the same chain, day and total as
   another receipt (`dedupe_key`) shows as *needs review* with "Looks like
   receipt #N". casa never merges or deletes; a person deletes it or confirms
@@ -89,7 +89,8 @@ Code:
   `src/routes.ts`), including its step-up.
 - Only the last four digits of a card are ever stored; the reader is told to
   drop member numbers and full card numbers, and `scrubRaw` masks card numbers
-  and member numbers in raw lines down to the last four.
+  and member numbers in raw lines down to the last four. Pasted text is masked
+  the same way, row by row, before it is stored.
 
 ## Reading
 
@@ -147,8 +148,8 @@ At a limit:
 
 - Claude is not called, and the refusal is recorded (`refused_cap`, cost 0).
 - The receipt is kept with its file as `needs_review` and says "Not read yet"
-  with the reason. It can be read again (Read again, or the same file added
-  again) once there is room, or typed in.
+  with the reason. It can be read again (Read again, or the same file or
+  text added again) once there is room, or typed in.
 - Costco lines that the Costco reader did find are kept, with a warning.
 - A banner shows on Receipts, in Money and on the Kitchen list until the
   period ends or an admin raises the limit.
@@ -170,9 +171,12 @@ first design are added in place (`EXTRA_COLS`).
   - money: subtotal/tax/total cents, payment_last4, payment_method
   - status: `draft | needs_review | confirmed | failed`
   - the check: check_delta_cents, check_notes, warnings, error
-  - the original: file, file_type, file_sha256
+  - the original: file, file_type, file_sha256 (pasted text is a `.txt` file,
+    `text/plain`); empty for a receipt typed in, and for text pasted before
+    2026-12-24
   - visibility: `household | finance`
-  - keys: `external_id` (the chain's own number, unique per chain),
+  - keys: `external_id` (the chain's own number, unique per chain; needs a
+    chain, which then cannot be changed),
     `dedupe_key`, `document_id` and `order_id` (`src/purchases.ts`)
   - the bank link: sure_txn_* (id, date, amount, name, who linked it, when)
   - who and when: uploaded_by/at, confirmed_by/at
@@ -254,7 +258,7 @@ anything. `{txn_id: null}` unlinks.
 | Method | Path | |
 |---|---|---|
 | POST | `/?from=kitchen\|money` | raw photo/PDF body (≤ 20 MB) → 201 draft, or the failure with `receipt_id` |
-| POST | `/text` `{text, from}` | pasted receipt text |
+| POST | `/text` `{text, from}` | pasted receipt text (kept, so `/retry` works) |
 | POST | `/manual` `{from}` | an empty draft to type in |
 | POST | `/<id>/retry` | read the stored original again |
 | GET | `/` · `/<id>` · `/<id>/file` · `/prices` | list (`reader: claude\|parser-only`), one, the original, paid prices |
