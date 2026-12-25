@@ -731,7 +731,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       user: p.user, role: p.role, device: p.device, source: 'ui',
       method: 'GET /api/v1/finance/overview', target: 'finance', decision: 'allow',
     });
-    return moneyOverview();
+    try {
+      return await moneyOverview();
+    } catch (e) {
+      return reply.code(502).send({ error: `Money could not be read: ${(e as Error).message}` });
+    }
   });
 
   /**

@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
@@ -299,8 +299,7 @@ export function registerReceiptRoutes(app: FastifyInstance, deps: {
     const r = load(idOf(req.params.id), finance);
     if (!r) return notFound(reply);
     if (r.sure_txn_id && !finance) return reply.code(403).send({ error: 'This receipt is linked to a bank transaction in Money; only someone with Money access can delete it.' });
-    const gone = receipts.delete(r.id);
-    if (gone?.file) await unlink(join(receipts.filesDir, gone.file)).catch(() => {});
+    receipts.delete(r.id);
     log(p, 'DELETE /api/v1/receipts/:id', String(r.id), { merchant: r.merchant, total_cents: r.total_cents });
     return { ok: true };
   }));

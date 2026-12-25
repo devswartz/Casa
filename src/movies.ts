@@ -21,6 +21,7 @@
  *  3. NEVER TOUCH THE FILE'S CHOICES. Audio and subtitle indexes are passed
  *     to Jellyfin only when the person picked one. See media-profile.ts.
  */
+import { posix } from 'node:path';
 import { classify, iphoneProfile, IMAGE_SUBTITLES, type PlayMethod } from './media-profile.js';
 import { signedPath } from './sign.js';
 import {
@@ -756,10 +757,12 @@ export class Media {
 
   // ---- removing a YouTube download ----
 
-  /** One video file, inside a downloader folder, that Jellyfin lets this person delete. */
+  /** One video file, inside a downloader folder, that Jellyfin lets this person delete.
+   *  A path with `..` in it is not inside the folder it starts with. */
   private removable(i: JfItem): boolean {
-    return i.Type === 'Video' && i.CanDelete === true
-      && this.cfg.youtubeRoots.some((root) => i.Path?.startsWith(`${root}/`));
+    const path = i.Path ?? '';
+    return i.Type === 'Video' && i.CanDelete === true && path === posix.normalize(path)
+      && this.cfg.youtubeRoots.some((root) => path.startsWith(`${root}/`) && path.length > root.length + 1);
   }
 
   /**

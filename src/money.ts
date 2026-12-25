@@ -99,6 +99,25 @@ function splitName(name: string): { name: string; tail: string | null } {
 const slug = (name: string): string =>
   name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'other';
 
+/** The figures' own links. The page looks a link up in the categories first, so
+ *  a category called "Income" must not take the figure's. */
+const FIGURE_LINKS = ['income', 'all-spending', 'net-worth', 'assets', 'debts', 'liquid'];
+
+/** One link per category. Two names can slug alike ("食費" and "交通" both have
+ *  no ASCII at all), and sharing a link would show one's transactions under
+ *  the other's name. Numbered in name order, so a month always gives the same. */
+function categoryLinks(names: string[]): Map<string, string> {
+  const taken = new Set(FIGURE_LINKS);
+  const links = new Map<string, string>();
+  for (const name of [...names].sort()) {
+    let link = slug(name);
+    for (let n = 2; taken.has(link); n++) link = `${slug(name)}-${n}`;
+    taken.add(link);
+    links.set(name, link);
+  }
+  return links;
+}
+
 /**
  * What could be reached in a week without a penalty or a sale that is not
  * ordinary: cash, plus investments held in a taxable account.
@@ -303,12 +322,13 @@ export function monthView(
   }
   const cats = [...byCategory.entries()].sort((a, b) => b[1].cents - a[1].cents);
   const top = cats[0]?.[1].cents ?? 1;
+  const links = categoryLinks([...byCategory.keys()]);
 
   // Every category, biggest first — not a top-eight. The tail is small by
   // definition, and a list you can open is a list that should be complete.
   const categories: MonthView['categories'] = {};
   for (const [cat, g] of cats) {
-    categories[slug(cat)] = {
+    categories[links.get(cat)!] = {
       name: cat, label: span, total: money(g.cents), count: g.txns.length,
       rows: g.txns.map(txnRow),
     };
@@ -351,7 +371,7 @@ export function monthView(
           name: cat,
           value: money(g.cents),
           pct: (g.cents / top) * 100,
-          go: `money/${slug(cat)}`,
+          go: `money/${links.get(cat)!}`,
           sub: `${Math.round((g.cents / (spent || 1)) * 100)}% of spending · ${g.txns.length} txn${g.txns.length === 1 ? '' : 's'}`,
           // Whatever SimpleFIN did not label. Shown, because dropping it would
           // understate the month — but muted, because it is not a category.
@@ -408,7 +428,7 @@ export function monthError(key: string, e: unknown, today = new Date()): MonthEr
 export async function moneyOverview(today = new Date()): Promise<Money> {
   const key = monthKey(today);
   const [accRes, month, catRes] = await Promise.all([
-    sure.accounts() as Promise<{ accounts?: Account[] }>,
+    sure.accounts() as Promise<{ accounts?: Account[]; pagination?: { total_count?: number } }>,
     moneyMonth(key, today).catch((e) => monthError(key, e, today)),
     // Only needed for the picker, so a failure here costs the ability to
     // recategorise, not the page.
@@ -418,7 +438,11 @@ export async function moneyOverview(today = new Date()): Promise<Money> {
   const picker = (catRes.categories ?? [])
     .map((c) => ({ id: c.id, name: c.name }))
     .sort((a, b) => a.name.localeCompare(b.name));
-  const accounts = (accRes.accounts ?? []).filter((a) => a.status !== 'archived');
+  // Without every account there is no net worth to show, only a wrong one.
+  if (!Array.isArray(accRes.accounts)) throw new Error('Sure answered without a list of accounts');
+  const total = accRes.pagination?.total_count ?? 0;
+  if (total > accRes.accounts.length) throw new Error(`Sure sent only ${accRes.accounts.length} of its ${total} accounts`);
+  const accounts = accRes.accounts.filter((a) => a.status !== 'archived');
 
   const assets = accounts.filter((a) => a.classification === 'asset')
     .reduce((s, a) => s + a.balance_cents, 0);

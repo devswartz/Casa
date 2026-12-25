@@ -406,7 +406,7 @@ async function sendJson<T>(
 
 export const sure = {
   enabled: () => env.sureUrl !== '' && env.sureKey !== '',
-  accounts: () => getJson<unknown>(`${env.sureUrl}/api/v1/accounts`, sureHeaders()),
+  accounts: () => getJson<unknown>(`${env.sureUrl}/api/v1/accounts?per_page=100`, sureHeaders()),
   budgets: () => getJson<unknown>(`${env.sureUrl}/api/v1/budgets`, sureHeaders()),
   /**
    * `range` is Sure's own filter, both ends inclusive, as calendar dates. Sure

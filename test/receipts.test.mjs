@@ -505,6 +505,31 @@ test('routes: closed Kitchen surface is a 404 everywhere; delete removes the ori
   assert.equal((await call('POST', R, pdf, 'vida', pdfHeaders)).status, 201, 'after a delete the same file can come back');
 });
 
+test('routes: an original that cannot be deleted is an error, and the receipt stays so it can be tried again', async () => {
+  const { call, dir, audit } = await app();
+  const up = await call('POST', R, makePdf(ONLINE.trim().split('\n')), 'vida', pdfHeaders);
+  const id = up.body.receipt.id;
+  const db = new Database(join(dir, 'casa.db'), { readonly: true });
+  const { file } = db.prepare('SELECT file FROM receipts WHERE id = ?').get(id);
+  db.close();
+  const { existsSync, mkdirSync, rmdirSync, unlinkSync } = await import('node:fs');
+  const receipts = new Receipts({ dataDir: dir });
+  const path = join(receipts.filesDir, file);
+  assert.ok(existsSync(path), 'the original is where this test thinks it is');
+  // A directory in its place: unlink fails whoever runs the tests.
+  unlinkSync(path);
+  mkdirSync(path);
+  const no = await call('DELETE', `${R}/${id}`, undefined, 'vida');
+  assert.equal(no.status, 500);
+  assert.match(no.body.error, /original file could not be deleted.*(EISDIR|EPERM)/);
+  assert.equal((await call('GET', `${R}/${id}`, undefined, 'vida')).status, 200, 'still there');
+  assert.ok(!audit.some((e) => e.method.startsWith('DELETE') && e.decision === 'allow' && !e.reason), 'not logged as deleted');
+  // An original that is already gone is no obstacle.
+  rmdirSync(path);
+  assert.equal((await call('DELETE', `${R}/${id}`, undefined, 'vida')).status, 200);
+  assert.equal((await call('GET', `${R}/${id}`, undefined, 'vida')).status, 404);
+});
+
 test('draftFromBody: keeps untouched header fields; Vida cannot set the card or categories', () => {
   const cur = { chain: 'Costco', merchant: 'Costco', store_number: '1', location: 'X', purchased_at: '2026-12-01', subtotal_cents: 100, tax_cents: 0, total_cents: 100,
     currency: 'USD', payment_last4: '1234', payment_method: 'VISA', items_sold: 1, warnings: [], lines: [{ raw: 'A 1.00', kind: 'item', line_cents: 100, budget_category: 'Food' }] };

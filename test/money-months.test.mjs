@@ -212,7 +212,7 @@ test('the overview asks Sure for this month only, by date', async () => {
   });
   try {
     const d = await M.moneyOverview(TODAY);
-    const read = s.calls.find((c) => c.u.searchParams.get('per_page') === '100');
+    const read = s.calls.find((c) => c.u.pathname.endsWith('/transactions') && c.u.searchParams.get('per_page') === '100');
     assert.equal(read.u.searchParams.get('start_date'), '2026-12-01');
     assert.equal(read.u.searchParams.get('end_date'), '2026-12-31');
     assert.equal(d.month.current, true);
@@ -220,6 +220,54 @@ test('the overview asks Sure for this month only, by date', async () => {
     assert.deepEqual(d.stats.map((x) => x.label), ['Assets', 'Debts']);
     assert.deepEqual(d.picker, [{ id: 'c', name: 'Dining' }]);
   } finally { s.restore(); }
+});
+
+test('a Sure answer without accounts is an error, never a net worth of $0', async () => {
+  for (const answer of [{}, { accounts: null }, { error: 'x' }, []]) {
+    const s = fakeSure((u) => (u.pathname.endsWith('/accounts') ? answer
+      : u.pathname.endsWith('/categories') ? { categories: [] } : page([], 1, 100, 0)));
+    try { await assert.rejects(M.moneyOverview(TODAY), /without a list of accounts/, JSON.stringify(answer)); } finally { s.restore(); }
+  }
+});
+
+test('a Sure answer with only some of the accounts is an error, not a smaller net worth', async () => {
+  const one = { id: 'a', name: 'A', balance_cents: 100, classification: 'asset', account_type: 'depository', subtype: 'checking' };
+  const s = fakeSure((u) => (u.pathname.endsWith('/accounts') ? { accounts: [one], pagination: { total_count: 26 } }
+    : u.pathname.endsWith('/categories') ? { categories: [] } : page([], 1, 100, 0)));
+  try { await assert.rejects(M.moneyOverview(TODAY), /only 1 of its 26 accounts/); } finally { s.restore(); }
+});
+
+test('assets, debts and liquid add up, and archived accounts are left out', async () => {
+  const acc = (id, cents, classification, subtype, o = {}) => ({ id, name: `Acct ${id}`, balance_cents: cents, classification, account_type: 'depository', subtype, ...o });
+  const s = fakeSure((u) => {
+    if (u.pathname.endsWith('/accounts')) {
+      return { accounts: [acc('a', 100_050, 'asset', 'checking'), acc('b', 5_000_000, 'asset', '401k'), acc('c', 30_025, 'liability', 'credit_card'),
+        acc('old', 999_999, 'asset', 'checking', { status: 'archived' })] };
+    }
+    return u.pathname.endsWith('/categories') ? { categories: [] } : page([], 1, 100, 0);
+  });
+  try {
+    const d = await M.moneyOverview(TODAY);
+    assert.deepEqual([d.net, d.liquid, ...d.stats.map((x) => x.value)], ['$50,700', '$1,000.50', '$51,001', '$300.25']);
+    assert.ok(!JSON.stringify(d).includes('Acct old'));
+  } finally { s.restore(); }
+});
+
+test('every spending row opens its own list, whatever the category is called', () => {
+  const names = ['Dining & Restaurants', 'Dining Restaurants', 'Dining Restaurants 2', '食費', '交通', 'Income', 'All spending', 'Net worth', 'Assets', 'Debts', 'Liquid'];
+  const rows = names.map((cat, i) => txn('2026-11-10', -(100 + i), { cat }));
+  const m = M.monthView('2026-11', rows, { today: TODAY });
+  assert.equal(m.spend.rows.length, names.length);
+  for (const r of m.spend.rows) {
+    const c = m.categories[r.go.replace('money/', '')];
+    assert.deepEqual([c?.name, c?.total], [r.name, r.value], r.go);
+  }
+  // The page looks a link up in the categories first, so none may take a figure's name.
+  for (const taken of ['income', 'all-spending', 'net-worth', 'assets', 'debts', 'liquid']) assert.equal(m.categories[taken], undefined, taken);
+  // The same names give the same links whichever cost more that month.
+  const links = (v) => Object.fromEntries(v.spend.rows.map((r) => [r.name, r.go]));
+  const other = M.monthView('2026-11', names.map((cat, i) => txn('2026-11-10', -(900 - i), { cat })), { today: TODAY });
+  assert.deepEqual(links(other), links(m));
 });
 
 // ------------------------------------------------------------------ page ---

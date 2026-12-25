@@ -23,7 +23,7 @@
 import { ensurePurchaseTables } from './purchases.js';
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 export class ReceiptError extends Error {
@@ -649,14 +649,25 @@ export class Receipts {
     return this.get(id)!;
   }
 
-  /** Delete the row and its lines; returns the stored file name so the caller can remove it. */
-  delete(id: number): { file: string | null } | null {
+  /**
+   * Delete the original file (unless another receipt uses it), then the row
+   * and its lines. The file goes first: if it cannot be removed the receipt
+   * stays, so the failure is seen and the delete can be tried again.
+   */
+  delete(id: number): void {
     const r = this.get(id);
-    if (!r) return null;
+    if (!r) return;
+    const shared = r.file && this.db.prepare('SELECT 1 FROM receipts WHERE file = ? AND id <> ?').get(r.file, id);
+    if (r.file && !shared) {
+      try {
+        unlinkSync(join(this.filesDir, r.file));
+      } catch (e) {
+        const { code, message } = e as NodeJS.ErrnoException;
+        if (code !== 'ENOENT') throw new ReceiptError(500, `The receipt was not deleted: its original file could not be deleted (${code ?? message}).`);
+      }
+    }
     this.sink.forget(r.lines.map((l) => l.id));
     this.db.prepare('DELETE FROM receipts WHERE id = ?').run(id);
-    const still = r.file ? this.db.prepare('SELECT 1 FROM receipts WHERE file = ?').get(r.file) : null;
-    return { file: still ? null : r.file };
   }
 
   private recordPrices(r: Receipt, by: string): { written: number; skipped: string | null } {

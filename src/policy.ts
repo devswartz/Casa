@@ -95,6 +95,21 @@ export function canWrite(policy: Policy, role: string, entityId: string): Decisi
   return { allow: true, stepup: read.stepup };
 }
 
+/**
+ * The data for a service call on ONE entity, the one the policy was asked
+ * about. A target in the caller's data (another entity, or a whole room) would
+ * reach entities nobody checked, so it is refused rather than dropped: the
+ * caller asked for something that is not going to happen.
+ */
+export function serviceData(
+  entityId: string, data: Record<string, unknown> = {},
+): { data: Record<string, unknown>; refused?: undefined } | { refused: string } {
+  const own = data.entity_id === undefined || String(data.entity_id) === entityId;
+  const wider = ['area_id', 'device_id', 'floor_id', 'label_id'].some((k) => data[k] !== undefined);
+  if (!own || wider) return { refused: `This action may act on only one entity, ${entityId}; its data names another target.` };
+  return { data: { ...data, entity_id: entityId } };
+}
+
 /** May this role reach a non-entity surface (finance, metrics, audit…)? */
 export function canSurface(policy: Policy, role: string, surface: string): Decision {
   const rule = Object.prototype.hasOwnProperty.call(policy.surfaces, surface)

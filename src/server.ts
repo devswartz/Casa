@@ -9,7 +9,7 @@ import {
   FLOW, SESSION_TTL_SEC, SID, Sessions, clearCookie, readCookie, sameState, setCookie,
 } from './session.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
+import { canRead, canSurface, canWrite, domainOf, filterStates, serviceData } from './policy.js';
 import { registerRoutes, surfaceGate } from './routes.js';
 import { startTileKeeper } from './tiles.js';
 import { warmAllThumbs } from './archive.js';
@@ -892,15 +892,18 @@ app.post<{ Body: ActionBody }>('/api/v1/action', async (req, reply) => {
     });
   }
 
+  const call = serviceData(entityId, body.data ?? {});
+  if (call.refused !== undefined) {
+    audit.log({ ...base, decision: 'deny', reason: call.refused, ms: Date.now() - started });
+    return reply.code(400).send({ error: call.refused });
+  }
+
   const domain = domainOf(entityId);
   // A service may be given bare ("turn_on") or qualified ("light.turn_on").
   const service = body.service.includes('.') ? body.service.split('.')[1]! : body.service;
   let upstream: { status: number; body: unknown };
   try {
-    upstream = await ha.callService(domain, service, {
-      entity_id: entityId,
-      ...(body.data ?? {}),
-    });
+    upstream = await ha.callService(domain, service, call.data);
   } catch (err) {
     const detail = `Home Assistant did not answer: ${(err as Error).message}`;
     audit.log({ ...base, decision: 'allow', reason: detail, ms: Date.now() - started });

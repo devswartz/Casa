@@ -70,7 +70,9 @@ export type Detail = VacuumDetail | ClimateDetail;
 
 /* ------------------------------------------------------------- helpers -- */
 
+/** Home Assistant sends null for a reading it does not have; Number(null) is 0. */
 const num = (v: unknown): number | null => {
+  if (v == null || v === '') return null;
   const n = typeof v === 'number' ? v : Number(v);
   return Number.isFinite(n) ? n : null;
 };
@@ -309,7 +311,8 @@ export function climateDetail(ha: HaClient, s: HaState): ClimateDetail {
         : 'none';
 
   let headline: string;
-  if (s.state === 'off') headline = 'Off';
+  if (s.state === 'unavailable' || s.state === 'unknown') headline = 'Offline';
+  else if (s.state === 'off') headline = 'Off';
   else if (action === 'heating') headline = 'Heating';
   else if (action === 'cooling') headline = 'Cooling';
   else headline = 'Idle';

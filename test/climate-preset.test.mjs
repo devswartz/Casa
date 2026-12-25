@@ -35,6 +35,20 @@ const fakeHa = ({ preset = null, log = [], fixture = false } = {}) => {
 const row = (over = {}) => ({ name: 'myicomfort.api', level: 'ERROR', message: ['Thermostat cloud service not responding.'], timestamp: Date.now() / 1000, ...over });
 const away = { preset_mode: 'away' };
 
+test('the thermostat page: a range, a single target, off, and a thermostat that is offline', () => {
+  const of = (state, over = {}) => climateDetail(fakeHa(), { entity_id: ID, state, attributes: { ...attrs(), ...over } });
+  const range = of('heat_cool');
+  assert.deepEqual([range.target.kind, range.target.low, range.target.high, range.sub], ['range', 62, 85, 'Idle · holding 62–85°F']);
+  const single = of('heat', { temperature: 70, target_temp_low: null, target_temp_high: null, hvac_action: 'heating' });
+  assert.deepEqual([single.target.kind, single.target.value, single.sub], ['single', 70, 'Heating · set to 70°F']);
+  assert.equal(of('off', { target_temp_low: null, target_temp_high: null }).sub, 'Off');
+  // Home Assistant drops nearly every attribute when it loses the device.
+  for (const state of ['unavailable', 'unknown']) {
+    const d = climateDetail(fakeHa(), { entity_id: ID, state, attributes: { friendly_name: 'ComfortSync', supported_features: 27 } });
+    assert.deepEqual([d.headline, d.sub, d.target.kind, d.current], ['Offline', 'Offline', 'none', null], `${state} is not "Idle"`);
+  }
+});
+
 test('Away that arrives a moment later is a success, and the log is not read', async () => {
   const ha = fakeHa();
   setTimeout(() => ha.set('away'), 150);

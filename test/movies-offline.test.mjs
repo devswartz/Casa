@@ -112,7 +112,7 @@ test('one download per person and two in all; the same phone replaces its own; a
 // ------------------------------------------------------------------ routes ---
 
 const S = '/api/v1/s/movies/download';
-async function app({ source = film, runtimeSec = 7620, free = 40e9, userData = {}, reasons = 'ContainerBitrateExceedsLimit', missing = false } = {}) {
+async function app({ source = film, runtimeSec = 7620, free = 40e9, userData = {}, reasons = 'ContainerBitrateExceedsLimit', missing = false, broken = null } = {}) {
   const calls = [];
   const f = async (url, init = {}) => {
     const u = new URL(String(url));
@@ -120,6 +120,7 @@ async function app({ source = film, runtimeSec = 7620, free = 40e9, userData = {
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method, path: u.pathname, q: u.searchParams, body, headers: init.headers });
     const json = (x) => new Response(JSON.stringify(x), { status: 200 });
+    if (broken?.test(`${method} ${u.pathname}`)) return new Response('Jellyfin fell over', { status: 500 });
     if (u.pathname === '/System/Info/Storage') return json({ TranscodingTempFolder: { FreeSpace: free } });
     if (u.pathname.endsWith('/PlaybackInfo')) return json({ PlaySessionId: PLAY, MediaSources: [{ ...source, TranscodingUrl: `/videos/${ITEM}/master.m3u8?DeviceId=casa-devon&VideoBitrate=1&TranscodeReasons=${reasons}` }] });
     if (u.pathname === `/Items/${ITEM}`) {
@@ -197,6 +198,49 @@ test('a copy that Jellyfin would convert after all is refused, not passed off as
   const x = await app({ source: show, runtimeSec: 2520, reasons: 'VideoRangeTypeNotSupported' });
   const r = await x.post(`${S}/start`, { ticket: await x.ticket('devon'), phone: 'phone-0001' });
   assert.deepEqual([r.status, r.body.error], [422, 'unavailable']);
+});
+
+test('a start that fails on Jellyfin says so and gives the place back', async () => {
+  const cases = [
+    [{ broken: /System.Info.Storage/ }, /HTTP 500/],
+    [{ free: undefined, broken: null, noSpace: true }, /did not say how much disk space/],
+    [{ broken: /PlaybackInfo/ }, /HTTP 500/],
+  ];
+  for (const [opts, why] of cases) {
+    const x = await app(opts.noSpace ? { free: null } : opts);
+    const ticket = await x.ticket('devon');
+    const r = await x.post(`${S}/start`, { ticket, phone: 'phone-0001' });
+    assert.equal(r.status, 502, String(why));
+    assert.match(r.body.reason, why);
+    assert.equal(x.m.leases.size, 0, 'no place is held');
+    assert.ok(!x.audited.some((e) => e.method.endsWith('/start')), 'and none is logged as started');
+  }
+});
+
+test("the disk check counts what another person's running download may still write", async () => {
+  // One standard Heat needs about 5.2 GB plus the 5 GB floor: 12 GB is room for one, not two.
+  const x = await app({ free: 12e9 });
+  assert.equal((await x.post(`${S}/start`, { ticket: await x.ticket('devon'), phone: 'phone-0001' })).status, 200);
+  const second = await x.post(`${S}/start`, { ticket: await x.ticket('vida'), phone: 'phone-0002' });
+  assert.deepEqual([second.status, second.body.error], [507, 'no_space']);
+  assert.equal(x.m.leases.size, 1, "Devon's place is untouched");
+});
+
+test('ending a download that Jellyfin would not stop is an error, and its place stays taken', async () => {
+  const x = await app({ broken: /^DELETE / });
+  const ticket = await x.ticket('devon');
+  const s = await x.post(`${S}/start`, { ticket, phone: 'phone-0001' });
+  const e = await x.post(`${S}/end`, { ticket, download_id: s.body.download_id });
+  assert.equal(e.status, 502);
+  assert.equal(x.m.leases.size, 1, 'its files are still on the disk');
+});
+
+test('a ticket for a file that has since been replaced is refused, not swapped for another version', async () => {
+  const x = await app();
+  const ticket = mintTicket(SECRET, { user: 'devon', item: ITEM, source: 'old-file', quality: 'standard' });
+  const r = await x.post(`${S}/start`, { ticket, phone: 'phone-0001' });
+  assert.equal(r.status, 404);
+  assert.ok(!x.calls.some((c) => c.path.endsWith('/PlaybackInfo')));
 });
 
 // ---------------------------------------------------------------- progress ---

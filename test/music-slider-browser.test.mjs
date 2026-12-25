@@ -191,7 +191,9 @@ browserTest('All rooms slider: the rooms move with it, the master stays where it
 async function touchDrag(page, sel, from, to, steps = 12) {
   await page.evaluate((s) => document.querySelector(s).scrollIntoView({ block: 'center' }), sel);
   await page.waitForTimeout(100);
-  const r = await page.locator(sel).boundingBox();
+  // The page may redraw between finding the slider and measuring it; then there is no box yet.
+  let r = null;
+  for (let i = 0; !r && i < 20; i++) r = await page.locator(sel).boundingBox() ?? (await page.waitForTimeout(50), null);
   const x = (v) => r.x + 17 + (r.width - 34) * (v / 100);
   const y = r.y + r.height / 2;
   const cdp = await page.context().newCDPSession(page);

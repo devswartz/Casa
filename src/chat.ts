@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { join } from 'node:path';
 import { env } from './config.js';
 import type { Policy } from './policy.js';
-import { assistantNever, canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
+import { assistantNever, canRead, canSurface, canWrite, domainOf, filterStates, serviceData } from './policy.js';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import type { HaClient } from './ha.js';
@@ -293,11 +293,23 @@ export class Chat {
         }
         const d = canWrite(deps.policy, p.role, id);
         if (!d.allow) { log('deny', id, d.reason); return { error: 'not_found' }; }
+        // As on the action route: the policy allows by pattern, so an id that
+        // does not exist passes it and Home Assistant answers 200 to nothing.
+        if (!deps.ha.states.has(id)) { log('deny', id, 'no such entity'); return { error: 'not_found' }; }
         const svcRaw = String(input.service ?? '');
         const service = svcRaw.includes('.') ? svcRaw.split('.')[1]! : svcRaw;
         const data = (input.data as Record<string, unknown>) ?? {};
+        const call = serviceData(id, data);
+        if (call.refused !== undefined) { log('deny', id, call.refused); return { error: call.refused }; }
         const since = Date.now();
-        const res = await deps.ha.callService(domainOf(id), service, { entity_id: id, ...data });
+        let res: { status: number; body: unknown };
+        try {
+          res = await deps.ha.callService(domainOf(id), service, call.data);
+        } catch (err) {
+          const error = `Home Assistant did not answer: ${(err as Error).message}`;
+          log('allow', id, error);
+          return { ok: false, upstream_status: null, error };
+        }
         const detail = res.status >= 400
           ? upstreamDetail(res.status, res.body)
           : await presetFailure(deps.ha, id, service, data, since);
