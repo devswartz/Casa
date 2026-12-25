@@ -167,6 +167,20 @@ export function noteCompaction(n, post) {
   if (Number.isFinite(post)) n.ctx = post;
 }
 
+/** Claude Code refused a /compact because there is next to no conversation (in the status, or only in the result's text). */
+export const compactRefused = (m) => /not enough messages to compact/i.test(
+  m?.type === 'system' && m.subtype === 'status' ? m.compact_error ?? '' : m?.type === 'result' && m.local_command === 'compact' ? m.result ?? '' : '');
+
+/** Such a refusal is how a session whose base was never seen learns it: all of its context is base. */
+export function noteRefusal(n) {
+  if (n.ctxBase == null) n.ctxPost = 0;
+}
+
+/** Everything a node knows about ITS session's context and words; a new session taking over a team starts here. */
+export const newSessionContext = () => ({
+  ctx: null, ctxBase: null, ctxPost: 0, ctxNudged: null, compactions: 0, lastCompact: null, rotateNudged: null, lastText: null, lastTextAt: null, lastTool: null,
+});
+
 /** Tokens a compaction could still shrink, or null when nothing is known. */
 export function conversationOf(n) {
   if (n.ctxPost != null) return n.ctxPost;

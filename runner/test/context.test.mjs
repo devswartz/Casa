@@ -444,3 +444,73 @@ test('a refused compaction or an interrupt frees the slot; Devon\'s own typed /c
   assert.deepEqual(h.sdk.calls.prompts.map(textOf).filter((t) => /compact/.test(t)), ['/compact keep the plan']);
   s.close();
 });
+
+// --------------------------------------------- a new manager session starts at zero ---
+
+const NEXT = 'eeeeeeee-5555-4555-8555-555555555555';
+/** An old manager with 3 compactions, told to rotate and to compact an hour ago. */
+const wornOut = async (h) => {
+  await h.startManager();
+  const t = h.r.team;
+  const old = t.get(MGR);
+  Object.assign(old, { compactions: 3, lastCompact: { at: 1, trigger: 'auto', pre: 160_000, post: 20_000 }, ctx: 215_000, lastText: 'old words' });
+  t.nudgeContext(old);
+  assert.ok(old.rotateNudged && old.ctxNudged);
+  assert.equal(t.notices.get(MGR).length, 2);
+  return t;
+};
+const startsAtZero = (n) => {
+  assert.deepEqual([n.compactions ?? 0, n.lastCompact ?? null, n.ctxNudged ?? null, n.rotateNudged ?? null, n.lastText === 'old words'], [0, null, null, null, false]);
+};
+
+test('HAND OFF: the new manager does not inherit the old one\'s compactions, nor its "compact now" and "rotate" notices; Devon\'s setting changes still arrive', async () => {
+  const h = setup({ extra: { idleMinutes: 5 } });
+  const t = await wornOut(h);
+  t.notice(MGR, 'Devon turned ask before deploy OFF');
+  const res = await h.req('handoff_team', { sid: MGR, new_sid: NEXT, content: [{ type: 'text', text: 'carry on' }], team: { role: 'manager' } });
+  assert.equal(res.ok, true, res.error);
+  startsAtZero(t.get(NEXT));
+  assert.deepEqual(t.notices.get(NEXT), ['Devon turned ask before deploy OFF']);
+  await until(() => h.r.live(NEXT)?.status === 'idle', 4000, 'the new manager\'s first turn');
+  await pause(20);
+  assert.equal(t.notices.get(NEXT).some((x) => x.startsWith(ROTATE_MARK)), false, 'not told to rotate after its first turn');
+  h.r.live(NEXT).close();
+});
+
+test('ROTATE: the new manager starts at zero compactions and is not told to rotate again after its first turn', async () => {
+  const h = setup({ extra: { idleMinutes: 5 } });
+  const t = await wornOut(h);
+  t.rotate(t.get(MGR), 'Goal: ship r. Nothing is running. Next: merge and then deploy.');
+  const sid = t.get(MGR).next;
+  startsAtZero(t.get(sid));
+  t.turnEnded(t.get(MGR), { subtype: 'success' });
+  await until(() => h.r.live(sid)?.status === 'idle', 4000, 'the new manager\'s first turn');
+  await pause(20);
+  assert.equal(t.notices.get(sid), undefined);
+  h.r.live(sid).close();
+});
+
+test('UNKNOWN BASE: a refused /compact ("Not enough messages") shows the conversation is small, so it is not tried again after every idle spell', async () => {
+  const h = setup({ extra: { idleMinutes: 5 } });
+  await h.startManager();
+  const t = h.r.team;
+  const n = t.get(MGR);
+  const refused = (error) => t.observe(n, { type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: error });
+  Object.assign(n, { ctx: 120_000, ctxBase: null, ctxPost: null });   // from a state file written before the base was kept
+  assert.ok(t.idleCompactPlan(MGR) > 0);
+  refused('API Error: overloaded');
+  assert.ok(t.idleCompactPlan(MGR) > 0, 'any other failure says nothing about the size');
+  t.observe(n, { type: 'result', subtype: 'success', local_command: 'compact', result: 'Error: Not enough messages to compact.' });
+  assert.equal(t.idleCompactPlan(MGR), null, 'said in the result when the status carries no reason');
+  n.ctxPost = null;
+  refused('Not enough messages to compact.');
+  assert.equal(t.idleCompactPlan(MGR), null);
+  assert.equal(n.ctx, 120_000, 'the context itself did not change');
+  noteResponse(n, 121_000);
+  assert.deepEqual([n.ctxBase, t.idleCompactPlan(MGR)], [121_000, null]);
+  // A known base is never overwritten by a refusal.
+  Object.assign(n, { ctx: 215_000, ctxBase: 110_000, ctxPost: null });
+  refused('Not enough messages to compact.');
+  assert.equal(conversationOf(n), 105_000);
+  h.r.live(MGR).close();
+});

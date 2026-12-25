@@ -36,7 +36,7 @@ import { dirname, join } from 'node:path';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 import { FINISHED } from './hygiene.mjs';
 import { APPROVAL_CEILINGS, APPROVAL_HOURS, budgetMax, mergeLimits, workerCaps } from './projects.mjs';
-import { CONTEXT_DEFAULTS, NUDGE_MARK, ROTATE_MARK, conversationOf, idleCompactMs, kTok, noteCompaction, noteResponse, nudgeDecision, nudgeText, rotateDue } from './context.mjs';
+import { compactRefused, CONTEXT_DEFAULTS, conversationOf, idleCompactMs, kTok, newSessionContext, noteCompaction, noteRefusal, noteResponse, NUDGE_MARK, nudgeDecision, nudgeText, ROTATE_MARK, rotateDue } from './context.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
   listShape, getShape, deleteShape, shareShape, revokeShape,
@@ -880,6 +880,7 @@ export class Team {
       noteCompaction(n, c.post_tokens);
       this.save();
     }
+    if (compactRefused(m)) noteRefusal(n);
     if (m?.type === 'result') queueMicrotask(() => this.turnEnded(n, m));
   }
 
@@ -2212,7 +2213,7 @@ export class Team {
     const n = {
       ...old, sid, root: sid, state: 'working', detail: null, title: title ?? old.title, model: model ?? old.model,
       askDeploy: settings?.askDeploy ?? old.askDeploy, models: settings?.models ?? old.models,
-      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, ctxBase: null, ctxPost: 0,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ...newSessionContext(),
       started: this.now(), updated: this.now(), lastTs: this.now(), prev: old.sid,
     };
     delete n.next; delete n.handoff;
@@ -2221,7 +2222,8 @@ export class Team {
     for (const c of moved) c.parent = sid;
     for (const x of this.nodes.values()) if (x.root === old.root && x.sid !== old.sid) x.root = sid;
     this.inbox.set(sid, [...(this.inbox.get(sid) ?? []), ...this.drain(old.sid)]);
-    for (const t of this.notices.get(old.sid) ?? []) this.notice(sid, t);
+    // What was said about the OLD session's own size and age is not about this one.
+    for (const t of this.notices.get(old.sid) ?? []) if (!t.startsWith(NUDGE_MARK) && !t.startsWith(ROTATE_MARK)) this.notice(sid, t);
     this.notices.delete(old.sid);
     this.devonOwed.delete(old.sid);
     old.state = 'rotated';
@@ -2240,7 +2242,7 @@ export class Team {
     if (text.length < 40) throw new Error('rotate_self needs a complete handoff (goal, state of every worker, next steps)');
     if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams');
     const sid = randomUUID();
-    const n = { ...caller, sid, root: sid, state: 'working', detail: null, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, ctxBase: null, ctxPost: 0, started: this.now(), updated: this.now(), prev: caller.sid };
+    const n = { ...caller, sid, root: sid, state: 'working', detail: null, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ...newSessionContext(), started: this.now(), updated: this.now(), prev: caller.sid };
     this.nodes.set(sid, n);
     for (const c of this.children(caller.sid)) c.parent = sid;
     for (const x of this.nodes.values()) if (x.root === caller.root && x.sid !== caller.sid) x.root = sid;
