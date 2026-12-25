@@ -7,7 +7,7 @@
  * procedure prompt the way a session would (a <quiesce> line, a <handoff>
  * block, …), so every step runs for real on casa's side. Synthetic data only.
  */
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -82,12 +82,14 @@ async function fakeRunner(url, { id = 'ct105', secret = SECRET, account = 'perso
     let data = { ok: true };
     const a = f.args ?? {};
     const text = typeof a.content === 'string' ? a.content : (a.content ?? []).filter((x) => x.type === 'text').map((x) => x.text).join('\n');
-    if (onReq) { const r = onReq(f); if (r !== undefined) data = r; }
+    const own = onReq?.(f);
+    if (own !== undefined) data = own;
     else if (f.op === 'git_state') data = git ?? { repo: '/srv/proj', branch: 'main', head: 'abc', upstream: 'origin/main', remote: 'x', ahead: 0, dirty: [] };
     else if (f.op === 'handoff_save') data = { path: `/home/test/handoffs/${a.name}.md` };
     else if (f.op === 'transcript_digest') data = { text: 'USER: GOAL: synthetic widget\nASSISTANT: done the schema', omitted: 0, lines: 2, messages: 2 };
     else if (f.op === 'handoff_team') data = { new_sid: a.new_sid, workers: [] };
-    if (f.op === 'send' || f.op === 'start' || f.op === 'handoff_team') answer(a.new_sid ?? a.sid, text);
+    // A refused request starts no turn, so nothing answers it.
+    if (!(data instanceof Error) && (f.op === 'send' || f.op === 'start' || f.op === 'handoff_team')) answer(a.new_sid ?? a.sid, text);
     ws.send(JSON.stringify({ type: 'reply', rid: f.rid, ...(data instanceof Error ? { ok: false, error: data.message } : { ok: true, data }) }));
   });
   await new Promise((r) => ws.on('open', r));
@@ -95,6 +97,10 @@ async function fakeRunner(url, { id = 'ct105', secret = SECRET, account = 'perso
   await until(() => got.some((f) => f.type === 'welcome'));
   return { ws, got, send, ev, reqs: (op) => got.filter((f) => f.type === 'req' && (!op || f.op === op)), acked: (fid) => until(() => got.some((f) => f.type === 'ack' && f.ids.includes(fid))) };
 }
+
+// A test that fails before its h.close() must not leave sockets that keep the file running.
+const closers = [];
+after(() => { for (const c of closers) c(); });
 
 async function setup(o = {}) {
   const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-handoff-')));
@@ -105,6 +111,7 @@ async function setup(o = {}) {
   wss.on('connection', (ws, req) => { const a = authenticateRunner(req.headers.authorization, entries); if (a.ok) hub.attachRunner(ws, a.entry, '127.0.0.1'); else ws.close(); });
   await new Promise((r) => wss.on('listening', r));
   const url = `ws://127.0.0.1:${wss.address().port}`;
+  closers.push(() => { for (const c of wss.clients) c.terminate(); wss.close(); });
   const r = await fakeRunner(url, o.runner ?? {});
   const app = Fastify();
   app.addHook('preHandler', async (req) => { req.principal = { user: 'devon', role: 'admin', device: 'test' }; });
@@ -423,24 +430,19 @@ test('a manager hand off keeps its team: casa re-parents the workers, the runner
 
 test('a manager hand off whose team move fails puts every row back and says so', async () => {
   const h = await setup({ runner: { onReq: (f) => (f.op === 'handoff_team' ? new Error('the manager is running; it must be quiet') : undefined) } });
-  // onReq replaces the default answers, so drive the prompts by hand.
   const mgr = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'lead', owner: 'devon', manager: true });
+  // The first message's own turn must be over, or it would end the quiesce step.
+  await until(() => h.store.events(mgr.id).some((x) => x.e.k === 'turn'));
   await h.r.acked(h.r.send({ type: 'spawn', sid: W1, parent: mgr.id, root: mgr.id, depth: 1, role: 'worker', project: 'proj', cwd: '/wt', title: 't', task: 'x', scope: ['src'], ts: Date.now() }));
   h.r.ev(mgr.id, { k: 'status', status: 'idle' });
   await until(() => h.store.get(mgr.id).status === 'idle');
-  const answers = ['<quiesce>READY: ok</quiesce>', `<handoff>${GOOD}</handoff>`, `<handoff>${GOOD}</handoff><changes>none</changes>`];
+  // The fake runner answers the three prompts itself, one turn per prompt. Never
+  // add turns by hand here: a second one ends whichever step is waiting by then.
   const res = await h.hub.handoff.begin({ kind: 'casa', id: mgr.id }, { runner: 'ct105', project: 'proj' }, { by: 'devon' });
-  for (const a of answers) {
-    const n = h.r.reqs('send').length;
-    await until(() => h.r.reqs('send').length >= n, 4000);
-    await new Promise((r) => setTimeout(r, 20));
-    h.r.ev(mgr.id, { k: 'text', text: a });
-    h.r.ev(mgr.id, { k: 'turn', subtype: 'success', usage: {} });
-    await until(() => h.r.reqs('send').length > n || h.r.reqs('handoff_team').length > 0, 4000);
-  }
   await h.settle();
   const c = h.card(mgr.id);
   assert.equal(c.state, 'failed');
+  assert.equal(h.r.reqs('handoff_team').length, 1, 'the move was asked for once, and refused');
   assert.match(c.why, /the new session did not start: the manager is running/);
   assert.equal(c.steps[4].state, 'skip', 'the archive was undone');
   assert.deepEqual([h.store.get(W1).parent_id, h.store.get(W1).root_id], [mgr.id, mgr.id]);
