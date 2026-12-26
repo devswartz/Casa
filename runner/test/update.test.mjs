@@ -438,19 +438,24 @@ test('MID-TURN: without force, any open session (mid-turn or idle) is refused as
   for (const s of r.sessions.values()) s.close();
 });
 
-test('HELD: while updating, a manager start (a team wake from a timer) is held on disk, not thrown; delivered when the update ends; a worker start refuses', async () => {
+test('HELD: while updating, a manager start (a team wake from a timer) is held on disk, not thrown; delivered when the update ends; a worker start is held by its team', async () => {
   const fr = fakeRun();
   const { r } = await makeRunner(fr);
   const M = '99999999-9999-4999-8999-999999999999';
+  const heldBelow = [];
+  let released = 0;
   const node = { sid: M, cwd: proj, role: 'manager', parent: null, title: 'Mgr', state: 'idle' };
-  r.team = { get: (sid) => (sid === M ? node : null), extrasFor: () => null, sessionEnded: () => {}, replied: () => {}, isWorker: () => false };
+  r.team = { get: (sid) => (sid === M ? node : null), extrasFor: () => null, sessionEnded: () => {}, replied: () => {}, isWorker: () => false, hold: (...a) => heldBelow.push(a), deliverHeld: () => { released += 1; } };
   r.heldPath = join(mkdtempSync(join(tmpdir(), 'casa-held-')), 'team-state-held.json');
   r.updating = 'u1';
   assert.equal(r.launch(node, [{ type: 'text', text: '[team] worker done' }], true), null);
   assert.ok(!r.live(M));
   assert.equal(r.readHeld().length, 1, 'on disk, so a restart delivers it');
-  assert.throws(() => r.launch({ sid: SID2, cwd: proj, role: 'worker', parent: M }, 'x', false), /^Error: runner_updating: /);
+  const w = { sid: SID2, cwd: proj, role: 'worker', parent: M };
+  assert.equal(r.launch(w, 'x', false), null);
+  assert.deepEqual(heldBelow, [[w, 'x', false]]);
   r.endUpdate();
+  assert.equal(released, 1, 'the team starts what it held');
   await until(() => r.live(M));
   assert.equal(r.readHeld().length, 0);
   assert.equal(r.deliverHeld(), 0, 'delivered once');
@@ -1096,4 +1101,135 @@ test('pause deadline with a team: a worker mid-tool is stopped at a safe point, 
   await until(() => sdk2.calls.prompts.some((p) => p.session_id === M && /^\[team\] Updates from your workers:\n- bbbbbbbb \(build it\) runner updated; resumed \(paused for runner update\)/.test(p.message.content[0].text)));
   for (const x of r2.sessions.values()) x.close('closed');
   r.team.stopAll(); r2.team.stopAll();
+});
+
+// ---------------------------------------- woken while the runner updates ---
+/** M (top manager) > S (sub-manager) > W (worker), none with an open session, and a runner over them whose npm step waits for `gate.open()`. */
+async function teamOf3({ fail = null, script } = {}) {
+  const { makeRepo } = await import('./git-repo.mjs');
+  const { base, repo } = makeRepo();
+  const ids = { M: 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa', S: 'bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb', W: 'cccccccc-1111-4111-8111-cccccccccccc' };
+  const statePath = join(base, 'team-state.json');
+  const node = (sid, parent, depth, role, title, state) => ({ sid, parent, root: ids.M, depth, role, title, project: 'p', scope: [''], cwd: repo, repo: { top: repo }, state,
+    budget: { minutes: 90, units: 4_000_000 }, usage: { units: 0 }, started: Date.now(), account: 'personal' });
+  writeFileSync(statePath, JSON.stringify({ v: 2, nodes: [
+    node(ids.M, null, 0, 'manager', 'top', 'idle'), node(ids.S, ids.M, 1, 'manager', 'sub', 'done'), node(ids.W, ids.S, 2, 'worker', 'build it', 'done'),
+  ] }));
+  const cfg = parseConfig(JSON.stringify({
+    runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://x.invalid/', secretFile: '/dev/null', tokenFile: '/dev/null',
+    configDir: join(base, 'cfg'), projects: [{ name: 'p', path: repo }], worktreeRoot: join(base, 'worktrees'), teamStateFile: statePath,
+  }));
+  const fr = fakeRun({ fail });
+  const inner = fr.run;
+  const gate = { reached: false, open: null };
+  const opened = new Promise((res) => { gate.open = res; });
+  fr.run = async (cmd, args, o) => { if (cmd === 'npm') { gate.reached = true; await opened; } return inner(cmd, args, o); };
+  const one = await makeRunner(fr, { sdk: fakeSdk({ script }), config: cfg, wakeDebounceMs: 1 });
+  const next = () => {
+    const sdk = fakeSdk();
+    const r = new Runner({ config: cfg, sdk, z: fakeZ, link: fakeLink(), readToken: () => TOKEN, log: () => {}, parentEnv: { PATH: process.env.PATH, HOME: tmpdir() }, wakeDebounceMs: 1 });
+    return { r, sdk };
+  };
+  const startUpdate = async () => {
+    assert.equal((await one.req('self_update', {})).ok, true);
+    await until(() => gate.reached);
+    assert.ok(one.r.updating);
+  };
+  return { ...one, ...ids, statePath, gate, startUpdate, next, disk: () => JSON.parse(readFileSync(statePath, 'utf8')) };
+}
+const told = (sdk, sid) => sdk.calls.prompts.filter((p) => p.session_id === sid).map((p) => p.message.content.map((b) => b.text).join('\n'));
+const pause = (ms) => new Promise((res) => setTimeout(res, ms));
+const closeAll = (...rs) => { for (const r of rs) { for (const s of r.sessions.values()) s.close('closed'); r.team.stopAll(); } };
+
+test('WOKEN MID-UPDATE (homepc 2026-12-26): a worker\'s report wakes its SUB-manager while the update runs: no crash, the news is on disk, and the next process delivers it once', async () => {
+  const t = await teamOf3();
+  await t.startUpdate();
+  // An uncaught throw in the wake timer fails this test, as it ended the runner.
+  t.r.team.tell(t.r.team.get(t.W), { kind: 'report', text: 'reported done: built' });
+  t.r.team.tell(t.r.team.get(t.S), { kind: 'report', text: 'reported done: sub finished' });
+  assert.equal(t.disk().inbox[t.S].length, 1, 'on disk at once: an exit follows');
+  await pause(40);
+  assert.equal(t.sdk.calls.queries.length, 0, 'no session started');
+  t.gate.open();
+  await until(() => t.exits.length);
+  assert.equal(t.disk().inbox[t.S].length, 1);
+  assert.equal(t.disk().inbox[t.M].length, 1);
+
+  const n = t.next();
+  await n.r.resumeLostWorkers();
+  await until(() => told(n.sdk, t.S).length && told(n.sdk, t.M).length);
+  assert.match(told(n.sdk, t.S)[0], /^\[team\] Updates from your workers:\n- cccccccc \(build it\) reported done: built/);
+  assert.match(told(n.sdk, t.M)[0], /- bbbbbbbb \(sub\) reported done: sub finished/);
+  await n.r.resumeLostWorkers();
+  await pause(40);
+  assert.equal(told(n.sdk, t.S).filter((x) => /reported done: built/.test(x)).length, 1, 'once');
+  await until(() => !t.disk().inbox[t.S]);
+  closeAll(t.r, n.r);
+});
+
+test('MESSAGED OR STARTED MID-UPDATE: a message to a closed worker and a worker\'s first start are held on their nodes, said so to the caller, and delivered by the next process', async () => {
+  const t = await teamOf3();
+  await t.startUpdate();
+  t.r.team.setState(t.r.team.get(t.S), 'working'); // its manager, at work
+  const w = t.r.team.get(t.W);
+  const res = await t.r.team.messageWorker(w, { text: 'also fix the docs' });
+  assert.equal(res.delivered, false);
+  assert.match(res.held, /do not send it again/);
+  assert.equal((await t.r.team.messageWorker(w, { text: 'and the tests' })).delivered, false);
+  // A second worker whose very first start falls into the update.
+  const N = 'dddddddd-1111-4111-8111-dddddddddddd';
+  const fresh = { ...structuredClone(w), sid: N, title: 'new one', state: 'working', held: undefined, resumeTry: undefined };
+  t.r.team.nodes.set(N, fresh);
+  assert.equal(t.r.launch(fresh, [{ type: 'text', text: 'your brief' }], false, 'personal'), null);
+  assert.equal(t.disk().nodes.find((x) => x.sid === N).held.length, 1);
+  t.gate.open();
+  await until(() => t.exits.length);
+
+  const n = t.next();
+  const out = await n.r.resumeLostWorkers();
+  assert.deepEqual(out.map((x) => [x.sid, x.resumed]).sort(), [[t.S, true], [t.W, true], [N, true]].sort());
+  await until(() => told(n.sdk, t.W).length && told(n.sdk, N).length);
+  const got = told(n.sdk, t.W)[0];
+  assert.match(got, /also fix the docs[\s\S]*and the tests[\s\S]*\[runner update\]/);
+  assert.equal(told(n.sdk, N)[0], 'your brief', 'its brief alone, as a first start');
+  assert.ok(!told(n.sdk, N).some((x) => /\[runner update\]/.test(x)));
+  assert.ok(n.sdk.calls.queries.some((q) => q.options.resume === t.W));
+  assert.ok(n.sdk.calls.queries.some((q) => q.options.sessionId === N && !q.options.resume), 'started, not resumed');
+  assert.ok(![...n.r.team.nodes.values()].some((x) => x.held));
+  await until(() => told(n.sdk, t.S).some((x) => /new one\) the runner restarted before it could start/.test(x)));
+  closeAll(t.r, n.r);
+});
+
+test('WOKEN MID-UPDATE, and the update fails: nothing restarts, so this process delivers all of it', async () => {
+  const t = await teamOf3({ fail: 'npm' });
+  await t.startUpdate();
+  t.r.team.tell(t.r.team.get(t.W), { kind: 'report', text: 'reported done: built' });
+  const w2 = t.r.team.get(t.W);
+  await t.r.team.messageWorker(w2, { text: 'one more thing' });
+  await pause(20);
+  assert.equal(t.sdk.calls.queries.length, 0);
+  t.gate.open();
+  await until(() => told(t.sdk, t.S).length && told(t.sdk, t.W).length);
+  assert.match(told(t.sdk, t.S)[0], /reported done: built/);
+  assert.match(told(t.sdk, t.W)[0], /one more thing/);
+  assert.equal(t.exits.length, 0);
+  assert.equal(t.r.updating, null);
+  closeAll(t.r);
+});
+
+test('A WAKE THAT CANNOT START ITS SESSION never throws out of its timer: the news is kept, said once, and delivered when a start works', async () => {
+  const t = await teamOf3();
+  const { team } = t.r;
+  const launch = team.o.launch;
+  let tries = 0;
+  team.o.wakeRetryMs = 5;
+  team.o.launch = (...a) => { tries += 1; if (tries < 4) throw new Error('no account has room'); return launch(...a); };
+  team.notice(t.S, 'a notice.');
+  team.tell(team.get(t.W), { kind: 'report', text: 'reported done: built' });
+  await until(() => told(t.sdk, t.S).length);
+  assert.equal(tries, 4);
+  assert.equal(told(t.sdk, t.S).length, 1);
+  assert.match(told(t.sdk, t.S)[0], /reported done: built\n\[team\] a notice\./);
+  assert.equal(t.link.durable.filter((f) => f.sid === t.S && f.e?.k === 'note' && /could not be delivered/.test(f.e.text)).length, 1);
+  closeAll(t.r);
 });

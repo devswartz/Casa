@@ -633,6 +633,7 @@ export class Runner {
       cleanupRoot: () => join(this.worktreeRoot, CLEANUP_DIR),
       // A pause (op pause) holds a worker's turn end: never nudged, failed or finished; resumed after the update.
       updateHold: () => !!(this.pauseState || this.pauseRun),
+      updating: () => !!this.updating,
       statePath: this.c.teamStateFile ?? null,
       machine: this.c.machine,
       runner: this.c.runner,
@@ -677,11 +678,10 @@ export class Runner {
   launch(node, content, resume, fixed) {
     const prev = this.reusable(node.sid);
     if (prev) { prev.push(content); return prev; }
-    // Updating: a WORKER refuses (its caller is a manager's tool, which reports
-    // runner_updating). A MANAGER's start comes from a timer or a turn end
-    // (wake, rotation), where a throw would crash this process and lose the
-    // message; it is held instead and delivered after the restart.
-    if (this.updating && !node.parent) return this.hold(node, content, resume);
+    // Updating: no session may start, at any level of a team. The start is
+    // held (null) and delivered after the restart, or when the update ends
+    // without one.
+    if (this.updating) return this.hold(node, content, resume);
     const mode = node.role === 'manager' ? MANAGER_MODE : node.parent ? 'bypassPermissions' : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
     const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume, account: node.account ?? undefined, fixed });
     s.push(content);
@@ -987,7 +987,7 @@ export class Runner {
         }
         else this.reap({ pid, self: true }).then(() => { if (this.workerPids.get(sid) === pid) this.workerPids.delete(sid); }).catch(() => {});
       }
-    });
+    }).catch((e) => this.log(`session ${String(sid).slice(0, 8)}: its end was not handled: ${e?.stack ?? e}`));
     return s;
   }
 
@@ -2221,21 +2221,31 @@ export class Runner {
     this.pauseRun = null;
     if (run) this.pauseRelease(run, `[runner update] ${why ?? 'The runner update ended without a restart'}. You were paused for it: carry on with your task where you left off.`, { closedManagers: true });
     this.deliverHeld();
+    this.team?.deliverHeld();
   }
 
-  /** A manager's start while updating: on disk (synchronously, an exit follows), and said on its stream. */
+  /** A team node's start while updating: on disk (synchronously, an exit follows), and said on its stream. A worker's or sub-manager's is kept on its node (Team.hold). */
   hold(node, content, resume) {
+    if (node.parent) this.team.hold(node, content, resume);
+    else this.holdTop(node, content, resume);
+    this.log(`update: held a start for ${node.role ?? 'session'} ${node.sid.slice(0, 8)} until the runner is back`);
+    this.emitFor(node.sid)({ k: 'note', level: 'warn', text: 'This runner is updating; this message is held and delivered when it is back.' });
+    return null;
+  }
+
+  holdTop(node, content, resume) {
     const held = this.readHeld();
     held.push({ sid: node.sid, content, resume: !!resume, at: Date.now() });
+    this.writeHeld(held);
+  }
+
+  writeHeld(held) {
     if (this.heldPath) {
       try {
         writeFileSync(`${this.heldPath}.tmp`, JSON.stringify(held), { mode: 0o600 });
         renameSync(`${this.heldPath}.tmp`, this.heldPath);
       } catch (e) { this.log(`held delivery NOT saved: ${e.message}`); }
     } else this.memHeld = held;
-    this.log(`update: held a start for manager ${node.sid.slice(0, 8)} until the runner is back`);
-    this.emitFor(node.sid)({ k: 'note', level: 'warn', text: 'This runner is updating; this message is held and delivered when it is back.' });
-    return null;
   }
 
   readHeld() {
@@ -2255,7 +2265,8 @@ export class Runner {
     const queued = Object.fromEntries(paused.entries.map((e) => [e.sid, Array.isArray(e.queued) ? e.queued : []]));
     let r = [];
     if (this.team) {
-      r = await this.team.resumeLost({ check: (n) => this.restartCheck(n), extra: (n) => queued[n.sid] ?? [] });
+      // Then whatever else the update held, and news no manager had read: after the sweep, so each manager gets one message.
+      try { r = await this.team.resumeLost({ check: (n) => this.restartCheck(n), extra: (n) => queued[n.sid] ?? [] }); } finally { if (!this.updating) this.team.deliverHeld(); }
       if (r.length) this.log(`after the restart: ${r.filter((x) => x.resumed).length} worker(s) resumed, ${r.filter((x) => !x.resumed).length} left lost`);
     }
     this.pausedResumed = await this.resumePaused(paused);
@@ -2286,9 +2297,10 @@ export class Runner {
   }
 
   /**
-   * Starts what hold() kept: at start-up (main.mjs, after the preflight) and
-   * when an update ends without a restart. A manager since retired or gone
-   * is skipped; a failure is logged, not retried.
+   * Starts what hold() kept for top managers: at start-up (main.mjs, after
+   * the preflight) and when an update ends without a restart. A manager since
+   * retired or gone is skipped; one that cannot start stays held for the next
+   * time, and its stream says so. Workers and sub-managers: Team.deliverHeld.
    */
   deliverHeld() {
     if (this.updating || this.fault || !this.team) return 0;
@@ -2296,11 +2308,17 @@ export class Runner {
     if (!held.length) return 0;
     if (this.heldPath) { try { rmSync(this.heldPath, { force: true }); } catch { /* delivered once either way */ } } else this.memHeld = [];
     let n = 0;
+    const failed = [];
     for (const h of held) {
       const node = this.team.get(h.sid);
       if (!node || node.parent || node.retired || ['stopped', 'rotated'].includes(node.state)) continue;
-      try { this.launch(node, h.content, h.resume); n += 1; } catch (e) { this.log(`held delivery to ${String(h.sid).slice(0, 8)} failed: ${e.message}`); }
+      try { this.launch(node, h.content, h.resume); n += 1; } catch (e) {
+        failed.push(h);
+        this.log(`held delivery to ${String(h.sid).slice(0, 8)} failed: ${e.message}`);
+        this.emitFor(h.sid)({ k: 'note', level: 'warn', text: `A message held during the runner update could not be delivered (${e.message}); it is kept for the next runner start.` });
+      }
     }
+    if (failed.length) this.writeHeld(failed);
     if (n) this.log(`delivered ${n} held manager start${n === 1 ? '' : 's'}`);
     return n;
   }

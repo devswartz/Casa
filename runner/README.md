@@ -828,6 +828,17 @@ drain instead (the reply says `fallback: "drain"`).
   team state) and resumed once by the next process (`resumePaused`), told why,
   with the same checks as an auto-resume. Managers that simply went idle are
   closed and resume on their next message, as with any update.
+- **Woken while the update runs** (any update, from its start to the exit).
+  No session starts, and nothing is lost or thrown. News for a manager at any
+  level waits in its inbox, which is part of `team-state.json` (`inbox`,
+  `notices`). A start of a worker or sub-manager (`start_worker`,
+  `message_worker` to a closed one, a rotation) is kept on its node (`held`)
+  and the caller is told so; a top manager's is kept in
+  `team-state-held.json`. The next process delivers all of it once, after the
+  lost-worker sweep; an update that ends without a restart delivers it at
+  once. A worker held before its first start is started with its brief, not
+  resumed. A wake that cannot start its session for another reason keeps the
+  news, says so once on the manager's stream and tries again every minute.
 - **No restart after all** (cancelled, the update refused at the idle moment,
   already up to date, failed and rolled back): whoever was told, held or
   stopped is told to carry on ("[runner update] The runner update was

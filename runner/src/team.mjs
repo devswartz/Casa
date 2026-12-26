@@ -96,6 +96,11 @@ export function replyFirst(text, waitedMs = 0) {
   return `You haven't replied to Devon yet and he's been waiting ${s}s. His message (the one you just read): ${q}. Write him a one-line reply now, then continue.`;
 }
 
+const blocks = (content) => (typeof content === 'string' ? [{ type: 'text', text: content }] : content ?? []);
+
+/** Its first start was held by an update (Team.hold): it has no conversation yet. */
+const neverStarted = (n) => !!n.held?.some((h) => !h.resume);
+
 /** The text blocks of a start/send `content` (a string, or content blocks). */
 export function textOfContent(content) {
   if (typeof content === 'string') return content;
@@ -336,6 +341,8 @@ export const HYGIENE_WAIT_MS = 120_000;
 export const WAKE_DEBOUNCE_MS = 1500;
 /** A worker's update_manager wakes its manager at most this often; updates in between coalesce (the latest wins). */
 export const UPDATE_GAP_MS = 60_000;
+/** A manager whose session could not start is woken again after this long; its news waits in the inbox. */
+export const WAKE_RETRY_MS = 60_000;
 
 // ------------------------------------------------------------- scopes ---
 
@@ -539,6 +546,7 @@ export class Team {
    * @param {(project:string) => object|null} [o.projectLimits]   per-project overrides of the limits, by the top manager's project name (config, then live; read at every start_worker)
    * @param {() => string|null} [o.draining]   the refusal while the runner drains (op drain), else null
    * @param {() => boolean} [o.updateHold]   true while the runner pauses for an update (op pause): a worker's turn end is held, never nudged, failed or finished
+   * @param {() => boolean} [o.updating]   true from the moment an update starts until this process exits or the update ends without a restart: news waits in the inbox (persisted), and the runner's launch keeps a start on its node (hold)
    * @param {string|null} [o.statePath]
    * @param {string} o.machine
    * @param {() => number} [o.now]
@@ -571,6 +579,7 @@ export class Team {
     this.nudged = new Set();
     this.xpWait = new Map();      // project_msg frame id -> resolve (casa's project_msg_result)
     this.rwWait = new Map();      // remote_worker(_op) frame id -> { kind, caller, a, machine, resolve } (casa's remote_worker_result)
+    this.wakeFailed = new Set();  // manager sids whose last wake could not start their session (said once)
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
     // Context control (src/context.mjs): the manager nudge's thresholds.
@@ -634,14 +643,32 @@ export class Team {
       delete n.pauseHeld;
       this.nodes.set(n.sid, n);
     }
+    // News the last process had not delivered: deliverHeld() wakes its managers.
+    for (const [key, map] of [['inbox', this.inbox], ['notices', this.notices]]) {
+      for (const [sid, list] of Object.entries(j[key] ?? {})) if (this.nodes.has(sid) && Array.isArray(list) && list.length) map.set(sid, list);
+    }
+  }
+
+  /** The state file's text: every node, and the news (and notices) not yet delivered to a manager, so an exit loses none. */
+  stateBody() {
+    const pending = (map) => Object.fromEntries([...map].filter(([sid, list]) => list.length && this.nodes.has(sid)));
+    return JSON.stringify({ v: 2, nodes: [...this.nodes.values()], inbox: pending(this.inbox), notices: pending(this.notices) }, null, 1);
+  }
+
+  /** Run a timer's or event's callback: nobody is there to catch what it throws, and uncaught it ends the runner (src/crash.mjs). */
+  guard(what, fn) {
+    const bad = (e) => this.log(`team: ${what} failed: ${e?.stack ?? e}`);
+    try { const r = fn(); if (typeof r?.then === 'function') r.then(null, bad); } catch (e) { bad(e); }
   }
 
   /** The state file, written NOW (an exit follows): for marks that must survive the process. */
   saveSync() {
     if (!this.o.statePath) return;
+    // A save() in flight carries an older state and would land on top of this one: it saves again after itself.
+    if (this.saving) this.dirty = true;
     try {
-      writeFileSync(`${this.o.statePath}.tmp`, JSON.stringify({ v: 2, nodes: [...this.nodes.values()] }, null, 1), { mode: 0o600 });
-      renameSync(`${this.o.statePath}.tmp`, this.o.statePath);
+      writeFileSync(`${this.o.statePath}.sync.tmp`, this.stateBody(), { mode: 0o600 });
+      renameSync(`${this.o.statePath}.sync.tmp`, this.o.statePath);
     } catch (e) { this.log(`team state not saved: ${e.message}`); }
   }
 
@@ -670,7 +697,7 @@ export class Team {
     if (!this.o.statePath || this.saving) { if (this.saving) this.dirty = true; return; }
     this.saving = true;
     const path = this.o.statePath;
-    const body = JSON.stringify({ v: 2, nodes: [...this.nodes.values()] }, null, 1);
+    const body = this.stateBody();
     (async () => {
       await mkdir(dirname(path), { recursive: true });
       await writeFile(`${path}.tmp`, body, { mode: 0o600 });
@@ -778,6 +805,7 @@ export class Team {
   notice(sid, text) {
     if (!this.notices.has(sid)) this.notices.set(sid, []);
     this.notices.get(sid).push(text);
+    this.save();
   }
 
   /**
@@ -884,7 +912,7 @@ export class Team {
         n.usage.units = Math.round(unitsOf(n.usage));
         if (!m.parent_tool_use_id) noteResponse(n, add.input + add.cache_read + add.cache_write);
         n.lastTs = this.now();
-        if (n.parent && n.budget?.units && ACTIVE.has(n.state)) queueMicrotask(() => this.checkBudget(n));
+        if (n.parent && n.budget?.units && ACTIVE.has(n.state)) queueMicrotask(() => this.guard('a budget check', () => this.checkBudget(n)));
       }
     }
     if (m?.type === 'system' && m.subtype === 'compact_boundary') {
@@ -895,7 +923,7 @@ export class Team {
       this.save();
     }
     if (compactRefused(m)) noteRefusal(n);
-    if (m?.type === 'result') queueMicrotask(() => this.turnEnded(n, m));
+    if (m?.type === 'result') queueMicrotask(() => this.guard(`the turn end of ${n.sid.slice(0, 8)}`, () => this.turnEnded(n, m)));
   }
 
   /**
@@ -984,6 +1012,10 @@ export class Team {
           clearTimeout(late);
           if (!told) said(r?.text ?? '');
           else if (r?.text) this.log(`worker ${n.sid.slice(0, 8)}: ${r.text}`);
+        }).catch((e) => {
+          clearTimeout(late);
+          this.log(`hygiene of ${n.sid.slice(0, 8)} failed: ${e?.stack ?? e}`);
+          if (!told) said(`disk hygiene failed: ${e?.message ?? e}`);
         });
         return;
       }
@@ -1127,16 +1159,20 @@ export class Team {
         this.armBudget(n);
         const note = await this.worktreeNote(n).catch(() => '');
         const text = (upd ? updateText(upd.at ?? at, upd.reason) : restartText(at)) + (note ? ` ${note}` : '');
+        // Its start was held by the update: it has no conversation to resume, it starts now with its brief.
+        const first = neverStarted(n);
         try {
-          this.o.emit(n.sid, { k: 'user', text, by: 'restart' });
+          if (!first) this.o.emit(n.sid, { k: 'user', text, by: 'restart' });
           // A message that was queued for it when the pause stopped it rides along.
           let more = [];
           try { more = extra(n) ?? []; } catch { more = []; }
-          this.relaunch(n, [{ type: 'text', text }, ...more], 'restart');
+          this.relaunch(n, [...(first ? [] : [{ type: 'text', text }]), ...more], 'restart');
         } catch (e) { why = `the resume failed: ${e?.message ?? e}`; this.log(`resume of ${n.sid.slice(0, 8)} failed: ${e?.stack ?? e}`); }
         if (!why) {
           this.log(`worker ${n.sid.slice(0, 8)} resumed after the runner ${upd ? 'update' : 'restart'}`);
-          this.tell(n, { kind: 'restart', text: upd
+          this.tell(n, { kind: 'restart', text: first
+            ? 'the runner restarted before it could start; it started now, with its task'
+            : upd
             ? `runner updated; resumed (${upd.reason ?? 'runner update'}): automatically, in its own session and worktree, told to continue its task`
             : 'the runner restarted while it was working; resumed automatically in its own session and worktree, told to continue its task' });
           out.push({ sid: n.sid, resumed: true });
@@ -1151,7 +1187,8 @@ export class Team {
       n.lostNotified = this.now();
       this.setState(n, 'lost', `${what}; not resumed: ${why}`);
       this.log(`worker ${n.sid.slice(0, 8)} NOT resumed after the runner ${upd ? 'update' : 'restart'}: ${why}`);
-      const keep = n.branch ? ` Its branch ${n.branch}${n.worktree ? ` and worktree ${n.worktree}` : ''} are kept.` : '';
+      const keep = (n.branch ? ` Its branch ${n.branch}${n.worktree ? ` and worktree ${n.worktree}` : ''} are kept.` : '')
+        + (n.held?.length ? ' What was sent to it during the update is kept too and reaches it first when it is resumed.' : '');
       const when = ` (last active ${ago_(age)} ago)`;
       this.tell(n, { kind: 'restart', text: upd
         ? `LOST: the runner updated while it was working (${upd.reason ?? 'runner update'}) and it was NOT resumed${when}: ${why}.${keep}`
@@ -1212,12 +1249,60 @@ export class Team {
   /**
    * Resume a worker's own (closed) session with `content`. Marked, so a
    * resume that dies before the model speaks falls back to a fresh session
-   * (sessionEnded -> continueFresh) instead of failing the worker.
+   * (sessionEnded -> continueFresh) instead of failing the worker. What an
+   * update held for it (hold) goes first; one held before its first start is
+   * started, not resumed. Null when an update holds this too.
    */
   relaunch(n, content, by) {
-    n.resumeTry = { at: this.now(), by, text: clipText(textOfContent(content), 4000) };
+    const held = n.held ?? [];
+    const first = neverStarted(n);
+    const all = [...held.flatMap((h) => blocks(h.content)), ...blocks(content)];
+    delete n.held;
     n.touchedAt = this.now();
-    try { return this.o.launch(n, content, { resume: true }); } catch (e) { delete n.resumeTry; throw e; }
+    if (!first) n.resumeTry = { at: this.now(), by, text: clipText(textOfContent(all), 4000) };
+    try {
+      const s = this.o.launch(n, all, first ? { resume: false, account: n.account } : { resume: true });
+      if (held.length) this.save();
+      return s;
+    } catch (e) {
+      delete n.resumeTry;
+      if (held.length) n.held = held;
+      throw e;
+    }
+  }
+
+  // ------------------------------------------------- during an update ---
+  /**
+   * A worker's or sub-manager's start while the runner updates (the runner's
+   * launch): kept on its node, on disk at once (an exit follows). relaunch
+   * delivers it: resumeLost after the restart, deliverHeld without one.
+   */
+  hold(n, content, resume) {
+    n.held = [...(n.held ?? []), { content, resume: !!resume, at: this.now() }];
+    this.saveSync();
+  }
+
+  /**
+   * After the restart's lost-worker sweep, or when an update ends without a
+   * restart: start what hold() kept, and wake every manager with news that
+   * waited. One still lost keeps its held input until it is resumed; one that
+   * cannot start is lost, visibly. Returns how many starts were delivered.
+   */
+  deliverHeld() {
+    let k = 0;
+    for (const n of [...this.nodes.values()]) {
+      if (!n.held?.length || n.state === 'lost') continue;
+      if (!n.parent || n.retired || RELEASED.has(n.state)) { delete n.held; this.save(); continue; }
+      try { this.relaunch(n, [], 'held'); k += 1; } catch (e) {
+        const why = `it could not be started after the runner update: ${e?.message ?? e}`;
+        this.log(`held start of ${n.sid.slice(0, 8)} failed: ${e?.stack ?? e}`);
+        n.lostNotified = this.now();
+        this.setState(n, 'lost', why);
+        this.tell(n, { kind: 'restart', text: `LOST: ${why}. What was sent to it is kept: message_worker resumes it.` });
+      }
+    }
+    for (const sid of [...this.inbox.keys()]) this.kick(sid);
+    return k;
   }
 
   /**
@@ -1389,7 +1474,7 @@ export class Team {
     const missed = (!n.budgetWarned && this.now() >= points[0]) || (!n.budgetOver && this.now() >= points[1]);
     const next = missed ? this.now() : points.find((t) => t > this.now());
     if (next === undefined) return;
-    const t = setTimeout(() => { if (ACTIVE.has(n.state)) { this.checkBudget(n); this.armBudget(n); } }, Math.max(0, next - this.now()));
+    const t = setTimeout(() => this.guard('a budget timer', () => { if (ACTIVE.has(n.state)) { this.checkBudget(n); this.armBudget(n); } }), Math.max(0, next - this.now()));
     t.unref?.();
     this.timers.set(n.sid, t);
   }
@@ -1428,7 +1513,8 @@ export class Team {
       if (!unitsOut && !timeOut) return;
       const what = g.kind === 'units' ? 'usage' : 'time';
       n.budgetStopping = true;
-      this.stopNode(n, { why: `over its ${what} budget (${this.budgetWords(n, g.kind)}); it was told to commit and report ${Math.round((this.now() - g.at) / 60_000)} min ago and had not finished`, by: 'budget' });
+      this.stopNode(n, { why: `over its ${what} budget (${this.budgetWords(n, g.kind)}); it was told to commit and report ${Math.round((this.now() - g.at) / 60_000)} min ago and had not finished`, by: 'budget' })
+        .catch((e) => { n.budgetStopping = false; this.log(`stopping ${n.sid.slice(0, 8)} over its budget failed: ${e?.stack ?? e}`); });
       return;
     }
     const kindWord = k === 'units' ? 'usage' : 'time';
@@ -1486,6 +1572,7 @@ export class Team {
     const full = { ...item, id: n.sid.slice(0, 8), sid: n.sid, title: n.title, at: this.now() };
     if (!this.inbox.has(n.parent)) this.inbox.set(n.parent, []);
     this.inbox.get(n.parent).push(full);
+    if (this.o.updating?.()) this.saveSync(); else this.save(); // an exit follows an update: on disk now
     if (wake) this.kick(n.parent);
   }
 
@@ -1502,7 +1589,7 @@ export class Team {
     const u = this.updates.get(n.sid) ?? { at: -Infinity, timer: null };
     this.updates.set(n.sid, u);
     if (u.timer) return; // a wake for it is already due
-    const go = () => { u.timer = null; u.at = this.now(); this.kick(n.parent); };
+    const go = () => { u.timer = null; u.at = this.now(); this.guard('an update line', () => this.kick(n.parent)); };
     const wait = u.at + (this.o.updateGapMs ?? UPDATE_GAP_MS) - this.now();
     if (wait <= 0) return go();
     u.timer = setTimeout(go, wait); // meanwhile any other wake carries it
@@ -1515,11 +1602,11 @@ export class Team {
    * blocking wait to resolve any more (fix B): a busy manager gets it when
    * its turn ends (turnEnded kicks again).
    */
-  kick(msid) {
+  kick(msid, ms = this.o.wakeDebounceMs ?? WAKE_DEBOUNCE_MS) {
     if (this.get(msid)?.retired) return; // archived: nothing resumes it (retire())
     if (!(this.inbox.get(msid) ?? []).length) return;
     clearTimeout(this.wakeTimers.get(msid));
-    const t = setTimeout(() => { this.wakeTimers.delete(msid); this.wake(msid); }, this.o.wakeDebounceMs ?? WAKE_DEBOUNCE_MS);
+    const t = setTimeout(() => { this.wakeTimers.delete(msid); this.guard(`waking ${msid.slice(0, 8)}`, () => this.wake(msid)); }, ms);
     t.unref?.();
     this.wakeTimers.set(msid, t);
   }
@@ -1528,11 +1615,23 @@ export class Team {
     const all = this.inbox.get(msid) ?? [];
     const take = sids ? all.filter((i) => sids.has(i.sid)) : all;
     this.inbox.set(msid, sids ? all.filter((i) => !sids.has(i.sid)) : []);
+    if (take.length) this.save();
     return take.map(({ sid: _s, at: _a, ...rest }) => rest);
   }
 
-  /** Deliver a manager's inbox as a "[team]" message, resuming it if its process was closed. */
+  /**
+   * Deliver a manager's inbox as a "[team]" message, resuming it if its
+   * process was closed. While the runner updates the news stays in the inbox,
+   * for a manager at any level: no session may start (2026-12-26 homepc: a
+   * worker's report woke a sub-manager mid-update; the refusal, thrown in this
+   * timer, crashed the runner). deliverHeld() wakes it afterwards. A session
+   * that cannot start puts the news back and is tried again.
+   */
   wake(msid) {
+    if (this.o.updating?.()) {
+      this.log(`update: news for ${msid.slice(0, 8)} waits until the runner is back`);
+      return;
+    }
     const m = this.get(msid);
     if (m?.proxyOf) return this.forwardUp(m);
     if (!m || m.retired || m.state === 'stopped' || m.state === 'rotated' || m.state === 'lost' && m.parent) return;
@@ -1540,14 +1639,31 @@ export class Team {
     if (s && ['running', 'starting', 'waiting'].includes(s.status)) return; // its turn end kicks again
     if (s?.faulted) return;
     if (this.o.limitWait?.(msid)) return; // at its usage limit: the auto-resume's turn end kicks again
+    const news = this.inbox.get(msid) ?? [];
+    const noticed = this.notices.get(msid) ?? [];
     const items = this.drain(msid);
     if (!items.length) return;
     const notes = this.takeNotices(msid);
     const lines = items.map((i) => `- ${i.id}${i.title ? ` (${clipText(i.title, 50)})` : ''} ${i.text}`);
     const text = `[team] Updates from your workers:\n${lines.join('\n')}${notes ? `\n${notes}` : ''}`;
-    this.o.emit(msid, { k: 'user', text, by: 'team' });
-    if (s && !s.closed) s.push([{ type: 'text', text }]);
-    else this.o.launch(m, [{ type: 'text', text }], { resume: true });
+    const again = this.wakeFailed.has(msid);
+    const say = () => this.o.emit(msid, { k: 'user', text, by: 'team' });
+    if (!again) say(); // a retry says it once it went in, not every minute
+    try {
+      if (s && !s.closed) s.push([{ type: 'text', text }]);
+      else this.o.launch(m, [{ type: 'text', text }], { resume: true });
+    } catch (e) {
+      this.inbox.set(msid, [...news, ...(this.inbox.get(msid) ?? [])]);
+      if (noticed.length) this.notices.set(msid, [...noticed, ...(this.notices.get(msid) ?? [])]);
+      this.save();
+      this.log(`waking ${msid.slice(0, 8)} failed; its news is kept and tried again: ${e?.stack ?? e}`);
+      if (!again) this.o.emit(msid, { k: 'note', level: 'warn', text: `Updates from its workers could not be delivered (${e?.message ?? e}); they are kept and tried again every minute.` });
+      this.wakeFailed.add(msid);
+      this.kick(msid, this.o.wakeRetryMs ?? WAKE_RETRY_MS);
+      return;
+    }
+    this.wakeFailed.delete(msid);
+    if (again) say();
   }
 
   // ---------------------------------------------------------- questions ---
@@ -1878,6 +1994,7 @@ export class Team {
     this.armBudget(n);
     try {
       this.o.launch(n, [{ type: 'text', text: brief }], { resume: false, account: n.account });
+      if (n.held) warnings.push('the runner is updating: this worker is held and starts by itself when the runner is back; do not start it again');
     } catch (e) {
       this.setState(n, 'failed', `did not start: ${e.message}`);
       throw new Error(`the worker did not start: ${e.message}`);
@@ -1905,6 +2022,7 @@ export class Team {
     let restored = null;
     let s;
     let busy = false;
+    let held = false;
     try {
       await this.locks.settle(key);
       const s0 = this.o.live(t.sid);
@@ -1922,10 +2040,10 @@ export class Team {
       busy = t.state === 'working' && s && !s.closed && MID_TURN.has(s.status);
       this.setState(t, 'working');
       if (s && !s.closed) s.push([{ type: 'text', text: body }]);
-      else this.relaunch(t, [{ type: 'text', text: body }], 'manager');
+      else { this.relaunch(t, [{ type: 'text', text: body }], 'manager'); held = !!t.held; }
     } finally { drop(); }
     return {
-      delivered: true, resumed: !s || s.closed,
+      ...(held ? { delivered: false, held: 'the runner is updating: this message is kept and delivered by itself when the runner is back; do not send it again' } : { delivered: true, resumed: !s || s.closed }),
       ...(restored ? { worktree: restored.note } : {}),
       ...(busy ? { queued: `${t.sid.slice(0, 8)} is busy with "${clipText(t.title, 80)}"; it will see this when its current step ends. If this is a separate task, start_worker instead.` } : {}),
     };
