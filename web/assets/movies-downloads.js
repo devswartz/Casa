@@ -11,9 +11,9 @@
  *   app → page   window.casaDownloadsEvent({person, items, free_bytes, network,
  *                settings: {quality, cellular}, note?})
  */
-import { esc } from './parts.js?v=135';
-import { svg } from './icons.js?v=135';
-import { dot, errorHtml, img, loadingHtml, trackLabel } from './movies-view.js?v=135';
+import { esc } from './parts.js?v=136';
+import { svg } from './icons.js?v=136';
+import { dot, errorHtml, img, loadingHtml, trackLabel } from './movies-view.js?v=136';
 
 export const NAMES = { standard: 'Standard', small: 'Small', original: 'Original' };
 /** The phone refuses a download that would leave it less than this (DownloadRules.keepFree). */
