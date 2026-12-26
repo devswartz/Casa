@@ -864,6 +864,8 @@ export class Runner {
     }
     for (const sid of book.keys()) if (!this.sessions.has(sid)) book.delete(sid);
     if (this.jobWatch?.what) why.push(this.jobWatch.what);
+    // Its sessions are closed by then, and an install can outlast the 2 min grace.
+    if (this.updating) why.push('a runner update');
     this.o.awake.update(why.length > 0, this.managerOpen(), why.join('; ').slice(0, 400));
   }
 

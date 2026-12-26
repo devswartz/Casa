@@ -26,14 +26,29 @@
  * inhibitor `{ acquire(), release() }`. The real inhibitor on Windows is one
  * hidden PowerShell child that calls SetThreadExecutionState(ES_CONTINUOUS |
  * ES_SYSTEM_REQUIRED) (no admin needed; the display may still turn off) and
- * then waits. Closing its stdin ends it, and Windows drops the request when
- * the thread that made it exits. It also exits on its own if this runner
- * dies (stdin reaches EOF, and it watches the parent process), so a crash
- * never leaves the PC held awake. Other platforms get no inhibitor at all.
+ * then waits. The runner ends it to release; Windows drops the request with
+ * the process. Other platforms get no inhibitor at all.
+ *
+ * 2026-12-26: homepc slept 2 s after an update's restart began, twice: the
+ * runner released its hold on the way out and the idle timer had long run
+ * out. So the helper now OUTLIVES the runner: if the runner ends without
+ * releasing (an update, a restart, a crash, a kill) the helper holds on for
+ * LINGER_MS more and then exits by itself. The next runner takes its own hold
+ * meanwhile; if none comes back, the PC may sleep after that. It is started
+ * `detached` because Node on Windows keeps its other children in a job object
+ * that kills them the moment node exits.
+ *
+ * By hand, for a gap no runner covers (`hold`, default 15 min, max 120):
+ *   node src/awake.mjs hold 20
  */
 import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 
 export const GRACE_MS = 2 * 60_000;
+/** How long the hold outlives a runner that ended without releasing it: covers a restart, bounded if none follows. */
+export const LINGER_MS = 5 * 60_000;
 /** A turn with no tool in flight and nothing from Claude Code for this long is dead, not working. */
 export const STALL_MS = 30 * 60_000;
 /** How often the local harness and ComfyUI are asked whether a job is running. */
@@ -46,7 +61,7 @@ export const HOLD_LOG_MS = 3600_000;
 export class KeepAwake {
   /**
    * @param {object} o
-   * @param {{acquire: () => void, release: () => void}} o.inhibitor
+   * @param {{acquire: () => void, release: () => void, handOver: () => void}} o.inhibitor
    * @param {number} [o.graceMs]
    * @param {(m: string) => void} [o.log]
    * @param {{set: Function, clear: Function}} [o.timers]   (tests)
@@ -58,6 +73,7 @@ export class KeepAwake {
     this.timers = o.timers ?? { set: (f, ms) => { const t = setTimeout(f, ms); t.unref?.(); return t; }, clear: (t) => clearTimeout(t) };
     this.now = o.now ?? (() => Date.now());
     this.state = 'idle';
+    this.stopped = false;
     this.timer = null;
     this.why = '';          // what holds it now (for the log)
     this.heldAt = null;     // when the current hold began
@@ -83,6 +99,7 @@ export class KeepAwake {
    * manager read "offline". The 2 min grace follows the last of either.
    */
   update(busy, hold = false, why = '') {
+    if (this.stopped) return;   // sessions still closing must not start a second helper
     this.why = busy ? String(why || '') : '';
     if (busy) {
       if (this.state === 'busy') { this.remind(); return; }
@@ -124,12 +141,17 @@ export class KeepAwake {
     this.log('keep-awake: released; normal sleep applies again');
   }
 
-  /** The runner is stopping: release at once. */
+  /** The runner is stopping. A hold is left to outlive it (LINGER_MS), so the PC cannot sleep before the next runner is up. */
   stop() {
     if (this.timer) this.timers.clear(this.timer);
     this.timer = null;
-    if (this.state !== 'idle') { try { this.inhibitor.release(); } catch { /* gone */ } this.log('keep-awake: released (runner stopping)'); }
+    this.stopped = true;
+    if (this.state === 'idle') return;
     this.state = 'idle';
+    try {
+      this.inhibitor.handOver();
+      this.log(`keep-awake: runner stopping; the PC stays held for up to ${Math.round(LINGER_MS / 60_000)} min more, for the next runner to take over`);
+    } catch (e) { this.log(`keep-awake: FAILED to hold the PC awake across the restart: ${e?.message ?? e}`); }
   }
 }
 
@@ -267,26 +289,33 @@ export class JobWatch {
 }
 
 /**
- * The helper's script. {PARENT} is this runner's pid. It prints `held` once
- * Windows accepted the request, then waits for stdin to close (the runner
- * releasing, or dying) or the runner's process to exit, whichever is first.
+ * The helper's script. {PARENT} is this runner's pid, {LINGER} seconds. It
+ * prints `held` once Windows accepted the request, waits for the runner to
+ * end, holds for {LINGER} s more and exits. A runner that releases kills it.
+ * No stdin: PowerShell itself reads a redirected one.
  */
 export const HELPER_PS = String.raw`
 $ErrorActionPreference = 'Stop'
-Add-Type -Namespace CasaRunner -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
 $parent = $null
-try { $parent = [System.Diagnostics.Process]::GetProcessById({PARENT}) } catch { exit 4 }
+try { $parent = [System.Diagnostics.Process]::GetProcessById({PARENT}); $null = $parent.Handle } catch { }
+Add-Type -Namespace CasaRunner -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
 # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x1). Not ES_DISPLAY_REQUIRED.
 if ([CasaRunner.Power]::SetThreadExecutionState([uint32]2147483649) -eq 0) { [Console]::Out.WriteLine('refused'); exit 3 }
-[Console]::Out.WriteLine('held')
-$line = [Console]::In.ReadLineAsync()
-while (-not $line.Wait(10000)) { if ($parent.HasExited) { break } }
-[void][CasaRunner.Power]::SetThreadExecutionState([uint32]2147483648)
+try { [Console]::Out.WriteLine('held') } catch { }
+if ($parent) { try { $parent.WaitForExit() } catch { } }
+Start-Sleep -Seconds {LINGER}
 exit 0
 `;
 
 /** PowerShell's -EncodedCommand: base64 of UTF-16LE, so nothing needs quoting. */
 export const encodePs = (script) => Buffer.from(script, 'utf16le').toString('base64');
+
+/** Start one helper. cwd is the home folder: a process's cwd cannot be deleted on Windows, and `hold` may run from a worktree. */
+function startHelper(sp, pid, lingerMs) {
+  const script = HELPER_PS.replace('{PARENT}', String(pid)).replace('{LINGER}', String(Math.round(lingerMs / 1000)));
+  return sp('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodePs(script)],
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: true, cwd: homedir() });
+}
 
 /**
  * The Windows inhibitor: a hidden `powershell` child per held period.
@@ -300,7 +329,7 @@ export function windowsInhibitor(o = {}) {
   return {
     acquire() {
       if (child) return;
-      const c = sp('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodePs(HELPER_PS.replace('{PARENT}', String(pid)))], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const c = startHelper(sp, pid, LINGER_MS);
       child = c;
       let out = '';
       let err = '';
@@ -309,7 +338,6 @@ export function windowsInhibitor(o = {}) {
         if (out.includes('held')) { log(`keep-awake: Windows accepted the request (helper pid ${c.pid})`); out = ''; }
       });
       c.stderr?.on('data', (b) => { err = (err + b).slice(-400); });
-      c.stdin?.on('error', () => { /* helper already gone */ });
       c.on('error', (e) => { log(`keep-awake: helper could not start: ${e.message}`); if (child === c) child = null; });
       c.on('exit', (code) => {
         if (child === c) {
@@ -321,13 +349,10 @@ export function windowsInhibitor(o = {}) {
     release() {
       const c = child;
       child = null;
-      if (!c) return;
-      try { c.stdin?.end(); } catch { /* gone */ }
-      // It exits within moments of EOF; a stuck one is ended outright.
-      const t = setTimeout(() => { try { c.kill(); } catch { /* gone */ } }, 5000);
-      t.unref?.();
-      c.once('exit', () => clearTimeout(t));
+      try { c?.kill(); } catch { /* gone */ }
     },
+    /** The runner is about to end: leave the helper to outlive it; start one if the last had died. */
+    handOver() { if (!child) this.acquire(); },
     get held() { return !!child; },
   };
 }
@@ -337,3 +362,26 @@ export function keepAwakeFor(platform = process.platform, o = {}) {
   if (platform !== 'win32') return null;
   return new KeepAwake({ inhibitor: windowsInhibitor({ log: o.log }), log: o.log });
 }
+
+/** `node src/awake.mjs hold [minutes]`: hold this PC awake with no runner involved; returns once Windows accepted it. */
+export function holdCli(args, { platform = process.platform, spawn: sp = spawn, out = console.log, pid = process.pid } = {}) {
+  const min = args[1] === undefined ? 15 : Number(args[1]);
+  if (args[0] !== 'hold' || !(min >= 1 && min <= 120)) { out('usage: node awake.mjs hold [minutes, 1-120]'); return Promise.resolve(64); }
+  if (platform !== 'win32') { out('keep-awake is only needed (and only works) on Windows'); return Promise.resolve(1); }
+  return new Promise((res) => {
+    const c = startHelper(sp, pid, min * 60_000);
+    let text = '';
+    const see = (b) => {
+      text += b;
+      if (/^held/m.test(text)) { out(`holding this PC awake for ${min} min (helper pid ${c.pid}; end it early with: taskkill /F /PID ${c.pid})`); res(0); }
+    };
+    c.stdout.on('data', see);
+    c.stderr.on('data', see);
+    c.on('error', (e) => { out(`NOT held: ${e.message}`); res(1); });
+    c.on('exit', (code) => { out(`NOT held: the helper exited ${code}: ${text.trim().slice(-400)}`); res(1); });
+  });
+}
+
+let main = false;
+try { main = realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { /* node -e: imported */ }
+if (main) process.exit(await holdCli(process.argv.slice(2)));

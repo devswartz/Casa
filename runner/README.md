@@ -603,10 +603,31 @@ it. The bootstrap's switch-over writes `switch-over.log` beside it.
 **Keep-awake** (`src/awake.mjs`): while anything on this runner is working,
 and for 2 min after, the runner holds the PC out of idle sleep through one hidden `powershell` child calling
 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`. No admin, and
-the display may still sleep. The child exits when its stdin closes or the
-runner's process exits, so a crashed runner never leaves the PC held. Each
+the display may still sleep. The runner ends the child to release. Each
 transition is one `keep-awake:` line in the log; `powercfg /requests` shows
 the hold under SYSTEM while it is on. Other platforms do nothing.
+
+**Across a restart** (2026-12-26: homepc slept 2 s after an update's restart
+began, twice, 15 sessions down for 18 min each: the runner released on its way
+out and the 30 min idle timer had long run out). The same child outlives the
+runner: when the runner ends without releasing (update, restart, crash, kill,
+task restart) the child holds for 5 min more (`LINGER_MS`) and exits by
+itself. The new runner takes its own hold at start (a manager) or when it
+resumes its workers (15 s later), so the two overlap; if no runner comes back
+the PC may sleep after the 5 min. No extra process is started, and the startup
+cleanup does not touch it (it is `powershell`, not a `node … main.mjs`). An
+update in progress also counts as working.
+
+**By hand**, for a gap no runner covers: `node src/awake.mjs hold 20` (minutes,
+default 15, max 120) holds the PC and returns once Windows accepted it. Two
+uses, both from a casa session on that PC:
+
+- the first update ONTO this fix: the code that restarts is still the old one,
+  which releases early. The file needs nothing else, so take it from git:
+  `git fetch origin && git show origin/main:runner/src/awake.mjs > "$TEMP/hold.mjs" && node "$TEMP/hold.mjs" hold 30`
+  (Git Bash), check it printed `holding this PC awake`, then update.
+- a PC that cannot be woken remotely (Work PC): once asleep it stays down until
+  someone is at it, so hold it for longer than 5 min before a risky update.
 
 What counts as working (2026-12-18, `sessionWork` and `JobWatch`). homepc slept
 16:38-17:38 under a Game Design worker whose turn had *ended* while its Godot
@@ -650,7 +671,7 @@ role manager, no parent) is open or resumable on this runner: its team node is
 not archived and not stopped/rotated/done/failed/merged. A sleeping PC made
 the Game Design manager read offline in the Claude page. It is re-checked on
 every status change and each minute, so archiving the last manager starts the
-2 min grace. Exiting the runner (or a crash) still releases it, as above. Set
+2 min grace. Exiting the runner (or a crash) lets it go 5 min later, as above. Set
 `"keepAwakeManagers": false` to hold only while working (above). The Claude page
 tells the two apart: a machine casa can wake reads "PC asleep" (a message sent
 wakes it); otherwise "Runner offline"; a wake that found the PC up with no

@@ -6,10 +6,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GRACE_MS, HELPER_PS, JobWatch, KeepAwake, encodePs, keepAwakeFor, sessionWork, windowsInhibitor } from '../src/awake.mjs';
+import { pickVictims } from '../src/procguard.mjs';
+import { GRACE_MS, HELPER_PS, JobWatch, KeepAwake, LINGER_MS, encodePs, holdCli, keepAwakeFor, sessionWork, windowsInhibitor } from '../src/awake.mjs';
 import { Runner } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
 import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
@@ -19,7 +20,7 @@ function rig(graceMs = 1000) {
   const logs = [];
   const timers = new Map();
   let n = 0;
-  const inhibitor = { acquire: () => calls.push('acquire'), release: () => calls.push('release') };
+  const inhibitor = { acquire: () => calls.push('acquire'), release: () => calls.push('release'), handOver: () => calls.push('handOver') };
   const k = new KeepAwake({
     inhibitor, graceMs, log: (m) => logs.push(m),
     timers: { set: (f, ms) => { const id = ++n; timers.set(id, { f, ms }); return id; }, clear: (id) => timers.delete(id) },
@@ -69,12 +70,14 @@ test('awake: work again during grace cancels the release without re-acquiring', 
   assert.deepEqual(calls, ['acquire', 'release', 'acquire'], 'after a real release, new work acquires again');
 });
 
-test('awake: stop releases at once from busy or grace; from idle it does nothing', () => {
+test('awake: stop hands the hold over from busy or grace, never releases it; from idle it does nothing', () => {
   for (const seq of [[true], [true, false]]) {
     const { k, calls, timers } = rig();
     for (const b of seq) k.update(b);
     k.stop();
-    assert.deepEqual(calls, ['acquire', 'release']);
+    assert.deepEqual(calls, ['acquire', 'handOver']);
+    k.update(true);
+    assert.deepEqual(calls, ['acquire', 'handOver'], 'a session still closing starts nothing');
     assert.equal(timers.size, 0);
     assert.equal(k.state, 'idle');
   }
@@ -98,25 +101,24 @@ test('awake: only Windows gets a keeper; the default grace is about two minutes'
   assert.equal(GRACE_MS, 120_000);
 });
 
-test('awake: the helper asks for system-required only (never the display), and exits on EOF or parent death', () => {
+test('awake: the helper asks for system-required only (never the display), and outlives the runner by a bounded time', () => {
   assert.match(HELPER_PS, /SetThreadExecutionState\(\[uint32\]2147483649\)/, 'ES_CONTINUOUS | ES_SYSTEM_REQUIRED');
   assert.equal(0x80000000 + 0x1, 2147483649);
   // ES_DISPLAY_REQUIRED is 0x2: no value with it set appears.
   assert.doesNotMatch(HELPER_PS, /2147483650|2147483651|0x80000002|0x80000003/);
-  assert.match(HELPER_PS, /ReadLineAsync/);
-  assert.match(HELPER_PS, /\$parent\.HasExited/);
+  assert.match(HELPER_PS, /WaitForExit\(\)[\s\S]*Start-Sleep -Seconds \{LINGER\}\s+exit 0/);
+  assert.ok(LINGER_MS >= 3 * 60_000 && LINGER_MS <= 10 * 60_000);
   assert.ok(![...HELPER_PS].some((c) => c.charCodeAt(0) > 127), 'ASCII only');
   assert.equal(Buffer.from(encodePs('ab'), 'base64').toString('utf16le'), 'ab');
 });
 
-test('awake: the Windows inhibitor spawns one hidden helper, ends it by closing stdin, and logs an unexpected exit', () => {
+test('awake: the Windows inhibitor spawns one hidden helper, ends it by killing it, and logs an unexpected exit', () => {
   const spawned = [];
   const logs = [];
   const sp = (cmd, args, opts) => {
     const c = new EventEmitter();
     c.pid = 4242 + spawned.length;
     c.stdout = new EventEmitter(); c.stderr = new EventEmitter();
-    c.stdin = Object.assign(new EventEmitter(), { ended: false, end() { this.ended = true; } });
     c.kill = () => { c.killed = true; };
     spawned.push({ cmd, args, opts, c });
     return c;
@@ -130,10 +132,16 @@ test('awake: the Windows inhibitor spawns one hidden helper, ends it by closing 
   assert.ok(args.includes('-NoProfile') && args.includes('-EncodedCommand'));
   const script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
   assert.match(script, /GetProcessById\(777\)/);
+  assert.match(script, /Start-Sleep -Seconds 300\b/);
+  assert.equal(opts.detached, true, 'or Node\'s job object kills it with the runner');
+  assert.equal(opts.stdio[0], 'ignore');
   c.stdout.emit('data', 'held\r\n');
   assert.ok(logs.some((m) => /accepted the request \(helper pid 4242\)/.test(m)));
+  inh.handOver();
+  assert.equal(spawned.length, 1, 'handing over starts nothing');
+  assert.ok(!c.killed && inh.held);
   inh.release();
-  assert.equal(c.stdin.ended, true);
+  assert.equal(c.killed, true);
   assert.equal(inh.held, false);
   c.emit('exit', 0);
   assert.equal(logs.filter((m) => /unexpectedly/.test(m)).length, 0, 'a requested exit is not news');
@@ -143,6 +151,50 @@ test('awake: the Windows inhibitor spawns one hidden helper, ends it by closing 
   c2.emit('exit', 3);
   assert.ok(logs.some((m) => /helper ended unexpectedly \(exit 3, Windows refused the request\)/.test(m)));
   assert.equal(inh.held, false);
+  inh.handOver();
+  assert.equal(spawned.length, 3, 'a helper that had died is replaced before the runner goes');
+});
+
+test('awake: the helper is nothing the startup cleanup, the worker reaper or a session would take for a leftover', () => {
+  let cmd;
+  windowsInhibitor({ pid: 777, log: () => {}, spawn: (c, a) => { cmd = [c, ...a].join(' '); return Object.assign(new EventEmitter(), { pid: 50 }); } }).acquire();
+  // casa-runner.ps1 Stop-OldRunners: node.exe with main.mjs on its command line.
+  const ps1 = readFileSync(new URL('../windows/casa-runner.ps1', import.meta.url), 'utf8');
+  assert.match(ps1, /Win32_Process -Filter "Name = 'node\.exe'"[\s\S]{0,120}main\\\.mjs/);
+  assert.doesNotMatch(cmd, /node\.exe|main\.mjs|casa-runner|worktrees/);
+  // The old runner (777) is gone; the new one (900) reaps its worker 901 by tree and by worktree.
+  const procs = [{ pid: 900, ppid: 800, cmd: 'node main.mjs' }, { pid: 901, ppid: 900, cmd: 'claude.exe' }, { pid: 902, ppid: 901, cmd: 'vite' }, { pid: 50, ppid: 777, cmd }];
+  assert.deepEqual([...pickVictims(procs, { pid: 901, self: true, dir: 'C:\\Users\\d\\worktrees\\proj\\abc', protect: [900, 800], platform: 'win32' })].sort(), [901, 902]);
+});
+
+test('awake: a hold by hand says when Windows accepted it, and fails visibly', async () => {
+  const start = (args, act) => {
+    const c = Object.assign(new EventEmitter(), { pid: 9, stdout: new EventEmitter(), stderr: new EventEmitter() });
+    const said = []; let script;
+    const p = holdCli(args, { platform: 'win32', pid: 5, out: (m) => said.push(m), spawn: (_c, a) => { script = Buffer.from(a.at(-1), 'base64').toString('utf16le'); return c; } });
+    act?.(c);
+    return p.then((code) => ({ code, said: said.join(' '), script }));
+  };
+  const ok = await start(['hold', '20'], (c) => c.stdout.emit('data', 'held\r\n'));
+  assert.equal(ok.code, 0);
+  assert.match(ok.said, /20 min \(helper pid 9/);
+  assert.match(ok.script, /Start-Sleep -Seconds 1200\b/);
+  const no = await start(['hold'], (c) => { c.stdout.emit('data', 'refused\r\n'); c.emit('exit', 3); });
+  assert.equal(no.code, 1);
+  assert.match(no.said, /NOT held.*refused/);
+  for (const bad of ['0', '121', 'x']) assert.equal((await start(['hold', bad])).code, 64);
+  assert.equal(await holdCli(['hold'], { platform: 'linux', out: () => {} }), 1);
+});
+
+test('awake: an update under way holds the PC though its sessions are already closed', () => {
+  const { r, seen } = awakeRig({ keepAwakeManagers: false });
+  r.updating = 'u1';
+  r.noteBusy();
+  assert.equal(seen.at(-1)[0], true);
+  assert.match(seen.at(-1)[2], /a runner update/);
+  r.updating = null;
+  r.noteBusy();
+  assert.equal(seen.at(-1)[0], false);
 });
 
 test('awake: the runner reports busy while a session is mid-turn and idle once its turn ends', async () => {
@@ -167,10 +219,10 @@ test('awake: the runner reports busy while a session is mid-turn and idle once i
   r.sessions.get(SID)?.close();
 });
 
-test('awake: a manager open holds the PC with nothing running; releasing needs the grace; stop releases', () => {
+test('awake: a manager open holds the PC with nothing running; releasing needs the grace; stop hands over', () => {
   const calls = [];
   const timers = { set: (f) => { calls.push('timer'); return { f }; }, clear: () => calls.push('clear') };
-  const inhibitor = { acquire: () => calls.push('acquire'), release: () => calls.push('release') };
+  const inhibitor = { acquire: () => calls.push('acquire'), release: () => calls.push('release'), handOver: () => calls.push('handOver') };
   const k = new KeepAwake({ inhibitor, log: () => {}, timers });
   k.update(false, true);
   assert.deepEqual(calls, ['acquire']);
@@ -184,7 +236,7 @@ test('awake: a manager open holds the PC with nothing running; releasing needs t
   k.update(false, true);
   assert.equal(k.state, 'hold', 'a manager reopening cancels the grace');
   k.stop();
-  assert.equal(calls.at(-1), 'release');
+  assert.equal(calls.at(-1), 'handOver');
   assert.equal(k.state, 'idle');
 });
 
