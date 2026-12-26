@@ -45,10 +45,10 @@
  * nothing to the existing stop/merge cleanup and never scans.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
-import { gitDirOf } from './repofiles.mjs';
+import { branchCommit, gitDirOf, linkedWorktree, worktreesFromFiles } from './repofiles.mjs';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 
 export const GB = 1024 ** 3;
@@ -100,6 +100,15 @@ export const DEFAULT_CRITICAL_GB = 5;
 /** States in which a worker is finished (nothing will run in its worktree unless its manager messages it). */
 export const FINISHED = Object.freeze(['done', 'failed', 'stopped', 'merged', 'rotated', 'lost']);
 const IN_PROGRESS = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
+
+/**
+ * The janitor asks git again about a worktree it found dirty, or without build
+ * outputs, at least this often even when nothing it can see from the files
+ * changed. A remembered answer only ever means "keep"; see Janitor.keepWhy.
+ */
+export const RECHECK_MS = 24 * 3_600_000;
+/** Commits per `git rev-list` (a Windows command line holds about 32,000 characters). */
+const TIPS_PER_CALL = 300;
 
 /** "30 min", "6 h". */
 export function fmtDur(ms) {
@@ -278,8 +287,48 @@ export async function inspect(wt, dir, { targets = [] } = {}) {
   return { toplevel, gitDir, tip, main, isMain, dirty, busy, locked, pushed, merged };
 }
 
-/** Ignored build-output directories in a worktree, as git-relative paths ("web/node_modules/"). */
-export async function buildOutputs(wt, dir) {
+/**
+ * Directories in a worktree named like build output, found without git. None
+ * means `git clean` would find none either. Not searched: .git, links, and the
+ * inside of a match. null when a folder cannot be read: ask git.
+ */
+async function buildCandidates(dir) {
+  const out = [];
+  const queue = [''];
+  while (queue.length) {
+    const rel = queue.pop();
+    let entries;
+    try { entries = await readdir(join(dir, rel), { withFileTypes: true }); } catch { return null; }
+    const dotnet = entries.some((e) => DOTNET_PROJ.test(e.name));
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === '.git') continue;
+      const p = rel ? `${rel}/${e.name}` : e.name;
+      if (BUILD_DIRS.includes(e.name) || (dotnet && DOTNET_DIRS.includes(e.name.toLowerCase()))) out.push(p); else queue.push(p);
+    }
+  }
+  return out.sort();
+}
+
+/** A file's size and times as text ("-" when absent): differs whenever it was written. */
+function stamp(path) {
+  try { const s = lstatSync(path); return `${s.mode} ${s.size} ${s.mtimeMs} ${s.ctimeMs}`; } catch (e) { return e.code === 'ENOENT' ? '-' : `? ${Math.random()}`; }
+}
+
+/** Changes with every commit, checkout or `git add` in the worktree, and with its ignore rules in .git/info. */
+const gitStamp = (st) => [st.tip, stamp(join(st.gitDir, 'index')), stamp(join(st.common, 'info', 'exclude')), stamp(join(st.common, 'config'))].join('|');
+
+/**
+ * Ignored build-output directories in a worktree, as git-relative paths ("web/node_modules/").
+ * `memo` (the janitor's, one per worktree): remembers that git found none of
+ * the present candidates ignored (a tracked dist/), so git is not asked again
+ * until they or the checkout change.
+ */
+export async function buildOutputs(wt, dir, { memo = null } = {}) {
+  const cands = await buildCandidates(dir);
+  if (cands && !cands.length) return [];
+  const st = memo && cands ? linkedWorktree(dir) : null;
+  const sig = st?.tip ? JSON.stringify([gitStamp(st), cands]) : null;
+  if (sig && memo.sig === sig && Date.now() - memo.at < RECHECK_MS) return [];
   const r = await wt.g(dir, '-c', 'core.quotePath=false', 'clean', '-ndX');
   if (r.code !== 0) throw new Error(`git clean -n failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
   const out = [];
@@ -295,12 +344,13 @@ export async function buildOutputs(wt, dir) {
       try { if (readdirSync(join(dir, ...parts.slice(0, -1))).some((f) => DOTNET_PROJ.test(f))) out.push(rel); } catch { /* parent unreadable */ }
     }
   }
+  if (memo) { memo.sig = out.length ? null : sig; memo.at = Date.now(); }
   return out;
 }
 
 /** Deletes the given ignored build-output paths with `git clean -fdX` (ignored files only), measured. */
-export async function cleanBuildOutputs(wt, dir, { dry = false } = {}) {
-  const paths = await buildOutputs(wt, dir);
+export async function cleanBuildOutputs(wt, dir, { dry = false, memo = null } = {}) {
+  const paths = await buildOutputs(wt, dir, { memo });
   let before = 0;
   for (const p of paths) before += await dirSize(join(dir, p));
   if (dry || !paths.length) return { paths, freed: 0, would: dry ? before : 0, errors: [] };
@@ -314,15 +364,27 @@ export async function cleanBuildOutputs(wt, dir, { dry = false } = {}) {
   return { paths, freed: Math.max(0, before - after), would: 0, errors };
 }
 
+/** Why a worktree must be kept, from what `inspect` (or part of it) found; null when nothing on it can be lost. */
+function keepReason({ dirty = [], busy = null, locked = false, pushed = [], merged = null }) {
+  return dirty.length ? `dirty: ${dirty.length} uncommitted/untracked file(s)`
+    : busy ? `a ${busy} is in progress`
+      : locked ? 'locked (git worktree lock)'
+        : !pushed.length && !merged ? 'unpushed: its commits are on no remote branch and not merged'
+          : null;
+}
+
 /**
  * Release one worktree (see the file header). `cleanup`, when given, is the
  * caller's own Worktrees.cleanup (stop_worker / merge_worker): it runs first,
  * and only if the worktree is still there does release decide anything.
  *
+ * `keep`: why the caller already knows it must be kept (the janitor); then
+ * nothing is inspected and it is never removed, only its build outputs go.
+ *
  * Returns { action: 'removed'|'cleaned'|'kept'|'skipped', why, freed, would,
  *           dry, branch, cleanup, text }.
  */
-export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, cleanBuild = true, info = null, log = () => {} }) {
+export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, cleanBuild = true, info = null, keep = null, memo = null, log = () => {} }) {
   const result = (r) => ({ dir, freed: 0, would: 0, dry, ...r });
   // Kill what the worker left running in it first (src/procguard.mjs): dev
   // servers and test runners eat CPU and, on Windows, hold files open so the
@@ -336,13 +398,9 @@ export async function releaseWorktree(wt, { dir, branch = null, targets = [], to
     log(`hygiene: ${dir} kept by cleanup (${(c?.kept ?? []).join('; ') || 'no reason'})`);
   }
   // `info`: the caller's own inspect of this moment (the janitor's, under the same lock).
-  try { info ??= await inspect(wt, dir, { targets }); } catch (e) { return result({ action: 'skipped', why: e.message, text: `worktree left alone: ${e.message}` }); }
-  if (info.isMain) return result({ action: 'skipped', why: 'the main checkout', text: 'the main checkout is never touched' });
-  const why = info.dirty.length ? `dirty: ${info.dirty.length} uncommitted/untracked file(s)`
-    : info.busy ? `a ${info.busy} is in progress`
-      : info.locked ? 'locked (git worktree lock)'
-        : !info.pushed.length && !info.merged ? 'unpushed: its commits are on no remote branch and not merged'
-          : null;
+  if (!keep) try { info ??= await inspect(wt, dir, { targets }); } catch (e) { return result({ action: 'skipped', why: e.message, text: `worktree left alone: ${e.message}` }); }
+  if (!keep && info.isMain) return result({ action: 'skipped', why: 'the main checkout', text: 'the main checkout is never touched' });
+  const why = keep ?? keepReason(info);
   if (!why) {
     const size = await dirSize(dir);
     if (dry) return result({ action: 'removed', would: size, why: info.merged ? `merged into ${info.merged}` : `pushed (${info.pushed[0]})`, text: `dry run: worktree would be released, freeing ${fmtGB(size)}` });
@@ -359,7 +417,7 @@ export async function releaseWorktree(wt, { dir, branch = null, targets = [], to
   }
   if (!cleanBuild) return result({ action: 'kept', why, text: `worktree kept because ${why}; build outputs left for now` });
   let b;
-  try { b = await cleanBuildOutputs(wt, dir, { dry }); } catch (e) { return result({ action: 'kept', why, text: `worktree kept because ${why}; build outputs NOT cleaned: ${e.message}` }); }
+  try { b = await cleanBuildOutputs(wt, dir, { dry, memo }); } catch (e) { return result({ action: 'kept', why, text: `worktree kept because ${why}; build outputs NOT cleaned: ${e.message}` }); }
   const what = b.paths.length ? `${b.paths.length} build-output dir(s)` : 'no build outputs found';
   if (b.paths.length && !dry) log(`hygiene: ${dir} kept (${why}); cleaned ${b.paths.join(', ')} (${fmtGB(b.freed)})${b.errors.length ? `; errors: ${b.errors.join('; ')}` : ''}`);
   return result({
@@ -393,6 +451,7 @@ export class Janitor {
     this.running = null;
     this.locks = o.locks ?? new WorktreeLocks({ now: this.now });
     this.last = null;      // the last run's summary
+    this.known = new Map(); // lock key -> { dirty: {why, sig, at}, builds: {sig, at} }: answers that only ever keep a worktree
     this.sizes = null;     // { at, projects: [{project, worktrees, bytes}], bytes }
   }
 
@@ -409,10 +468,10 @@ export class Janitor {
    * folder: our own `git status` refreshes the index and cleaning build
    * outputs changes the folder, which would make every kept worktree "recent".
    */
-  async lastTouched(dir, node) {
+  async lastTouched(dir, node, st = linkedWorktree(dir)) {
     const times = [node?.updated, node?.lastTs].filter(Number.isFinite);
-    let gitDir = gitDirOf(dir);
-    if (!gitDir) {
+    let gitDir = st ? st.gitDir ?? null : gitDirOf(dir);
+    if (!st && !gitDir) {
       const gd = await this.o.wt.g(dir, 'rev-parse', '--absolute-git-dir');
       if (gd.code === 0) gitDir = gd.stdout.trim();
     }
@@ -435,6 +494,61 @@ export class Janitor {
     return out;
   }
 
+  /**
+   * The commits of one repository's worktrees that are neither pushed nor
+   * merged, with one git call for all of them: a Set, null
+   * when git could not say. Asked once per pass. "Merged" counts every branch
+   * `inspect` might accept for any of them, so a commit in the Set is one
+   * inspect would keep; one not in it still has to pass inspect.
+   */
+  unsafeTips(common, pass) {
+    pass.repos ??= new Map();
+    if (!pass.repos.has(common)) pass.repos.set(common, (async () => {
+      const mine = (pass.dirs ?? []).map((d) => ({ dir: d, st: linkedWorktree(d) })).filter((x) => x.st?.common === common);
+      const targets = this.o.nodes().filter((n) => n.target && mine.some((x) => samePath(x.dir, n.worktree))).map((n) => n.target);
+      const main = worktreesFromFiles(mine[0]?.dir ?? common);
+      if (!main) return null;
+      const safe = [...new Set([...targets, main[0].branch, 'main', 'master'].filter(Boolean).map((b) => branchCommit(common, b)).filter(Boolean))];
+      const lost = new Set();
+      const tips = [...new Set(mine.map((x) => x.st.tip))];
+      for (let i = 0; i < tips.length; i += TIPS_PER_CALL) {
+        const some = tips.slice(i, i + TIPS_PER_CALL);
+        const r = await this.o.wt.g(main[0].path, 'rev-list', '--ignore-missing', ...some, '--not', '--remotes', ...safe);
+        if (r.code !== 0) { this.log(`WARNING janitor: git rev-list failed in ${main[0].path}, asking about each worktree instead: ${r.stderr.trim().slice(0, 200)}`); return null; }
+        const out = new Set(r.stdout.split('\n').map((l) => l.trim()));
+        for (const t of some) if (out.has(t)) lost.add(t);
+      }
+      return lost;
+    })());
+    return pass.repos.get(common);
+  }
+
+  /**
+   * Why this linked worktree must be kept, for as few git calls as possible, or
+   * null: nothing found, so the caller must `inspect` it before anything else.
+   * Only ever a reason to KEEP: no answer from here can remove a worktree.
+   *
+   * Dirty is remembered with the state of the files that made it so: while
+   * those, the index, HEAD and the ignore rules are as they were, git would say
+   * the same. Not used when the disk is low (`fresh`), nor past RECHECK_MS.
+   */
+  async keepWhy(dir, st, known, { fresh, pass }) {
+    const busy = IN_PROGRESS.find((f) => existsSync(join(st.gitDir, f))) ?? null;
+    const early = keepReason({ busy, locked: existsSync(join(st.gitDir, 'locked')), merged: 'not asked yet' });
+    if (early) return early;
+    if ((await this.unsafeTips(st.common, pass))?.has(st.tip)) return keepReason({});
+    const sigOf = (files) => JSON.stringify([gitStamp(st), files.map((f) => [f, stamp(join(dir, f))])]);
+    const d = known.dirty;
+    if (d && !fresh && this.now() - d.at < RECHECK_MS && sigOf(d.files) === d.sig) return d.why;
+    known.dirty = null;
+    const dirty = await this.o.wt.dirtyAll(dir);
+    const why = dirty.length ? keepReason({ dirty }) : null;
+    // Git quotes a name with a space. One with escapes, or "old -> new", is not a path as it stands: not used.
+    const files = dirty.map((f) => f.replace(/^"([^"\\]*)"$/, '$1')).filter((f) => !f.startsWith('"') && !f.includes(' -> ')).slice(0, 100);
+    if (files.length) known.dirty = { why, files, sig: sigOf(files), at: this.now() };
+    return why;
+  }
+
   /** One pass. Single flight: a second call while one runs gets the same promise. */
   run(opts = {}) {
     if (this.running) return this.running;
@@ -444,12 +558,16 @@ export class Janitor {
 
   async pass({ aggressive = false, reason = 'scheduled' } = {}) {
     const mode = this.o.mode();
-    const sum = { at: this.now(), reason, mode, aggressive, removed: 0, cleaned: 0, kept: 0, skipped: 0, freed: 0, would: 0, items: [], orphans: [], errors: [] };
+    const sum = { at: this.now(), reason, mode, aggressive, removed: 0, cleaned: 0, kept: 0, skipped: 0, broken: 0, freed: 0, would: 0, items: [], orphans: [], errors: [] };
     if (mode === 'off') { this.last = { ...sum, off: true }; return this.last; }
     const dry = mode === 'dry';
     const nodes = this.o.nodes();
-    const pass = {};   // the reaper's own notes for this pass (one process list for all worktrees)
-    for (const { dir, project } of await this.scan()) {
+    const found = await this.scan();
+    // Notes for this pass: the reaper's (one process list for all worktrees) and one commit check per repository.
+    const pass = { dirs: found.map((x) => x.dir) };
+    const keys = new Set(pass.dirs.map((d) => WorktreeLocks.key(d)));
+    for (const k of this.known.keys()) if (!keys.has(k)) this.known.delete(k);
+    for (const { dir, project } of found) {
       const node0 = nodes.find((n) => n.worktree && samePath(n.worktree, dir)) ?? null;
       const item = { dir, project, sid: node0?.sid ?? null, state: node0?.state ?? 'orphan' };
       try {
@@ -468,7 +586,7 @@ export class Janitor {
     }
     await this.measure();
     this.last = sum;
-    this.log(`janitor (${reason}${aggressive ? ', aggressive' : ''}${dry ? ', DRY RUN' : ''}): ${sum.removed} released, ${sum.cleaned} build outputs cleaned, ${sum.kept} kept, ${sum.skipped} skipped; ${dry ? `would free ${fmtGB(sum.would)}` : `freed ${fmtGB(sum.freed)}`}${sum.errors.length ? `; ${sum.errors.length} error(s): ${sum.errors.slice(0, 3).join('; ')}` : ''}`);
+    this.log(`janitor (${reason}${aggressive ? ', aggressive' : ''}${dry ? ', DRY RUN' : ''}): ${sum.removed} released, ${sum.cleaned} build outputs cleaned, ${sum.kept} kept, ${sum.skipped} skipped${sum.broken ? ` (${sum.broken} of them left-over folders that are no git worktree, left alone)` : ''}; ${dry ? `would free ${fmtGB(sum.would)}` : `freed ${fmtGB(sum.freed)}`}${sum.errors.length ? `; ${sum.errors.length} error(s): ${sum.errors.slice(0, 3).join('; ')}` : ''}`);
     return sum;
   }
 
@@ -485,20 +603,29 @@ export class Janitor {
     if (this.now() - last < (this.o.graceMs ?? GRACE_MS)) return skip(`its worker was messaged or resumed in the last ${Math.round((this.o.graceMs ?? GRACE_MS) / 60_000)} min`);
     // Nothing works here any more: whatever still runs in it is a leftover (dev servers, test runners, browsers).
     if (this.o.reap) { try { await this.o.reap(dir, node, pass); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
-    const age = this.now() - await this.lastTouched(dir, node);
+    const st = linkedWorktree(dir);
+    const age = this.now() - await this.lastTouched(dir, node, st);
     const releaseAfter = this.o.releaseAfterMs ?? RELEASE_AFTER_MS;
     if (!aggressive && age < releaseAfter) return skip(`touched in the last ${fmtDur(releaseAfter)}`);
+    if (st?.broken) { sum.broken += 1; return skip(`not a git worktree: ${st.broken}`); }
+    if (!this.known.has(key)) this.known.set(key, {});
+    const known = this.known.get(key);
     let info = null;
+    let keep = null;
+    // Gone since the scan (its worker's own release): nothing to ask, releaseWorktree records it.
+    if (existsSync(dir)) try {
+      if (st) keep = await this.keepWhy(dir, st, known, { fresh: aggressive, pass });
+      // Nothing speaks against removal so far: git is asked about everything, now, whatever was known before.
+      if (!keep) { info = await inspect(this.o.wt, dir, { targets: [node?.target] }); if (!info.isMain) keep = keepReason(info); }
+    } catch (e) { return skip(e.message); }
     if (!node && !aggressive) {
       // An orphan: released only when nothing on it can be lost; otherwise left exactly as it is and reported.
-      try { info = await inspect(this.o.wt, dir); } catch (e) { return skip(e.message); }
-      const why = info.isMain ? 'the main checkout' : info.dirty.length ? `dirty: ${info.dirty.length} uncommitted/untracked file(s)` : info.busy ? `a ${info.busy} is in progress`
-        : info.locked ? 'locked' : (!info.pushed.length && !info.merged) ? 'unmerged: its commits are on no remote branch and not merged' : null;
+      const why = info?.isMain ? 'the main checkout' : keep?.replace(/^unpushed:/, 'unmerged:');
       if (why) { sum.orphans.push({ dir, project: item.project, why }); return skip(`orphan, left alone: ${why}`); }
     }
     // Kept worktrees (dirty, unmerged) lose their build outputs only after buildCleanAfterMs, or when the disk is low.
     const cleanBuild = aggressive || age >= (this.o.buildCleanAfterMs ?? BUILD_CLEAN_AFTER_MS);
-    const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, cleanBuild, info, log: this.log });
+    const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, cleanBuild, info, keep, memo: aggressive ? null : known.builds ??= {}, log: this.log });
     sum.items.push({ ...item, action: r.action, why: r.why ?? null, freed: r.freed, would: r.would, text: r.text });
     if (r.action === 'removed') { sum.removed += 1; if (!dry && node) this.o.onReleased?.(node, r); }
     else if (r.action === 'cleaned') sum.cleaned += 1;

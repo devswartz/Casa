@@ -83,3 +83,46 @@ export function gitDirOf(dir) {
   const r = findRepo(dir);
   return r?.gitDir ?? null;
 }
+
+/** The commit a branch ("refs/heads/x") points at: its own file, then packed-refs. null when there is none; throws on anything unusual. */
+function refCommit(common, ref) {
+  let v = null;
+  try { v = read(join(common, ref)).trim(); } catch (e) { if (!['ENOENT', 'EISDIR', 'ENOTDIR'].includes(e.code)) throw e; }
+  if (v == null) {
+    let packed = '';
+    try { packed = read(join(common, 'packed-refs')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    v = packed.split(/\r?\n/).find((l) => l.endsWith(` ${ref}`))?.split(' ')[0] ?? null;
+  }
+  if (v != null && !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(v)) throw new Error('unusual ref');
+  return v;
+}
+
+/** The commit a branch of this repository points at; null when it does not exist; its full ref name when only git can say (a symbolic ref). */
+export function branchCommit(common, branch) {
+  try { return refCommit(common, `refs/heads/${branch}`); } catch { return `refs/heads/${branch}`; }
+}
+
+/**
+ * What a folder that should be a linked worktree is, from git's files:
+ *   { broken: why }              git cannot work in it as a worktree: no .git of its own,
+ *                                or one naming a git dir that no longer exists
+ *   { gitDir, common, tip }      a linked worktree and the commit it is at
+ *   null                         anything else (a main checkout, unusual, unreadable): ask git
+ */
+export function linkedWorktree(dir) {
+  try {
+    const dot = join(dir, '.git');
+    let st;
+    try { st = statSync(dot); } catch (e) { return e.code === 'ENOENT' && statSync(dir).isDirectory() ? { broken: 'it has no .git' } : null; }
+    if (!st.isFile()) return null;
+    const m = /^gitdir: (.+)$/.exec(read(dot));
+    if (!m) return null;
+    const target = resolve(dir, m[1]);
+    try { statSync(target); } catch (e) { return e.code === 'ENOENT' ? { broken: `its git dir ${target} no longer exists` } : null; }
+    const repo = findRepo(dir);
+    if (!repo || repo.gitDir === repo.common) return null;
+    const branch = headBranch(repo.gitDir);
+    const tip = branch ? refCommit(repo.common, `refs/heads/${branch}`) : read(join(repo.gitDir, 'HEAD')).trim();
+    return tip ? { gitDir: repo.gitDir, common: repo.common, tip } : null;
+  } catch { return null; }
+}

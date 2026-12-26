@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -543,4 +543,116 @@ test('housekeeping: the runner sweeps only its own old temp entries; cleanup scr
   assert.equal(existsSync(done), false);
   assert.ok(existsSync(busy));
   assert.ok(!s.items.some((i) => i.dir.includes(CLEANUP_DIR)));
+});
+
+/** Every git call a janitor makes from now on, as "status", "rev-list", ... */
+function gitCalls(f) {
+  const calls = [];
+  const real = f.wt.git;
+  f.wt.git = (args, o) => { calls.push(args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c')); return real(args, o); };
+  return calls;
+}
+const base = (i) => i.dir.split(/[\\/]/).at(-1);
+const itemsOf = (s) => Object.fromEntries(s.items.map((i) => [base(i), i]));
+const doneNode = (f, w) => ({ sid: base({ dir: w.path }), state: 'done', worktree: w.path, branch: w.branch, target: 'main', repo: f.repo, updated: OLD });
+
+test('process starts: one git call per repository, not per worktree; left-over folders and unchanged dirty worktrees cost none', async () => {
+  const f = makeRepo();
+  const nodes = [];
+  const make = async (id) => { const w = await f.wt.create({ top: f.repo, project: 'proj', id, task: 't', fromBranch: 'main' }); nodes.push(doneNode(f, w)); return w; };
+  for (let i = 0; i < 6; i++) { const w = await make(`unmg000${i}`); commitIn(w.path, `f${i}`, 'x', 'work'); age(w.path); }
+  git(f.repo, 'pack-refs', '--all');   // branches read from packed-refs too
+  for (let i = 0; i < 3; i++) { const w = await make(`drty000${i}`); put(w.path, 'new file.txt', 'wip'); age(w.path); }
+  const root = join(f.base, 'worktrees', 'proj');
+  mkdirSync(join(root, 'nogit001', 'src'), { recursive: true });
+  put(join(root, 'gone0001'), '.git', `gitdir: ${f.repo}/.git/worktrees/gone0001\n`);
+  for (const d of ['nogit001', 'gone0001']) utimesSync(join(root, d), OLD / 1000, OLD / 1000);
+  const { j } = janitor(f, nodes);
+  const calls = gitCalls(f);
+  const s1 = await j.run();
+  assert.deepEqual([...calls].sort(), ['rev-list', 'status', 'status', 'status']);
+  const by = itemsOf(s1);
+  assert.match(by.unmg0000.why, /^unpushed/);
+  assert.match(by.drty0000.why, /^dirty: 1 /);
+  assert.match(by.nogit001.why, /not a git worktree: it has no \.git/);
+  assert.match(by.gone0001.why, /not a git worktree: its git dir .* no longer exists/);
+  assert.equal(s1.kept, 9);
+  assert.equal(s1.broken, 2);
+  calls.length = 0;
+  const s2 = await j.run();
+  assert.deepEqual(calls, ['rev-list']);
+  assert.deepEqual(s2.items.map((i) => [i.action, i.why]), s1.items.map((i) => [i.action, i.why]));
+  // Disk low: nothing remembered is used.
+  calls.length = 0;
+  await j.run({ aggressive: true });
+  assert.equal(calls.filter((c) => c === 'status').length, 3);
+  assert.ok(nodes.every((n) => existsSync(n.worktree)) && existsSync(join(root, 'nogit001', 'src')));
+});
+
+test('a remembered "dirty" ends when the worktree changes, and a removal always asks git afresh', async () => {
+  const f = await fixture('chng0001');
+  git(f.repo, 'merge', '-q', '--ff-only', f.w.branch);
+  put(f.w.path, 'wip.txt', 'wip');
+  put(f.w.path, 'src/a.rs', 'edited');
+  age(f.w.path);
+  const { j } = janitor(f, [doneNode(f, f.w)]);
+  assert.match((await j.run()).items[0].why, /^dirty: 2 /);
+  rmSync(join(f.w.path, 'wip.txt'));
+  assert.match((await j.run()).items[0].why, /^dirty: 1 /);
+  git(f.w.path, 'checkout', '--', 'src/a.rs');
+  age(f.w.path);
+  // Dirty again in the moment between the janitor's look and the removal: git's fresh answer keeps it.
+  const real = f.wt.dirtyAll.bind(f.wt);
+  let n = 0;
+  f.wt.dirtyAll = (d) => { n += 1; if (n === 2) put(d, 'late.txt', 'late'); return real(d); };
+  const s = await j.run();
+  assert.equal(n, 2);
+  assert.match(s.items[0].why, /^dirty: 1 /);
+  assert.equal(readFileSync(join(f.w.path, 'late.txt'), 'utf8'), 'late');
+  f.wt.dirtyAll = real;
+  rmSync(join(f.w.path, 'late.txt'));
+  const calls = gitCalls(f);
+  assert.equal((await j.run()).items[0].action, 'removed');
+  assert.ok(['rev-parse', 'status', 'merge-base', 'worktree'].every((c) => calls.includes(c)), calls.join());
+});
+
+test('unmerged: released in the pass after its merge or push; a target that is a symbolic ref counts; a failing rev-list falls back to asking per worktree', async () => {
+  const f = await fixture('late0001');
+  const b = await f.wt.create({ top: f.repo, project: 'proj', id: 'push0001', task: 'p', fromBranch: 'main' });
+  commitIn(b.path, 'p.txt', 'p', 'p');
+  const c = await f.wt.create({ top: f.repo, project: 'proj', id: 'syml0001', task: 's', fromBranch: 'main' });
+  commitIn(c.path, 's.txt', 's', 's');
+  git(f.repo, 'branch', 'rel', c.branch);
+  for (const w of [f.w, b, c]) age(w.path);
+  const nodes = [f.w, b, c].map((w) => doneNode(f, w));
+  const { j } = janitor(f, nodes);
+  assert.equal((await j.run()).removed, 0);
+  git(f.repo, 'symbolic-ref', 'refs/heads/alias', 'refs/heads/rel');
+  nodes[2].target = 'alias';
+  git(f.repo, 'push', '-q', 'origin', b.branch);
+  const by = itemsOf(await j.run());
+  assert.equal(by.late0001.action, 'kept');
+  assert.equal(by.push0001.action, 'removed', by.push0001.why);
+  assert.equal(by.syml0001.action, 'removed', by.syml0001.why);
+  const real = f.wt.git;
+  f.wt.git = (args, o) => (args[0] === 'rev-list' ? { code: 128, stdout: '', stderr: 'synthetic' } : real(args, o));
+  assert.match(itemsOf(await j.run()).late0001.why, /^unpushed/);
+  git(f.repo, 'merge', '-q', '--ff-only', f.w.branch);
+  assert.equal(itemsOf(await j.run()).late0001.action, 'removed');
+});
+
+test('build outputs: a tracked dist/ is asked about once; a new ignored folder is found and cleaned', async () => {
+  const f = await fixture('bild0001');
+  put(f.w.path, 'dist/app.js', 'x'); git(f.w.path, 'add', 'dist'); git(f.w.path, 'commit', '-q', '-m', 'dist');
+  age(f.w.path);
+  const { j } = janitor(f, [doneNode(f, f.w)]);
+  assert.equal((await j.run()).cleaned, 1);
+  await j.run();
+  const calls = gitCalls(f);
+  assert.equal((await j.run()).kept, 1);
+  assert.deepEqual(calls, ['rev-list']);
+  put(f.w.path, 'web/node_modules/p/i.js', 'x');
+  assert.equal((await j.run()).cleaned, 1);
+  assert.equal(existsSync(join(f.w.path, 'web/node_modules')), false);
+  assert.ok(existsSync(join(f.w.path, 'dist/app.js')));
 });

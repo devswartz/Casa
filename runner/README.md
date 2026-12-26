@@ -205,12 +205,32 @@ included; not what those start in turn (a session's shells, git's helpers).
 | source | when | processes |
 |---|---|---|
 | node process count (Windows) | every 10 min; 2 min while busy | 1 tasklist |
-| janitor | every 60 min, and at most every 15 min while the disk is low | 1 process list, 4 to 7 git per idle worktree |
+| janitor | every 60 min, and at most every 15 min while the disk is low | 1 process list, 1 git per repository with idle worktrees; per worktree see "Janitor passes" below |
 | a worker ends or is released | per event | 1 process list; with leftovers 1 taskkill per process and a second list; git for the release |
 | start, report, merge, hand-off | per event | git |
 | kill guard | once per runner start | 1 process list |
 | terminal session list on the Claude page | every 30 s while it is open | none (git only for unusual repositories: bare, submodule, `core.worktree`, config includes) |
 | disk measurement, CPU load | 5 min, 30 s | none |
+
+**Janitor passes.** On 2026-12-26 one pass over 593 folders started 1642
+processes: 459 of the folders were no git worktrees any more (2 failing git
+calls each), and each of the 122 real ones took 5 to 7. Now:
+
+- A folder without a `.git`, or whose git dir is gone, is recognised from the
+  files: no git. It is left alone, and the pass's log line counts them.
+- Whether commits are pushed or merged is one `git rev-list` per repository
+  and pass, for all its worktrees. An unmerged one costs nothing more.
+- `git status` runs only for a merged or pushed worktree. One found dirty is
+  not asked about again while the files that made it dirty, its index, HEAD and
+  ignore rules are unchanged (at most 24 h; never when the disk is low).
+- `git clean -n` runs only when a folder named like build output exists, and
+  not again while git's answer was "none" and nothing changed (also 24 h).
+
+What is remembered (in memory only) can only KEEP a worktree. Before a removal
+git is always asked everything afresh (`inspect`), then status once more, then
+`git worktree remove` without `--force`. A release costs about 10 git, once.
+Measured on a copy of that situation: 1613 starts per pass before; 26 for the
+first pass after a runner start and 4 for later ones now.
 
 **Settings that lower it without code:**
 
