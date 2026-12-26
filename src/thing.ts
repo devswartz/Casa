@@ -320,7 +320,8 @@ export function climateDetail(ha: HaClient, s: HaState): ClimateDetail {
   const hold = kind === 'range' ? `holding ${Math.round(low!)}–${Math.round(high!)}${unit}`
     : kind === 'single' ? `set to ${Math.round(single!)}${unit}`
       : '';
-  const sub = [headline, hold].filter(Boolean).join(' · ');
+  // Away's numbers are the thermostat's own, so the line says whose they are.
+  const sub = [a.preset_mode === 'away' && headline !== 'Offline' ? 'Away' : '', headline, hold].filter(Boolean).join(' · ');
   const hum = num(a.current_humidity);
 
   return {

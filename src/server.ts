@@ -3,7 +3,7 @@ import { WebSocketServer, type WebSocket as WS } from 'ws';
 import { env, loadPolicy, loadUsers } from './config.js';
 import { Audit } from './audit.js';
 import { HaClient, type HaState } from './ha.js';
-import { presetFailure, upstreamDetail } from './climate-confirm.js';
+import { awayRefusal, presetFailure, upstreamDetail } from './climate-confirm.js';
 import { AuthError, bearerFrom, hasFreshStepUp, verifyToken, type Principal } from './auth.js';
 import {
   FLOW, SESSION_TTL_SEC, SID, Sessions, clearCookie, readCookie, sameState, setCookie,
@@ -903,6 +903,11 @@ app.post<{ Body: ActionBody }>('/api/v1/action', async (req, reply) => {
   const domain = domainOf(entityId);
   // A service may be given bare ("turn_on") or qualified ("light.turn_on").
   const service = body.service.includes('.') ? body.service.split('.')[1]! : body.service;
+  const away = awayRefusal(ha, entityId, service);
+  if (away) {
+    audit.log({ ...base, decision: 'allow', reason: away, ms: Date.now() - started });
+    return reply.code(409).send({ ok: false, upstream_status: null, detail: away });
+  }
   let upstream: { status: number; body: unknown };
   try {
     upstream = await ha.callService(domain, service, call.data);

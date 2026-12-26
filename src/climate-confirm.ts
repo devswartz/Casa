@@ -91,6 +91,25 @@ export async function presetFailure(
     : `Home Assistant accepted the request, but nothing changed within ${Math.round(waitMs / 1000)} seconds.`}`;
 }
 
+/** What the myicomfort integration drops without a word while Away is on. */
+const DROPPED_WHILE_AWAY: Record<string, string> = {
+  set_temperature: 'temperature', set_fan_mode: 'fan', set_hvac_mode: 'mode',
+};
+
+/**
+ * Before a climate call: why it would do nothing, or null. While Away is on,
+ * myicomfort returns from these services without sending anything, and Home
+ * Assistant answers 200, so a lower temperature looked accepted and never was.
+ * `states` may be old while the connection is down; then nothing is claimed.
+ */
+export function awayRefusal(ha: Pick<HaClient, 'states' | 'registryOf' | 'connected'>, entityId: string, service: string): string | null {
+  const what = DROPPED_WHILE_AWAY[service];
+  if (!what || !entityId.startsWith('climate.') || !ha.connected) return null;
+  const a = ha.states.get(entityId)?.attributes;
+  if (a?.preset_mode !== 'away' || ha.registryOf(entityId)?.platform !== 'myicomfort') return null;
+  return `${String(a.friendly_name ?? entityId)} is on Away, which uses the settings stored on the thermostat itself, so the ${what} was not changed. Turn Away off first, or change the Away settings on the thermostat.`;
+}
+
 /** What HA said about a refused call (`{message}`), or its bare status. */
 export function upstreamDetail(status: number, body: unknown): string {
   const m = (body as { message?: unknown } | null)?.message;

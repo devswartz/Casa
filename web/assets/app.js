@@ -474,6 +474,7 @@ async function thingClick(ev) {
     else t.value = data.temperature;
     paintThing();
     if (await act(id, 'set_temperature', data)) setTimeout(refreshThing, 1500);
+    else if (S.view === 'home' && THING.id === id) refreshThing();   // the number never moved
   }
 }
 

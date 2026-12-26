@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join } from 'node:path';
-import { presetFailure, upstreamDetail } from '../dist/climate-confirm.js';
+import { awayRefusal, presetFailure, upstreamDetail } from '../dist/climate-confirm.js';
 import { climateDetail } from '../dist/thing.js';
 import { actionFailure } from '../web/assets/thing-view.js';
 import { browserTest, pw } from './browser.mjs';
@@ -115,9 +115,25 @@ test('the wording of a refusal', () => {
   assert.equal(actionFailure('Lamp', null), 'That did not work. Lamp is unchanged.');
 });
 
+test('while Away is on, what the integration would silently drop is refused with the reason', () => {
+  for (const [service, what] of [['set_temperature', 'temperature'], ['set_fan_mode', 'fan'], ['set_hvac_mode', 'mode']]) {
+    assert.match(awayRefusal(fakeHa({ preset: 'away' }), ID, service), new RegExp(`ComfortSync is on Away.*the ${what} was not changed`));
+  }
+  assert.equal(awayRefusal(fakeHa({ preset: 'away' }), ID, 'set_preset_mode'), null, 'Away can be turned off');
+  assert.equal(awayRefusal(fakeHa(), ID, 'set_temperature'), null, 'not on Away');
+  assert.equal(awayRefusal({ ...fakeHa({ preset: 'away' }), connected: false }, ID, 'set_temperature'), null, 'the preset may be old');
+  assert.equal(awayRefusal({ ...fakeHa({ preset: 'away' }), registryOf: () => ({ platform: 'ecobee' }) }, ID, 'set_temperature'), null, 'others accept it');
+});
+
+test('the page says the numbers are Away\'s', () => {
+  const ha = fakeHa({ preset: 'away' });
+  assert.equal(climateDetail(ha, ha.states.get(ID)).sub, 'Away · Idle · holding 62–85°F');
+});
+
 test('both ways to call a service check the preset', () => {
   for (const f of ['server.ts', 'chat.ts']) {
     assert.match(readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8'), /await presetFailure\(/, f);
+    assert.match(readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8'), /= awayRefusal\(/, f);
   }
 });
 const WEB = new URL('../web/', import.meta.url).pathname;
@@ -166,6 +182,15 @@ browserTest('in a browser: a refused Away puts the chip back AND keeps the reaso
     await page.waitForTimeout(100);
     assert.match(await chip.getAttribute('class'), /\bsel\b/);
     assert.equal(await page.locator('.banner').count(), 0, 'the old failure is gone');
+
+    // A temperature tap that is refused goes back to the real number.
+    detail = 'ComfortSync is on Away.';
+    const low = page.locator('.setrow', { hasText: 'Low' }).locator('b');
+    assert.match(await low.innerText(), /62/);
+    await page.locator('[data-temp="low:-1"]').click();
+    await page.locator('#view-home > .banner').waitFor();
+    await page.waitForFunction(() => /62/.test(document.querySelector('.setrow b').innerText));
+    assert.match(await page.locator('.banner').innerText(), /is on Away/);
   } finally { await browser.close(); srv.close(); }
 });
 

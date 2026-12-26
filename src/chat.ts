@@ -1,4 +1,4 @@
-import { presetFailure, upstreamDetail } from './climate-confirm.js';
+import { awayRefusal, presetFailure, upstreamDetail } from './climate-confirm.js';
 import Anthropic from '@anthropic-ai/sdk';
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
@@ -301,6 +301,8 @@ export class Chat {
         const data = (input.data as Record<string, unknown>) ?? {};
         const call = serviceData(id, data);
         if (call.refused !== undefined) { log('deny', id, call.refused); return { error: call.refused }; }
+        const away = awayRefusal(deps.ha, id, service);
+        if (away) { log('allow', id, away); return { ok: false, upstream_status: null, error: away }; }
         const since = Date.now();
         let res: { status: number; body: unknown };
         try {
