@@ -740,6 +740,64 @@ op `self_update {force?}`. The runner answers at once:
   commit. While an update runs, the runner refuses new sessions and usage
   probes.
 
+### Rollback guard for an unattended update (`src/guard.mjs`, Windows)
+
+The updater undoes a failure only BEFORE the restart. After exit 42 the
+supervisor starts whatever is on disk, for ever: new code that crashes at
+startup, hangs, or is never accepted by casa leaves the PC out of reach until
+somebody sits at it. For a PC nobody can get to, arm this by hand from a
+session on it (Git Bash), end the turn, then send the update:
+
+```
+cd /c/casa-runner/runner
+node src/guard.mjs arm            # [--minutes 10] [--expire 60] [--dir <runner folder>] [--log <runner.log>]
+node src/guard.mjs status         # or: disarm
+```
+
+**The first time**, when the code on that PC does not have it yet, run it from
+a copy taken out of git (outside every worktree; Node builtins only):
+
+```
+cd /c/casa-runner && git fetch origin && mkdir -p "$TEMP/casa-guard" &&
+git archive origin/main runner/src | tar -x -C "$TEMP/casa-guard" &&
+node "$TEMP/casa-guard/runner/src/guard.mjs" arm
+```
+
+`arm` must print `ARMED`; anything else is `NOT ARMED: <why>` and nothing is
+running. It first makes the same checks on the present runner that it will use
+on the new one (runner.log says connected, the process is found, its TCP
+connection to casa is seen, casa answers) and refuses if one fails. It keeps a
+copy of the present install in `runner/.deps-guard` (some hundred MB, deleted
+at the end), because the new code deletes old installs when it starts.
+
+The guard is one hidden process that outlives the session and holds the PC
+awake (`awake.mjs`). It looks every 10 s, and ends in one of these ways:
+
+| What it sees | What it does |
+|---|---|
+| New runner logged `connected to casa` (written on casa's `welcome`, so accepted), alive, connected 2 min without a break | `healthy`: exits, changes nothing |
+| `--minutes` after the checkout moved: not connected, and casa answers this PC | saves local edits (`guard.diff`), `git reset --hard` to the armed commit, its `node_modules` back, ends the new runner if one runs; the supervisor starts the old code. Waits up to 15 min for it to connect and logs that |
+| casa does not answer this PC | waits: that is not the new code's fault. 2 min more once it answers |
+| runner.log unreadable, silent, or about another process | asks the process list: the runner has a connection to casa, or the list cannot be read: does nothing. No runner, or one without a connection: rolls back |
+| No verdict 2 h after the deadline | `gave up`: changes nothing |
+| No update within `--expire`, or `disarm` | exits, changes nothing |
+
+It ends only a `node.exe` that runs this checkout's `src\main.mjs`, is a child
+of this checkout's `casa-runner.ps1`, and started before the checkout was put
+back. It rolls back once. It logs to `%LOCALAPPDATA%\casa-runner\guard.log`.
+
+**What it does not cover**: a reboot, sign-out or kill of the guard ends it
+(`status` says so); a supervisor that is itself dead is Task Scheduler's to
+restart (every 5 min); a runner that connects but works badly counts as
+healthy; files the newer runner wrote outside the checkout stay as they are.
+
+**Endpoint security** may object to: a hidden, detached node process; a hidden
+PowerShell with an encoded command that calls a Windows API (the awake
+helper); listing processes and TCP connections; copying `claude.exe` inside
+`runner/`; one process ending another. These are ordinary calls and nothing is
+disguised. If one is blocked, `arm` refuses or the log says so: report it, do
+not work around it.
+
 ## Dependencies: installs beside the live one, `node_modules` a junction
 
 **Never run `npm ci` inside a runner's `runner/`.** On 2026-12-09 the Work PC's

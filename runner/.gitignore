@@ -2,3 +2,4 @@
 /.deps/
 /node_modules.legacy-*
 /.node_modules.tmp-*
+/.deps-guard/
