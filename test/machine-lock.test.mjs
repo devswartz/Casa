@@ -151,9 +151,29 @@ test('a waiter that stopped asking leaves the line and is never given a lock', a
   await h.l.release(A, {});
   await h.l.tick();
   assert.deepEqual(h.l.status().machines[0].holds, [], 'B is not asking now');
-  await assert.rejects(h.take(C, 'screen'), code('busy', /ahead in line: Stavro/), 'but keeps its place for 30 s');
+  await assert.rejects(h.take(C, 'screen'), code('busy', /ahead in line: Stavro/), 'but keeps its place for a while');
   h.clock.t += WAITER_GONE_MS + 1;
   assert.equal((await h.take(C, 'screen')).state, 'held');
+});
+
+test('a waiter keeps its place through a runner restart; a dead one is dropped after the limit, or when its own wait is over', async () => {
+  const h = setup();
+  await h.take(A, 'screen', { ttl_s: 7200 });
+  await h.take(B, 'screen', { wait_s: 3600 });
+  const line = () => h.l.status().machines[0].waiting.map((w) => w.project);
+  // C asks on all the time; B's runner is away for two minutes.
+  for (let i = 0; i < 12; i++) { await h.take(C, 'screen', { wait_s: 3600 }); h.clock.t += 10_000; await h.l.tick(); }
+  assert.deepEqual(line(), ['Stavro', 'Notivelo']);
+  assert.equal((await h.take(B, 'screen', { wait_s: 3500 })).position, 1, 'back, at the same place');
+  for (let i = 0; i < 19; i++) { await h.take(C, 'screen', { wait_s: 3600 }); h.clock.t += 10_000; await h.l.tick(); }
+  assert.deepEqual(line(), ['Notivelo'], 'not back: gone');
+
+  const k = setup();
+  await k.take(A, 'screen'); await k.take(B, 'screen', { wait_s: 60 });
+  k.clock.t += 59_000; await k.l.tick();
+  assert.equal(k.l.status().machines[0].waiting.length, 1);
+  k.clock.t += 2000; await k.l.tick();
+  assert.equal(k.l.status().machines[0].waiting.length, 0);
 });
 
 test('a caller that hangs up stays out of the grant; release leaves the line; a different request goes to the back', async () => {
@@ -361,6 +381,31 @@ test('casa-lock through the runner relay to the real server: waits its turn, run
     assert.equal(r.status, 7, r.err); assert.match(r.out, /ran/);
     assert.deepEqual(h.l.status().machines, [], 'freed after the command');
   } finally { await relay.stop(); app.server.closeAllConnections(); await app.close(); }
+});
+
+test('a runner restart with two commands in line: both carry on, in the same order', async () => {
+  const { h, app } = await web();
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const dir = mkdtempSync(join(tmpdir(), 'casa-lock-restart-'));
+  const up = async () => { const r = new VaultRelay({ casa: () => ({ base: `http://127.0.0.1:${app.server.address().port}`, auth: 'Bearer pc' }), portFile: join(dir, 'relay-port') }); await r.start(); return r; };
+  let relay = await up();
+  const cli = (sid) => new Promise((r) => execFile('bash', [LOCK_SCRIPT_SRC, 'run', '--machine', 'homepc', '--lock', 'screen', '--reason', 'x', '--', 'sh', '-c', `echo ${sid.slice(0, 1)} >> order`], { cwd: dir, timeout: 30_000, env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, CASA_LOCK_RETRY_S: '0.2', ...relay.envFor(sid) } }, (e, out, err) => r({ status: e ? e.code : 0, err })));
+  const inLine = async (n) => { for (let i = 0; i < 500 && h.l.status().machines[0].waiting.length < n; i++) await nap(20); assert.equal(h.l.status().machines[0].waiting.length, n); };
+  try {
+    await h.take(C, 'screen');
+    const b = cli(B.sid); await inLine(1);
+    const a = cli(A.sid); await inLine(2);
+    const s = relay.server; relay.stop(); s.closeAllConnections();
+    for (let i = 0; i < 500 && [...h.l.seen.values()].some((x) => x.open); i++) await nap(20);   // casa saw both hang up
+    await h.l.release(C, {});           // free while nobody can ask: given to nobody
+    await nap(500); await h.l.tick();
+    assert.equal(h.l.status().machines[0].holds.length, 0);
+    await inLine(2);
+    relay = await up();
+    for (const r of await Promise.all([b, a])) assert.equal(r.status, 0, r.err);
+    assert.equal(readFileSync(join(dir, 'order'), 'utf8'), 'b\na\n');
+    assert.deepEqual(h.l.status().machines, []);
+  } finally { relay.stop(); app.server.closeAllConnections(); await app.close(); }
 });
 
 // ------------------------------------------------------ the Claude page ---

@@ -16,6 +16,9 @@
 #   --machine  homepc, workpc, ct105 or the PC's name (default: the machine this runs on)
 #   --wait, --ttl   90 (seconds), 90s, 20m or 2h. ttl: 1m to 2h. wait: up to 4h.
 #
+# A runner update or a casa deploy does not end a wait or a hold: the command keeps asking
+# (acquire and run for as long as they may wait, renew and release for 5 minutes).
+#
 # First come, first served. A lock ends by itself at its time limit; only you, Devon or that
 # limit frees it. Do not take gpu for harness or image jobs: those queue by themselves.
 # One session has one hold per machine: a `run` inside a lock you already hold keeps it at
@@ -24,7 +27,7 @@
 # Works only inside a casa team session on a runner (the relay of casa-vault).
 # Exit: 0 done, 1 refused/taken/unreachable (reason on stderr), 2 usage, 3 not available here, 4 lock lost.
 set -u
-usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
+usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2; exit "${1:-2}"; }
 say() { echo "casa-lock: $1" >&2; }
 die() { say "$1"; exit "${2:-2}"; }
 
@@ -57,7 +60,7 @@ esac
 if [ "$cmd" = run ]; then
   [ $sep = 1 ] && [ $# -gt 0 ] || die "run what? casa-lock run --lock screen --reason why -- <command...>"
   [ -z "$ttl_s" ] || die "run takes no --ttl: it renews by itself"
-  ttl_s=180; wait_s=${wait_s:-1800}
+  ttl_s=600; wait_s=${wait_s:-1800}   # ttl: a runner update must fit in it
 elif [ $# -gt 0 ]; then die "unexpected argument: $1 (only run takes a command)"; fi
 
 url=${CASA_VAULT_URL:-}; tok=${CASA_VAULT_TOKEN:-}
@@ -79,7 +82,18 @@ ask() { # <action> [seconds to wait in line] [seconds for the answer]
   else body=$(cat "$out" 2>/dev/null); fi
 }
 
-mine=0; child=""; renewer=""
+# No answer, or the relay could not reach casa: a restart, not a refusal. Nothing is known, so nothing is taken as given.
+away() { [ "$code" = 000 ] || [ "$code" = 502 ] || [ "$code" = 504 ]; }
+pause() { sleep "${CASA_LOCK_RETRY_S:-3}" & wait $!; }
+ask_on() { # <action>: ask, again for up to 5 minutes while nobody answers
+  local end=$((SECONDS + ${CASA_LOCK_AWAY_S:-300})) told=0
+  while ask "$1"; away && [ $SECONDS -lt $end ]; do
+    [ $told = 1 ] || say "no answer, asking again for up to 5 minutes: $body"
+    told=1; pause
+  done
+}
+
+mine=0; got=0; child=""; renewer=""
 stop_child() { # the command and everything it started
   local p=$1 w=""
   [ -r "/proc/$p/winpid" ] && w=$(cat "/proc/$p/winpid")   # Git Bash: Windows programs do not get signals
@@ -93,7 +107,7 @@ finish() { # give back what this call took or asked for
   [ -n "$renewer" ] && kill -KILL -- "-$renewer" 2>/dev/null
   [ -n "$child" ] && stop_child "$child"
   if [ $mine = 1 ]; then
-    ask release
+    if [ $got = 1 ]; then ask_on release; else ask release; fi   # a place in line ends by itself soon
     if [ "$code" = 200 ]; then say "$body"
     elif [ "$code" != 409 ]; then say "casa could not be told to take it back (it ends at its time limit): $body"; fi
   fi
@@ -104,24 +118,26 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 take() { # stand in line until held, refused or out of time
-  local end=$((SECONDS + ${wait_s:-0})) left state text last="" down="" inline=0
+  local end=$((SECONDS + ${wait_s:-0})) left state text last="" told=0 inline=0
   while :; do
     left=$((end - SECONDS)); [ $left -gt 0 ] || left=0
     mine=1                                      # from here a stop must leave the line
     ask acquire "$left"
     if [ "$code" = 200 ]; then
-      down=""; state=${body%%$'\n'*}; text=${body#*$'\n'}
+      told=0; state=${body%%$'\n'*}; text=${body#*$'\n'}
       case "$state" in
         waiting) inline=1; [ "$text" = "$last" ] || say "$text"; last=$text; continue ;;
         already) [ $inline = 1 ] || mine=0 ;;   # held before this call: not ours to give back
         held) ;;
         *) die "the relay sent an answer this script does not understand" 1 ;;
       esac
-      say "holding $text"; return 0
+      got=1; say "holding $text"; return 0
     fi
-    if [ $inline = 1 ] && { [ "$code" = 000 ] || [ "$code" -ge 500 ]; }; then
-      down=${down:-$SECONDS}                    # casa may be restarting; the place in line is kept
-      if [ $((SECONDS - down)) -lt 90 ] && [ $SECONDS -lt $end ]; then sleep 3 & wait $!; continue; fi
+    # The runner or casa is restarting: wait it out; casa keeps the place in line for 3 minutes.
+    if [ $SECONDS -lt $end ] && { away || { [ $inline = 1 ] && [ "$code" -ge 500 ]; }; }; then
+      mine=$inline
+      [ $told = 1 ] || say "no answer, asking again until the wait is over: $body"
+      told=1; pause; continue
     fi
     # Refused: nothing was taken. No answer at the first try: nothing to take back either (and a
     # lock this session held before must stay).
@@ -132,7 +148,8 @@ take() { # stand in line until held, refused or out of time
 
 case "$cmd" in
   acquire) take; mine=0; exit 0 ;;
-  renew|release|status) ask "$cmd"; [ "$code" = 200 ] || die "$body" 1; printf '%s\n' "$body"; exit 0 ;;
+  renew|release) ask_on "$cmd"; [ "$code" = 200 ] || die "$body" 1; printf '%s\n' "$body"; exit 0 ;;
+  status) ask status; [ "$code" = 200 ] || die "$body" 1; printf '%s\n' "$body"; exit 0 ;;
 esac
 
 take
@@ -144,11 +161,11 @@ child=$!
 (
   trap - EXIT INT TERM HUP
   ok=$SECONDS
-  pause=$every
-  while sleep "$pause"; do
+  nap=$every
+  while sleep "$nap"; do
     ask renew "" 20
-    if [ "$code" = 200 ]; then ok=$SECONDS; pause=$every; continue; fi
-    [ "$every" = 45 ] && pause=10
+    if [ "$code" = 200 ]; then ok=$SECONDS; nap=$every; continue; fi
+    [ "$every" = 45 ] && nap=10
     # Gone for certain, or casa could not be asked until our time ran out: then it may be somebody else's.
     if [ "$code" = 409 ] || [ $((SECONDS - ok)) -ge $((ttl_s - 50)) ]; then printf '%s' "$body" >"$tmp/lost"; stop_child "$child"; exit 0; fi
   done

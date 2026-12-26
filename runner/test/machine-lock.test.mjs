@@ -3,7 +3,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,7 +94,7 @@ test('tool: an outage while in line is waited out; a refusal, a first-call outag
   await assert.rejects(tool({}, { ...a, wait_s: 9999 }).r, /wait_s must be 0 to 1200/);
   await assert.rejects(tool({}, { action: 'steal' }).r, /action must be one of/);
   let t = 0;
-  await assert.rejects(tool({ acquire: [waiting(), down] }, { ...a, wait_s: 1200 }, { now: () => (t += 10_000) }).r, /cannot read its lock file.*still be in line/);
+  await assert.rejects(tool({ acquire: [waiting(), down] }, { ...a, wait_s: 1200 }, { now: () => (t += 10_000) }).r, /cannot read its lock file.*still be in line for up to 3 min/);
 });
 
 test('tool: a cancelled acquire gives back what it got, but not an older hold', async () => {
@@ -164,7 +164,7 @@ test('casa-lock run: waits, runs the command with its stdin and exit code, gives
   assert.match(r.stderr, /holding screen on homepc.*\ncasa-lock: released screen on Home PC\n$/);
   assert.deepEqual(casa.seen.map((s) => s.action), ['acquire', 'acquire', 'release']);
   const { wait_s, ...rest } = casa.seen[0].json;
-  assert.deepEqual(rest, { sid: 'wrk00000aaaa', machine: 'homepc', locks: 'screen', reason: 'UI test', ttl_s: '180' });
+  assert.deepEqual(rest, { sid: 'wrk00000aaaa', machine: 'homepc', locks: 'screen', reason: 'UI test', ttl_s: '600' });
   assert.equal(wait_s, '1800');
   assert.deepEqual(readdirSync(r.cwd), [], 'no temporary files left');
 });
@@ -228,6 +228,97 @@ test('casa-lock acquire, renew, release, status', async () => {
   assert.equal(l.status, 1); assert.equal(l.stdout, ''); assert.match(l.stderr, /freed by devon/);
   assert.equal((await run(['release', '--machine', 'homepc'], env)).stdout, 'released screen on Home PC\n');
   assert.equal((await run(['status'], env)).stdout, 'No lock is held and nobody waits.\n');
+});
+
+// ------------------------------------------------------ runner restarts ---
+/** A runner's relay that can be restarted: the old process's connections break, the new one has only its port file and credential. */
+async function restartable(plan) {
+  const casa = await fakeCasa(plan);
+  const portFile = join(mkdtempSync(join(tmpdir(), 'casa-relay-')), 'relay-port');
+  const logs = [];
+  const x = { casa, logs, portFile, relay: null,
+    async up() { x.relay = new VaultRelay({ casa: () => ({ base: casa.base, auth: AUTH }), portFile, log: (m) => logs.push(m) }); await x.relay.start(); },
+    down() { const s = x.relay.server; x.relay.stop(); s?.closeAllConnections(); } };
+  await x.up();
+  closers.push(() => x.down());
+  return { ...x, x, env: { ...x.relay.envFor('wrk00000aaaa'), CASA_LOCK_RETRY_S: '0.1' } };
+}
+
+test('runner restart: the relay has the same address and tokens; a taken port is said and replaced', async () => {
+  const { x, env, portFile, logs } = await restartable({});
+  const e = () => x.relay.envFor('wrk00000aaaa');
+  x.down(); await x.up();
+  assert.deepEqual([e().CASA_VAULT_URL, e().CASA_VAULT_TOKEN], [env.CASA_VAULT_URL, env.CASA_VAULT_TOKEN]);
+  assert.ok(!logs.some((m) => /WARNING/.test(m)));
+  x.down();
+  const thief = createServer(() => {}); await new Promise((r) => thief.listen(Number(new URL(env.CASA_VAULT_URL).port), '127.0.0.1', r));
+  closers.push(() => thief.close());
+  await x.up();
+  assert.notEqual(e().CASA_VAULT_URL, env.CASA_VAULT_URL);
+  assert.ok(logs.some((m) => /WARNING.*port \d+ is taken \(EADDRINUSE\)/.test(m)));
+  assert.equal(readFileSync(portFile, 'utf8'), `${new URL(e().CASA_VAULT_URL).port}\n`);
+  x.down(); writeFileSync(portFile, 'junk'); await x.up();
+  assert.match(e().CASA_VAULT_URL, /:\d+$/);
+});
+
+test('runner restart: a waiting run keeps asking and gets its lock, also when it began while the runner was down', async () => {
+  const a = await restartable({ acquire: [waiting(), 'hang', held()], release: [released] });
+  const r = start([...RUN, 'echo', 'ran'], a.env);
+  await until(() => a.casa.count('acquire') === 2);
+  a.x.down();
+  await until(() => /asking again until the wait is over/.test(r.err()));
+  assert.equal(a.casa.count('release'), 0, 'it did not leave the line');
+  await a.x.up();
+  const d = await r.done;
+  assert.equal(d.status, 0, d.stderr); assert.equal(d.stdout, 'ran\n');
+  assert.equal(d.stderr.match(/asking again/g).length, 1, 'said once');
+  assert.deepEqual(a.casa.seen.map((s) => s.action), ['acquire', 'acquire', 'acquire', 'release']);
+
+  const b = await restartable({ acquire: [held()], release: [released] });
+  b.x.down();
+  const s = start([...RUN, 'true'], b.env);
+  await until(() => /asking again/.test(s.err()));
+  await b.x.up();
+  assert.equal((await s.done).status, 0);
+  b.x.down();
+  const none = await run([...RUN.slice(0, 1), '--wait', '1', ...RUN.slice(1), 'touch', 'started'], b.env);
+  assert.equal(none.status, 1, 'never back within its wait: not started');
+  assert.match(none.stderr, /relay did not answer/);
+  assert.ok(!existsSync(join(none.cwd, 'started')));
+});
+
+test('runner restart: a running command is not stopped, its lock is renewed after it and given back even when the runner is down at the end', async () => {
+  const { casa, x, env } = await restartable({ acquire: [held()], renew: [[200, { hold: hold() }]], release: [released] });
+  const r = start([...RUN, 'bash', '-c', 'until [ -e stop ]; do sleep 0.05; done; echo finished'], { ...env, CASA_LOCK_RENEW_S: '0.1' });
+  await until(() => casa.count('renew') >= 1);
+  x.down();
+  await new Promise((d) => setTimeout(d, 500));
+  const n = casa.count('renew');
+  await x.up();
+  await until(() => casa.count('renew') > n);
+  x.down();
+  writeFileSync(join(r.cwd, 'stop'), '');
+  await until(() => /asking again for up to 5 minutes/.test(r.err()));
+  await x.up();
+  const d = await r.done;
+  assert.equal(d.status, 0, d.stderr); assert.equal(d.stdout, 'finished\n');
+  assert.equal(casa.count('release'), 1);
+});
+
+test('runner restart: a detached hold\'s renew and release wait for the runner; one that stays away is an error', async () => {
+  const { casa, x, env } = await restartable({ renew: [[200, { hold: hold() }]], release: [released] });
+  for (const [cmd, out] of [['renew', /^screen on homepc until/], ['release', /^released screen/]]) {
+    x.down();
+    const r = start([cmd, '--machine', 'homepc'], env);
+    await until(() => /asking again/.test(r.err()));
+    await x.up();
+    const d = await r.done;
+    assert.equal(d.status, 0, d.stderr); assert.match(d.stdout, out);
+  }
+  assert.equal(casa.seen.length, 2);
+  x.down();
+  const d = await run(['renew'], { ...env, CASA_LOCK_AWAY_S: '1' });
+  assert.equal(d.status, 1); assert.equal(d.stdout, ''); assert.match(d.stderr, /relay did not answer[^]*relay did not answer/);
 });
 
 test('casa-lock: usage errors ask nothing of casa; outside a team session it says so', async () => {

@@ -21,8 +21,12 @@ export const TTL = { defaultS: 15 * 60, minS: 60, maxS: 2 * 3600 };
 export const WAIT_MAX_S = 4 * 3600;
 /** One long poll; the caller asks again until it has the lock or its own wait is over. */
 export const POLL_MS = 25_000;
-/** A waiter that has not asked for this long is gone (the same as harnessd's). */
-export const WAITER_GONE_MS = 30_000;
+/**
+ * A waiter that has not asked for this long is gone. Long enough for its
+ * runner to restart (an update) and its session to be resumed and ask again;
+ * meanwhile it keeps its place but is given nothing.
+ */
+export const WAITER_GONE_MS = 180_000;
 export const TICK_MS = 5_000;
 export const LEASE_TTL_S = 120;
 const LEASE_RENEW_MS = 30_000;
@@ -202,7 +206,7 @@ export class MachineLocks {
   private sweep(): void {
     const now = this.now();
     const over = this.s.holds.filter((h) => h.expires <= now);
-    const gone = this.s.waiters.filter((w) => { const x = this.seen.get(w.id); return !x || (!x.open && now - x.at > WAITER_GONE_MS); });
+    const gone = this.s.waiters.filter((w) => { const x = this.seen.get(w.id); return !x || (!x.open && (now > w.until || now - x.at > WAITER_GONE_MS)); });
     if (!over.length && !gone.length) return;
     this.commit((s) => {
       s.holds = s.holds.filter((h) => h.expires > now);

@@ -312,7 +312,10 @@ export class Runner {
     this.ctxCfg = contextConfig(this.o.parentEnv, this.c, (m) => this.log(`WARNING ${m}`));
     this.log(`context: workers compact at ${this.ctxCfg.workerAt ? kTok(this.ctxCfg.workerAt) : 'Claude Code default'}, managers at ${this.ctxCfg.managerAt ? kTok(this.ctxCfg.managerAt) : 'Claude Code default'}, phone sessions at ${this.ctxCfg.phoneAt ? kTok(this.ctxCfg.phoneAt) : 'Claude Code default'}; managers nudged ${this.ctxCfg.nudgeAt ? `from ${kTok(this.ctxCfg.nudgeAt)}, every ${kTok(this.ctxCfg.nudgeEvery)}` : 'never'}; idle managers compacted ${this.ctxCfg.idleCompactAt && this.ctxCfg.idleCompactMin ? `from ${kTok(this.ctxCfg.idleCompactAt)} after ${this.ctxCfg.idleCompactMin} min` : 'never'}; told to rotate after ${this.ctxCfg.rotateHours || '∞'} h or ${this.ctxCfg.rotateCompactions || '∞'} compactions`);
     // casa-vault (src/vault.mjs): the 127.0.0.1 relay behind casa-vault, for team sessions. Started by startVault().
-    this.vault = o.vaultRelay !== undefined ? o.vaultRelay : (o.casaHttp ? new VaultRelay({ casa: () => ({ base: o.casaHttp.base, auth: o.casaHttp.auth }), log: this.log }) : null);
+    this.vault = o.vaultRelay !== undefined ? o.vaultRelay : (o.casaHttp ? new VaultRelay({
+      casa: () => ({ base: o.casaHttp.base, auth: o.casaHttp.auth }), log: this.log, valid: (sid) => this.tokenValid(sid),
+      portFile: this.o.configPath ? join(dirname(this.o.configPath), 'relay-port') : null,
+    }) : null);
     this.team = this.c.teams !== false ? this.makeTeam() : null;
     this.makeHygiene();
     this.makeProcGuard();
@@ -704,6 +707,16 @@ export class Runner {
     return sid && this.vault && this.team?.get(sid) ? sessionVaultEnv(env, this.vault.envFor(sid), { binDir: this.vaultBin }) : env;
   }
 
+  /**
+   * May this session's shell still use casa-vault and casa-lock? As long as
+   * the team has it: a process that ended (idle, an update, a restart) is not
+   * its end, and a command it left running may hold a machine lock.
+   */
+  tokenValid(sid) {
+    const n = this.team?.get(sid);
+    return !!n && (this.sessions.has(sid) || (!n.retired && (n.state === 'lost' || !FINISHED.includes(n.state))));
+  }
+
   /** The relay of casa-vault and casa-lock; a failure is logged and leaves sessions without casa-vault (it says so), never stops the runner. */
   async startVault() {
     if (!this.vault) return;
@@ -969,7 +982,7 @@ export class Runner {
       // A process replaced by a relaunch on another account (reusable) is not
       // the session ending: the new one carries on under the same sid.
       const current = this.sessions.get(sid) === s;
-      if (current) { this.sessions.delete(sid); this.vault?.revoke(sid); }
+      if (current) this.sessions.delete(sid);
       this.noteBusy();
       if (current) this.team?.sessionEnded(sid, s.status, { fault: s.faulted ?? null, detail: s.statusDetail ?? null });
       // Its memory scopes go (whatever the reap below misses inside them).

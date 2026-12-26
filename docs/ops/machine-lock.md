@@ -10,7 +10,8 @@ messages: take it, wait for it in line, see who has it.
 
 **Where it lives: casa's server** (`src/machine-lock.ts`), saved in
 `data/machine-locks.json`. Every runner already reaches casa, casa already
-knows each session's project and title, and locks survive a runner update.
+knows each session's project and title. Holds and the line survive a runner
+update and a casa deploy (see "Restarts").
 
 **Locks, per machine**
 
@@ -29,14 +30,34 @@ knows each session's project and title, and locks survive a runner update.
   waiting on machine B is ended by the time limits.)
 - **Time limit**: a hold lasts 15 minutes unless asked otherwise (1 to 120),
   and `renew` extends it. An agent that crashed or forgot is freed at that time.
-  `casa-lock run` renews by itself and uses 3 minutes.
+  `casa-lock run` renews by itself and uses 10 minutes.
 - **Waiting line**: first come, first served, per machine. A waiter gets its
   locks when they conflict with no holder and with nobody ahead of it, so a
   waiter for `quiet` is not overtaken for ever by `screen` users. A waiter that
-  stops asking for 30 s (its session died) leaves the line.
+  stops asking for 3 minutes (its session died), or whose own wait is over,
+  leaves the line. Until then it keeps its place but is given nothing.
 - **Never stolen.** Only three things free a lock: its holder, Devon (the Free
   button), or its time limit. A holder that lost it is told so, with when and
   why, at its next `renew` or `release`.
+
+**Restarts.** casa keys holds and places by session and machine, so what a
+restart can break is only the way to casa: the runner's 127.0.0.1 relay.
+
+- The relay listens on the same port after a restart (`relay-port` beside the
+  runner's `config.jsonc`), and a session's token is derived from the runner's
+  credential and the session id, so it stays the same and is stored nowhere. It
+  is good as long as the runner's team has the session, not only while its
+  process runs. If the port is taken, the runner logs a WARNING and uses another.
+- `casa-lock` treats "no answer" as a restart, not a refusal, and says so once:
+  `run` and `acquire` ask again until their wait is over, `renew` and `release`
+  for 5 minutes, a running `run` until its 10 minutes without a renewal are
+  nearly over. It never starts or keeps a command on a lock casa did not confirm.
+- A `machine_lock` tool call lives in the runner and is cut off with it; the
+  resumed session makes the same request again within 3 minutes and has its place.
+- Not kept: the place of a waiter whose runner is away longer than 3 minutes (it
+  then stands at the back), and its place in harnessd's own GPU line (30 s),
+  which only harness jobs can pass. A command that the restart itself kills is
+  not brought back; its lock ends at the time limit, or when its session releases it.
 
 **The harness GPU lock is reused, not copied.** harnessd on the Home PC already
 decides who has the GPU (`docs/image-3d-harness.md` §3.3) and its own jobs, the

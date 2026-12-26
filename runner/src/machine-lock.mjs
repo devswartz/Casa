@@ -10,8 +10,9 @@
  *     127.0.0.1 relay and per-session token (src/vault.mjs, POST /lock/<action>).
  *
  * casa answers one acquire within about 25 s: held, or still in line. Whoever
- * waits asks again with the rest of its wait; one that stops asking leaves
- * the line by itself.
+ * waits asks again with the rest of its wait; one that stops asking for
+ * PLACE_KEPT_S leaves the line by itself. A runner restart fits in that: the
+ * script waits it out, and a session resumed after it asks again.
  */
 import { call } from './library-save.mjs';
 
@@ -19,8 +20,8 @@ export const LOCKS_PATH = '/api/v1/locks/agent';
 export const LOCK_ACTIONS = Object.freeze(['acquire', 'renew', 'release', 'status']);
 /** The tool's longest wait in one call. */
 export const TOOL_WAIT_MAX_S = 20 * 60;
-/** casa may be restarting (a deploy): a waiter keeps its place meanwhile and asks again for this long. */
-export const OUTAGE_MS = 90_000;
+/** How long casa keeps a silent waiter's place (casa src/machine-lock.ts WAITER_GONE_MS). */
+export const PLACE_KEPT_S = 180;
 /** A poll is at most ~25 s, plus casa asking the harness for its GPU. */
 const TIMEOUT_MS = 120_000;
 const RETRY_MS = 3_000;
@@ -38,7 +39,7 @@ export function machineLockShape(z) {
     machine: z.string().optional().describe('casa runner id or name: "homepc", "workpc", "ct105" (default: the machine you run on; status: all)'),
     locks: z.array(z.enum(['screen', 'gpu', 'quiet'])).optional().describe('acquire: which locks, all or none'),
     reason: z.string().optional().describe('acquire: what for, in a few words; those who wait see it'),
-    wait_s: z.number().optional().describe(`acquire: how long to stand in line, 0-${TOOL_WAIT_MAX_S} s (default 0: refuse at once if taken)`),
+    wait_s: z.number().optional().describe(`acquire: how long to stand in line, 0-${TOOL_WAIT_MAX_S} s (default 0: refuse at once if taken). If a runner restart cuts the call off, make the same request again at once: your place is kept for ${PLACE_KEPT_S / 60} min`),
     ttl_s: z.number().optional().describe('acquire, renew: how long you may hold it from now, 60-7200 s (default 900)'),
   };
 }
@@ -120,7 +121,6 @@ export async function machineLock(o) {
   const t0 = now();
   const until = t0 + wait * 1000;
   let inLine = false;
-  let outage = null;
   for (;;) {
     const left = Math.max(0, Math.ceil((until - now()) / 1000));
     const raw = await casaLock(o, 'acquire', { ...at, locks: a.locks, reason: a.reason, wait_s: left, ...(a.ttl_s !== undefined ? { ttl_s: a.ttl_s } : {}) });
@@ -134,12 +134,11 @@ export async function machineLock(o) {
       const before = r.state === 'already' && !inLine;
       return { text: `${before ? 'You already held this; time limit extended' : 'You hold'}: ${r.text}\nRelease it (action "release") as soon as you are done; renew before the time is up.` };
     }
-    if (r.ok) { inLine = true; outage = null; continue; }
-    // In line and casa went away for a moment: the place is kept, ask again.
+    if (r.ok) { inLine = true; continue; }
+    // In line and casa went away (a deploy): ask again for as long as this call may wait.
     if (inLine && raw.status >= 500) {
-      outage ??= now();
-      if (now() - outage < OUTAGE_MS && now() < until) { await sleep(RETRY_MS, o.signal); continue; }
-      throw new Error(`${r.text}. You may still be in line for up to 30 s`);
+      if (now() < until) { await sleep(RETRY_MS, o.signal); continue; }
+      throw new Error(`${r.text}. You may still be in line for up to ${PLACE_KEPT_S / 60} min`);
     }
     throw new Error(r.text);
   }

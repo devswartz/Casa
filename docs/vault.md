@@ -200,10 +200,11 @@ worker shell ── casa-vault (bash + curl) ──► 127.0.0.1 relay in the ru
   must be a casa TEAM session (manager, worker, deploy) of THAT runner. A
   wrong bearer is 404; a phone chat or another runner's session is 403 and an
   audited denial.
-- **The relay** (`runner/src/vault.mjs`) listens on 127.0.0.1 on a random port.
+- **The relay** (`runner/src/vault.mjs`) listens on 127.0.0.1, on the same
+  port after a restart (`relay-port` beside the runner's `config.jsonc`).
   Every team session's environment gets `CASA_VAULT_URL`, `CASA_VAULT_TOKEN`
-  (24 random bytes, one per session, revoked when the session ends, new after a
-  runner restart) and the runner's own `bin/` directory (beside its
+  (one per session, derived from the runner's credential and the session id, so
+  the same after a runner restart; refused once the session is finished) and the runner's own `bin/` directory (beside its
   `config.jsonc`) first on `PATH` (`;`-separated `Path` on Windows). At every
   start the runner copies `scripts/casa-vault` there, alone and with LF line
   endings, so a CRLF Windows checkout still runs; on Windows Claude Code's

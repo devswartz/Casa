@@ -1657,10 +1657,11 @@ credential is ever on a runner: casa on CT117 holds the only login.
   into a file or command; never into chat or a report.
 - **Managers** (no shell): `mcp__casa__vault_search {query}` returns ids,
   names, types, usernames and folders, never a value.
-- **How:** `src/vault.mjs`'s `VaultRelay` listens on `127.0.0.1:<random>`
-  (started by `main.mjs` before the first session). Every TEAM session's env
-  (`makeEnv(account, compactAt, sid)`) gets `CASA_VAULT_URL`, `CASA_VAULT_TOKEN` (random,
-  one per session, revoked when the session ends) and `<config dir>/bin` first
+- **How:** `src/vault.mjs`'s `VaultRelay` listens on `127.0.0.1`, on a port kept in
+  `relay-port` beside the config so that it is the same after a restart (started by `main.mjs` before the first session). Every TEAM session's env
+  (`makeEnv(account, compactAt, sid)`) gets `CASA_VAULT_URL`, `CASA_VAULT_TOKEN`
+  (`<sid>.<HMAC of the runner's credential>`: the same after a restart, refused
+  once the team no longer has the session or it is finished) and `<config dir>/bin` first
   on `PATH` (`Path`, `;` on Windows). `startVault()` copies `scripts/casa-vault`
   there at every start, alone (nothing else of `scripts/` goes on PATH) and with
   LF line endings (Git for Windows checks out CRLF by default); Claude Code's
@@ -1682,7 +1683,8 @@ line and a time limit. casa's server keeps them; design, rules and API: casa
 - **Workers:** `casa-lock run --machine homepc --lock screen --reason "UI test"
   -- <command>` (waits, renews, always releases), or `acquire` / `renew` /
   `release` / `status`. `startVault()` installs it next to `casa-vault`; it uses
-  the same relay and session token (`POST /lock/<action>`).
+  the same relay and session token (`POST /lock/<action>`). A wait or a hold
+  carries on through a runner update ("Restarts" in the design).
 - **Managers and workers:** `mcp__casa__machine_lock` (`src/machine-lock.mjs`),
   same actions.
 - A command inside `casa-lock run -- ...` still counts for the heavy slots.

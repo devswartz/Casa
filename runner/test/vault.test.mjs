@@ -88,11 +88,11 @@ function run(args, env) {
   });
 }
 
-test('relay: one token per session, revocable; GET only; the session never sees the runner bearer', async () => {
+test('relay: one token per session, only while that session is valid; GET only; the session never sees the runner bearer', async () => {
   const { casa, relay } = await setup();
   const e1 = relay.envFor('wrk00000aaaa');
   assert.match(e1.CASA_VAULT_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
-  assert.match(e1.CASA_VAULT_TOKEN, /^[0-9a-f]{48}$/);
+  assert.match(e1.CASA_VAULT_TOKEN, /^wrk00000aaaa\.[0-9a-f]{48}$/);
   assert.equal(relay.envFor('wrk00000aaaa').CASA_VAULT_TOKEN, e1.CASA_VAULT_TOKEN, 'stable for the same session');
   assert.notEqual(relay.envFor('wrk11111bbbb').CASA_VAULT_TOKEN, e1.CASA_VAULT_TOKEN);
   assert.ok(!JSON.stringify(e1).includes('casarun1'));
@@ -104,8 +104,9 @@ test('relay: one token per session, revocable; GET only; the session never sees 
   assert.equal(await ok.text(), 'id-1\tGitHub\tlogin\tdevon\tDev\n');
   const last = casa.seen.at(-1);
   assert.deepEqual(last, { method: 'POST', path: '/api/v1/vault/agent/search', auth: AUTH, json: { sid: 'wrk00000aaaa', q: 'git' } });
-  relay.revoke('wrk00000aaaa');
-  assert.equal((await get('/search?q=git')).status, 401, 'revoked when the session ends');
+  assert.equal((await get('/search?q=git', e1.CASA_VAULT_TOKEN.replace('wrk00000aaaa', 'wrk11111bbbb'))).status, 401, 'a proof is good for its own sid only');
+  relay.o.valid = (sid) => sid !== 'wrk00000aaaa';
+  assert.equal((await get('/search?q=git')).status, 401, 'over when the session is');
   assert.equal(new VaultRelay({ casa: () => ({}) }).envFor('x').CASA_VAULT_URL, undefined, 'no relay running: no env');
 });
 
@@ -391,4 +392,20 @@ test('runner: startVault starts the relay and installs casa-vault beside the con
   const env = r.makeEnv('work', 0, 'wkr00000');
   assert.match(env.CASA_VAULT_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(env.PATH, `${join(root, 'bin')}:/bin`);
+  // The next process of this runner: a shell that outlived the restart has a working address and token.
+  r.vault.stop();
+  const r2 = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link: { send() {}, sendDurable() {}, on() {} }, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {},
+    configPath: join(root, 'config.jsonc'), casaHttp: { base: 'http://127.0.0.1:9', auth: AUTH } });
+  await r2.startVault();
+  closers.push(() => r2.vault.stop());
+  const status = async () => (await fetch(`${env.CASA_VAULT_URL}/status`, { headers: { authorization: `Bearer ${env.CASA_VAULT_TOKEN}` } })).status;
+  assert.equal(await status(), 401, 'a session this runner does not have');
+  const node = { sid: 'wkr00000', role: 'worker', project: 'proj', cwd: root, parent: 'mgr00000', depth: 1, usage: {} };
+  r2.team.nodes.set('wkr00000', node);
+  for (const state of ['working', 'waiting', 'lost']) { node.state = state; assert.equal(await status(), 502, `${state}: accepted (casa is not there)`); }
+  for (const state of ['done', 'failed', 'stopped', 'merged', 'rotated']) { node.state = state; assert.equal(await status(), 401, state); }
+  r2.sessions.set('wkr00000', {});
+  assert.equal(await status(), 502, 'its session is open');
+  r2.sessions.clear(); node.state = 'working'; node.retired = { at: 1 };
+  assert.equal(await status(), 401, 'archived');
 });

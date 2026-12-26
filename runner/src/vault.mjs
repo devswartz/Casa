@@ -11,16 +11,17 @@
  *     prints ONE field to stdout to pipe straight into a file or command.
  *     (A copy of it, LF line endings, in the runner's own bin directory;
  *     installCli.) It talks to the VaultRelay below over 127.0.0.1 with a per-session
- *     random token from its environment (CASA_VAULT_URL, CASA_VAULT_TOKEN);
- *     the relay adds the runner's bearer and the sid. The runner's bearer
- *     never enters a session.
+ *     token from its environment (CASA_VAULT_URL, CASA_VAULT_TOKEN); the relay
+ *     adds the runner's bearer and the sid. The runner's bearer never enters a
+ *     session. Address and token are the same after a runner restart: a
+ *     command started before it (casa-lock waiting or holding) carries on.
  *   - mcp__casa__vault_search (managers, who have no shell): names, ids,
  *     types, usernames and folders only. Never a value: a tool result lands
  *     in the transcript.
  *
  * The relay holds nothing: no cache, no log of what passes through it.
  */
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -122,14 +123,13 @@ export class VaultRelay {
   /**
    * @param {object} o
    * @param {() => {base: string, auth: string}} o.casa   casa's origin and this runner's bearer (read per request: the link may move)
+   * @param {(sid: string) => boolean} [o.valid]            may this session still use its token (absent: every token this runner made)
+   * @param {string|null} [o.portFile]                      where the port is kept, so a restart listens on the same one (absent: any free port)
    * @param {typeof call} [o.call]                          injected by tests
    * @param {(m: string) => void} [o.log]
    */
   constructor(o) {
     this.o = o;
-    /** token -> sid, and sid -> token. */
-    this.tokens = new Map();
-    this.bySid = new Map();
     this.server = null;
     this.url = null;
   }
@@ -138,29 +138,43 @@ export class VaultRelay {
     if (this.server) return this.url;
     const srv = createServer((req, res) => { this.handle(req, res).catch((e) => this.send(res, 500, `casa-vault relay error: ${String(e?.message ?? e).slice(0, 200)}`)); });
     srv.headersTimeout = 10_000;
-    await new Promise((resolve, reject) => { srv.once('error', reject); srv.listen(0, '127.0.0.1', resolve); });
+    const listen = (port) => new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(port, '127.0.0.1', () => { srv.off('error', reject); resolve(); });
+    });
+    const { portFile } = this.o;
+    const kept = portFile ? await readFile(portFile, 'utf8').then((t) => (/^\d{4,5}\s*$/.test(t) && Number(t) < 65536 ? Number(t) : null), () => null) : null;
+    // A new port is below the ranges systems hand to outgoing connections, so it is still free after a restart.
+    const ports = [...(kept ? [kept] : []), ...(portFile ? Array.from({ length: 5 }, () => randomInt(20_000, 30_000)) : []), 0];
+    for (const port of ports) {
+      try { await listen(port); break; } catch (e) {
+        if (port === 0) throw e;
+        if (port === kept) this.o.log?.(`WARNING casa-vault relay: port ${port} is taken (${e?.code ?? e}); using another one, so casa-vault and casa-lock commands started before this restart cannot reach it`);
+      }
+    }
     srv.unref?.();
     this.server = srv;
-    this.url = `http://127.0.0.1:${srv.address().port}`;
+    const { port } = srv.address();
+    if (portFile && port !== kept) await writeFile(portFile, `${port}\n`).catch((e) => this.o.log?.(`WARNING casa-vault relay: its port was not saved (${e?.message ?? e}); the next restart will use another one`));
+    this.url = `http://127.0.0.1:${port}`;
     this.o.log?.(`casa-vault relay on ${this.url}`);
     return this.url;
   }
 
-  stop() { this.server?.close(); this.server = null; this.url = null; this.tokens.clear(); this.bySid.clear(); }
+  stop() { this.server?.close(); this.server = null; this.url = null; }
 
-  /** The environment a team session needs for `casa-vault`, or {} when the relay is not up. One token per sid until revoked. */
-  envFor(sid) {
-    if (!this.url || !sid) return {};
-    let t = this.bySid.get(sid);
-    if (!t) { t = randomBytes(24).toString('hex'); this.bySid.set(sid, t); this.tokens.set(t, sid); }
-    return { CASA_VAULT_URL: this.url, CASA_VAULT_TOKEN: t };
+  /** `<sid>.<proof>`: made from the runner's own credential, so it is the same after a restart and nothing is stored. */
+  tokenFor(sid) { return `${sid}.${createHmac('sha256', String(this.o.casa().auth)).update(`casa-vault ${sid}`).digest('hex').slice(0, 48)}`; }
+
+  /** The session a request's token belongs to, or null: not made by this runner, or the session is over. */
+  sidOf(authorization) {
+    const m = /^Bearer (([\w-]{1,80})\.[0-9a-f]{48})$/.exec(String(authorization ?? ''));
+    if (!m || !timingSafeEqual(Buffer.from(m[1]), Buffer.from(this.tokenFor(m[2])))) return null;
+    return !this.o.valid || this.o.valid(m[2]) ? m[2] : null;
   }
 
-  /** The session ended: its token stops working. */
-  revoke(sid) {
-    const t = this.bySid.get(sid);
-    if (t) { this.tokens.delete(t); this.bySid.delete(sid); }
-  }
+  /** The environment a team session needs for `casa-vault`, or {} when the relay is not up. */
+  envFor(sid) { return this.url && sid ? { CASA_VAULT_URL: this.url, CASA_VAULT_TOKEN: this.tokenFor(sid) } : {}; }
 
   send(res, status, text) {
     if (res.headersSent) return res.end();
@@ -173,9 +187,8 @@ export class VaultRelay {
     const write = u.pathname === '/add' || u.pathname === '/set';
     const lock = /^\/lock\/(acquire|renew|release|status)$/.exec(u.pathname)?.[1];
     if (lock ? req.method !== 'POST' : req.method !== (write ? 'POST' : 'GET')) return this.send(res, 405, lock ? 'casa-lock: POST only\n' : write ? 'casa-vault add/set: POST only\n' : 'casa-vault lookups: GET only\n');
-    const m = /^Bearer ([0-9a-f]{48})$/.exec(String(req.headers.authorization ?? ''));
-    const sid = m ? this.tokens.get(m[1]) : undefined;
-    if (!sid) return this.send(res, 401, `${lock ? '' : 'casa-vault: '}this session's ${lock ? '' : 'vault '}token is not valid (the session ended, or the runner restarted since it started)\n`);
+    const sid = this.sidOf(req.headers.authorization);
+    if (!sid) return this.send(res, 401, `${lock ? '' : 'casa-vault: '}this session's ${lock ? '' : 'vault '}token is not valid (the session is over, or this runner did not make it)\n`);
     const { base, auth } = this.o.casa();
     const o = { base, auth, sid, call: this.o.call };
     const fail = (r) => this.send(res, r.status >= 400 ? r.status : 502, `${reasonOf(r)}\n`);
