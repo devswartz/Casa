@@ -19,7 +19,7 @@ const src = (f) => readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
 function world({ windowMs = 10 * MIN, expireMs = 60 * MIN } = {}) {
   const w = {
     t: Date.parse('2026-12-26T10:00:00Z'), lines: [], said: [], head: PREV, armed: true, reach: true, conns: [], procsFail: false, logFail: false, beat: true,
-    runner: null, killed: [], resets: 0, gitFail: 0, ancestor: true, diff: '', depsRuns: 0, onKill: null,
+    runner: null, killed: [], resets: 0, gitFail: 0, ancestor: true, diff: '', depsRuns: 0, onKill: null, supStart: 1,
   };
   w.write = (m) => w.lines.push(`${new Date(w.t).toISOString()} ${m}`);
   w.startRunner = (pid, { connect = true } = {}) => {
@@ -30,12 +30,12 @@ function world({ windowMs = 10 * MIN, expireMs = 60 * MIN } = {}) {
   };
   w.exit = (code) => { w.runner = null; w.conns = []; w.write(`supervisor: the runner exited ${code} after 1s; starting it again in 5s`); };
   w.procs = () => [
-    { pid: 50, ppid: 4, name: 'powershell.exe', cmd: `powershell.exe -File "${DIR}\\windows\\casa-runner.ps1"` },
+    { pid: 50, ppid: 4, name: 'powershell.exe', cmd: `powershell.exe -File "${DIR}\\windows\\casa-runner.ps1"`, start: w.supStart },
     { pid: 99, ppid: 60, name: 'node.exe', cmd: `node "C:\\other\\main.mjs" --config x`, start: 1 },
     ...(w.runner ? [{ pid: w.runner.pid, ppid: 50, name: 'node.exe', cmd: `"node.exe" "${DIR}\\src\\main.mjs" --config "c.jsonc"`, start: w.runner.start }] : []),
   ];
   const io = {
-    now: () => w.t, log: (m) => w.said.push(m), armed: () => w.armed, head: () => w.head,
+    now: () => w.t, log: (m) => w.said.push(m), armed: () => w.armed, head: () => { if (w.headFail) throw new Error('cannot read the git checkout'); return w.head; },
     readLog: async () => { if (w.logFail) throw new Error('EBUSY'); return w.lines.join('\n'); },
     procs: async () => { if (w.procsFail) throw new Error('CIM broken'); return { procs: w.procs(), conns: w.conns }; },
     reach: async () => w.reach, alive: (pid) => w.runner?.pid === pid,
@@ -45,11 +45,11 @@ function world({ windowMs = 10 * MIN, expireMs = 60 * MIN } = {}) {
       if (a[0] === 'diff') return { stdout: w.diff };
       if (w.gitFail-- > 0) throw new Error('index.lock exists');
       assert.deepEqual(a, ['reset', '--hard', '--quiet', PREV]);
-      w.resets++; w.head = PREV; return { stdout: '' };
+      w.resets++; w.head = PREV; if (w.resetLate) throw new Error('timed out'); return { stdout: '' };
     },
     saveDiff: (d) => { w.saved = d; }, deps: async () => { w.depsRuns++; return 'relinked'; },
   };
-  w.startRunner(100);
+  w.startRunner(100); w.t += 1000;   // armed on a runner that is already up
   w.g = new Guard({ dir: DIR, prev: PREV, pid: 100, url: URL_, windowMs, expireMs }, io);
   /** Run for `ms`; `each` may change the world. Returns the closing line or null. */
   w.go = async (ms, each = () => {}) => {
@@ -70,6 +70,7 @@ test('the log lines the guard judges by are the ones the runner and supervisor w
   for (const s of ["'supervisor: starting the runner'", 'supervisor: the runner updated itself (exit 42)', 'supervisor: the runner exited {0}', 'supervisor: heartbeat (pid']) assert.ok(ps.includes(s), s);
   assert.match(crash, /\[runner\] FATAL /);
   assert.match(crash, /\[runner\] process exit: code/);
+  assert.match(src('src/awake.mjs'), /Windows accepted the request/);                // what `arm` waits for
   // connected = casa's welcome, not merely an open socket
   assert.match(src('src/link.mjs'), /welcome[\s\S]{0,900}emit\('ready'/);
 });
@@ -217,6 +218,65 @@ test('the PC slept through the window: that time is not counted', async () => {
   await w.go(5 * MIN); assert.equal(w.resets, 1);
 });
 
+test('the old code restarted (another pid) between arming and the update: its connection is not taken for the new code\'s', async () => {
+  const w = world(); await w.go(MIN); w.exit(1); w.startRunner(150);
+  await w.go(5 * MIN); w.head = NEXT;                                             // merged; the smoke check still runs
+  assert.equal(await w.go(20_000), null);
+  w.exit(42); w.startRunner(200, { connect: false });
+  await w.go(12 * MIN); assert.equal(w.resets, 1); assert.deepEqual(w.killed, [200]);
+});
+
+test('the new runner got the old one\'s pid: healthy all the same', async () => {
+  const w = world(); await w.go(MIN); w.exit(42); w.head = NEXT; w.startRunner(100);
+  assert.match(await w.go(4 * MIN), /^healthy/); w.untouched();
+});
+
+test('casa was away for the whole window and is back just before the deadline: the runner still gets time', async () => {
+  const w = world(); w.reach = false; w.update({ connect: false });
+  await w.go(9 * MIN + 50_000); w.reach = true;
+  await w.go(MIN); w.untouched();
+  w.write(`[runner] connected to casa at ${URL_} as workpc (x)`);
+  assert.match(await w.go(3 * MIN), /^healthy/); w.untouched();
+});
+
+test('log unreadable and the runner without a connection for a moment only: left alone', async () => {
+  const w = world(); w.update(); w.logFail = true; w.conns = [];
+  await w.go(10 * MIN + 20_000); w.conns = [200];
+  await w.go(30 * MIN); w.untouched();
+  const x = world(); x.update(); x.logFail = true; const r = x.runner; x.runner = null;   // between two starts
+  await x.go(10 * MIN + 20_000); x.runner = r; x.conns = [200];
+  await x.go(30 * MIN); x.untouched();
+});
+
+test('an unreadable checkout does not keep the guard (and the PC awake) for ever', async () => {
+  const w = world(); w.headFail = true;
+  assert.match(await w.go(6 * 60 * MIN), /^gave up: .*cannot read/); w.untouched();
+});
+
+test('the reset moved HEAD but reported an error: the rollback is still finished', async () => {
+  const w = world(); w.update({ connect: false }); w.resetLate = true;
+  w.onKill = () => { w.t += 5000; w.startRunner(300); };
+  assert.match(await w.go(13 * MIN), /^ROLLED BACK/); assert.deepEqual(w.killed, [200]); assert.equal(w.depsRuns, 1);
+});
+
+test('a new runner that cannot be identified for long is still ended once it can, and said if never', async () => {
+  const w = world(); w.update({ connect: false }); w.procsFail = true;
+  assert.equal(await w.go(40 * MIN), null); w.procsFail = false;
+  await w.go(MIN); assert.deepEqual(w.killed, [200]);
+  const x = world(); x.update({ connect: false }); x.procsFail = true;
+  assert.match(await x.go(4 * 60 * MIN), /^ROLLED BACK .*may still be running/);
+});
+
+test('reused pids (as in procguard.mjs): a node older than the supervisor is not its child; unknown start times end nothing', async () => {
+  const w = world(); const [sup, , node] = w.procs();
+  assert.equal(findRunner([{ ...sup, start: node.start + 1 }, node]), null);
+  assert.equal(findRunner([{ ...sup, start: node.start }, node]).startedAt, node.start);
+  assert.equal(findRunner([{ ...sup, start: null }, node]).startedAt, null);
+  assert.equal(findRunner([sup, { ...node, start: null }]).startedAt, null);
+  const x = world(); x.update({ connect: false }); x.supStart = null;
+  await x.go(12 * MIN); assert.equal(x.resets, 1); assert.deepEqual(x.killed, []);
+});
+
 test('headOf reads the commit from git files, loose and packed', () => {
   const d = mkdtempSync(join(tmpdir(), 'guard-'));
   const g = (...a) => execFileSync('git', a, { cwd: d, encoding: 'utf8' }).trim();
@@ -240,14 +300,14 @@ test('putDepsBack: the old install is gone (the new code deleted it): linked aga
     };
     mkdirSync(join(d, 'src')); cpSync(fileURLToPath(new URL('../src/deps.mjs', import.meta.url)), join(d, 'src', 'deps.mjs'));
     writeFileSync(join(d, 'package.json'), '{"type":"module"}'); writeFileSync(join(d, 'package-lock.json'), lock);
-    install(join(d, '.deps', 'new-1'), 'new', '2.0.0'); install(join(d, '.deps-guard'), hash, '1.0.0');
+    install(join(d, '.deps', 'new-1'), 'new', '2.0.0'); install(join(d, '.deps-guard', 'k'), hash, '1.0.0');
     symlinkSync(join('.deps', 'new-1', 'node_modules'), join(d, 'node_modules'));
-    assert.match(await putDepsBack({ dir: d, hash }), /is current/);
+    assert.match(await putDepsBack({ dir: d, hash, keep: join(d, '.deps-guard', 'k') }), /is current/);
     assert.ok(readlinkSync(join(d, 'node_modules')).includes(hash));
     assert.equal(JSON.parse(readFileSync(join(d, 'node_modules', 'ws', 'package.json'))).version, '1.0.0');
-    assert.ok(existsSync(join(d, '.deps-guard', MARKER)));
+    assert.ok(existsSync(join(d, '.deps-guard', 'k', MARKER)));
     rmSync(join(d, '.deps'), { recursive: true });                                 // deleted under it: from the copy again
-    assert.match(await putDepsBack({ dir: d, hash }), /is current/);
+    assert.match(await putDepsBack({ dir: d, hash, keep: join(d, '.deps-guard', 'k') }), /is current/);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
