@@ -171,20 +171,66 @@ test('pickVictims: never the runner, its ancestors, pid 0/1/4, or another sessio
   assert.equal(mentions('node C:\\x\\y', 'C:\\', true), false);
 });
 
-test('Windows (static): commandline match any case/slash; taskkill /T /F /PID on tree tops only, never by image name', async () => {
+test('Windows (static): commandline match any case/slash; taskkill by single pid, parents first, never /T or an image name', async () => {
   assert.ok(inside('c:\\Users\\d\\WT\\a\\b', 'C:\\Users\\d\\wt\\a', true));
   assert.ok(!inside('C:\\Users\\d\\wt\\ab', 'C:\\Users\\d\\wt\\a', true));
   assert.ok(mentions('"C:\\Program Files\\nodejs\\node.exe" c:/users/d/wt/proj/abc12345/node_modules/vite/bin/vite.js', 'C:\\Users\\d\\wt\\proj\\abc12345', true));
-  const listed = parseTabbed('4\t0\tSystem\r\n100\t50\tnode runner\r\n200\t100\tclaude.exe --x\r\n201\t200\tcmd /c npm run dev\r\n202\t201\tnode C:\\wt\\proj\\abc12345\\node_modules\\vite\\bin\\vite.js\r\n600\t9999\tnode C:\\wt\\proj\\abc12345\\server.js\r\n601\t600\tchrome.exe --headless\r\n700\t1\tnode C:\\other\\x.js\r\n');
+  const listed = parseTabbed('4\t0\t\tSystem\r\n100\t50\t1000\tnode runner\r\n200\t100\t2000\tclaude.exe --x\r\n201\t200\t2001\tcmd /c npm run dev\r\n202\t201\t2002\tnode C:\\wt\\proj\\abc12345\\node_modules\\vite\\bin\\vite.js\r\n600\t9999\t3000\tnode C:\\wt\\proj\\abc12345\\server.js\r\n601\t600\t3001\tchrome.exe --headless\r\n700\t1\t3002\tnode C:\\other\\x.js\r\n');
   assert.equal(listed.length, 8);
   const execs = [];
   const r = await reapWorker({
     pid: 200, self: true, dir: 'C:\\wt\\proj\\abc12345', platform: 'win32', protect: [100, 50],
     list: async () => listed, exec: async (cmd, args) => { execs.push([cmd, ...args]); return { code: 0, stdout: 'SUCCESS', stderr: '' }; },
   });
-  assert.deepEqual(execs.map((e) => e.join(' ')).sort(), ['taskkill /T /F /PID 200', 'taskkill /T /F /PID 600']);
-  assert.ok(execs.every((e) => !e.some((a) => /^\/IM$/i.test(a))));
-  assert.equal(r.killed.length, 2);
+  assert.deepEqual(execs.map((e) => e.join(' ')), [200, 201, 202, 600, 601].map((p) => `taskkill /F /PID ${p}`));
+  assert.equal(r.killed.length, 5);
+});
+
+// 2026-12-26, homepc: World Simulation's waiting night run (44684, its real
+// parent 47992 long gone) hung below worker ccf73e17 once Windows gave 47992
+// to a console of that worker. Closing the worker would have killed the run.
+const REUSED = [
+  { pid: 100, ppid: 50, started: 1000, cmd: 'node runner' },
+  { pid: 9600, ppid: 100, started: 5000, cmd: 'claude.exe' },
+  { pid: 42584, ppid: 9600, started: 6000, cmd: 'bash.exe' },
+  { pid: 47992, ppid: 42584, started: 6000, cmd: 'conhost.exe' },
+  { pid: 44684, ppid: 47992, started: 3000, cmd: 'bash.exe night.sh' },
+  { pid: 17200, ppid: 44684, started: 3001, cmd: 'bash.exe night.sh' },
+];
+test('Windows: a process older than its "parent" (a reused pid) is not its child and survives the reap', async () => {
+  const killed = [];
+  const reap = (list, o = {}) => reapWorker({ pid: 9600, self: true, platform: 'win32', protect: [100, 50], pidMatch: /claude/i, list: async () => list, exec: async (c, a) => { assert.ok(!a.includes('/T')); killed.push(+a.at(-1)); return { code: 0, stdout: '', stderr: '' }; }, ...o });
+  await reap(REUSED);
+  assert.deepEqual(killed, [9600, 42584, 47992]);
+  // The same link below something found by its worktree.
+  killed.length = 0;
+  await reap(REUSED.map((p) => (p.pid === 42584 ? { ...p, ppid: 1, cmd: 'bash C:\\wt\\proj\\abc12345\\x.sh' } : p)), { pid: null, dir: 'C:\\wt\\proj\\abc12345' });
+  assert.deepEqual(killed, [42584, 47992]);
+  // The worker's own process has exited: its start and end say which children are its own.
+  const gone = [REUSED[0], ...[[1, 4000], [2, 6000], [3, 9000], [4, null]].map(([pid, started]) => ({ pid: 700 + pid, ppid: 9600, started, cmd: 'x' }))];
+  assert.deepEqual([...pickVictims(gone, { pid: 9600, self: true, since: 5000, until: 8000, platform: 'win32' })], [702]);
+  assert.equal(pickVictims(gone, { pid: 9600, self: true, platform: 'win32' }).size, 0, 'start unknown: nothing by the pid');
+  // The pid went to another claude after the worker's own had exited.
+  assert.equal(pickVictims(REUSED, { pid: 9600, self: true, pidMatch: /claude/i, since: 100, until: 4000, platform: 'win32' }).size, 0);
+  // What is spared goes by parent pid alone: better too many than one too few.
+  assert.ok(!pickVictims(REUSED, { dir: 'night.sh-dir', others: [9600], platform: 'win32' }).has(44684));
+  assert.ok(descendants(REUSED, [9600]).has(44684));
+});
+
+test('Windows: what a victim starts between the list and its end is found by the second look, a stranger is not', async () => {
+  const killed = [];
+  const lists = [REUSED, [REUSED[0], REUSED[4], REUSED[5], { pid: 800, ppid: 42584, started: 7000, cmd: 'node late' }, { pid: 801, ppid: 1, started: 7000, cmd: 'other' }]];
+  const asked = [];
+  await reapWorker({ pid: 9600, self: true, platform: 'win32', protect: [100], list: async (a) => { asked.push(!!a.fresh); return lists.shift(); }, exec: async (c, a) => { killed.push(+a.at(-1)); return { code: 0, stdout: '', stderr: '' }; } });
+  assert.deepEqual(asked, [false, true]);
+  assert.deepEqual(killed, [9600, 42584, 47992, 800]);
+});
+
+test('Windows: a process list without start times is an error, nothing is decided from it', async () => {
+  const exec = async () => ({ code: 0, stdout: '4\t0\t\tSystem\r\n100\t50\t\tnode\r\n', stderr: '' });
+  await assert.rejects(listProcesses({ platform: 'win32', exec }), /no start times/);
+  const r = await reapWorker({ pid: 100, self: true, platform: 'win32', exec });
+  assert.deepEqual([r.killed, r.errors.length], [[], 1]);
 });
 
 test('listProcesses on this box: sees itself with its parent and cwd', { skip: !linux }, async () => {

@@ -94,10 +94,17 @@ ask_on() { # <action>: ask, again for up to 5 minutes while nobody answers
 }
 
 mine=0; got=0; child=""; renewer=""
+# Windows keeps a dead parent's pid in its children and hands the pid out again, so
+# `taskkill /T` can reach a stranger: a child counts only if it is not older than its parent.
+WIN_STOP='$all = @(Get-CimInstance Win32_Process); $at = @{}; foreach ($p in $all) { $at[[int]$p.ProcessId] = $p.CreationDate }
+$q = @([int]$env:CASA_LOCK_STOP_PID)
+for ($i = 0; $i -lt $q.Count; $i++) { $t = $at[$q[$i]]; if (-not $t) { continue }
+  foreach ($p in $all) { if ([int]$p.ParentProcessId -eq $q[$i] -and $p.CreationDate -and $p.CreationDate -ge $t -and $q -notcontains [int]$p.ProcessId) { $q += [int]$p.ProcessId } } }
+foreach ($p in $q) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }'
 stop_child() { # the command and everything it started
   local p=$1 w=""
   [ -r "/proc/$p/winpid" ] && w=$(cat "/proc/$p/winpid")   # Git Bash: Windows programs do not get signals
-  [ -n "$w" ] && MSYS_NO_PATHCONV=1 taskkill /T /F /PID "$w" >/dev/null 2>&1
+  [ -n "$w" ] && CASA_LOCK_STOP_PID=$w powershell.exe -NoProfile -NonInteractive -Command "$WIN_STOP" </dev/null >/dev/null 2>&1
   kill -TERM -- "-$p" 2>/dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$p" 2>/dev/null || return 0; sleep 0.5; done
   kill -KILL -- "-$p" 2>/dev/null

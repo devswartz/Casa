@@ -355,6 +355,7 @@ export class Runner {
       } catch (e) { warn(`heavy guard off: ${e.message}`); this.heavy = null; }
     }
     this.workerPids = new Map();   // sid -> pid of its Claude Code process (workers only)
+    this.workerTimes = new Map();  // that pid -> { since, until }: started, and seen gone (the reaper tells a reused pid by them)
     // Memory caps (src/memcap.mjs): probed in startHygiene. Under `node --test`
     // never a real probe or sweep (it would stop the live runner's scopes).
     const mc = memcapConfig(this.o.parentEnv, this.c, { warn });
@@ -412,6 +413,7 @@ export class Runner {
     own.delete(o.pid);
     return (this.o.reap ?? reapWorker)({
       pidMatch: /claude/i,   // a pid reused by something else since is not ours
+      ...this.workerTimes.get(o.pid),
       ...o,
       // This runner and its ancestors, from the same process list; a list without them stops the reap.
       protect: (procs) => ancestorsIn(procs),
@@ -439,7 +441,7 @@ export class Runner {
   /** One process list serves every reap within 10 s. */
   processList(a) {
     const now = Date.now();
-    if (this.procCache && now - this.procCache.at < 10_000) return this.procCache.list;
+    if (!a?.fresh && this.procCache && now - this.procCache.at < 10_000) return this.procCache.list;
     const list = (this.o.listProcesses ?? listProcesses)(a);
     this.procCache = { at: now, list };
     list.catch(() => { if (this.procCache?.list === list) this.procCache = null; });
@@ -935,12 +937,13 @@ export class Runner {
     const owner = wn ? `${wn.project ?? 'worker'} ${sid.slice(0, 8)}` : `${this.team?.get(sid)?.role ?? 'session'} ${sid.slice(0, 8)}`;
     const capped = !!this.memcaps?.active;
     const wrap = capped ? () => this.memcaps.wrapSession(sid, role, owner) : null;
-    const onSpawn = (pid, w) => {
-      if (wn) { s.pid = pid; this.workerPids.set(sid, pid); }
+    const onExit = (pid, code, sig, at) => { const t = this.workerTimes.get(pid); if (t) t.until = at; };
+    const onSpawn = (pid, w, since) => {
+      if (wn) { s.pid = pid; this.workerPids.set(sid, pid); this.workerTimes.set(pid, { since, until: null }); }
       if (w) this.memcaps.sessionPid(w.unit, pid, role);
     };
     const spawner = (wn || capped) && !this.o.noSpawner
-      ? makeSpawner({ level: wn ? this.workerPriority : 'normal', detach: !!wn, wrap, log: this.log, onSpawn, onProc: (info) => { s.proc = info; } })
+      ? makeSpawner({ level: wn ? this.workerPriority : 'normal', detach: !!wn, wrap, log: this.log, onSpawn, onExit, onProc: (info) => { s.proc = info; } })
       : null;
     // A team node with a parent (a worker or sub-manager): its worktree is
     // made sure of before its process spawns (team.mjs prepareLaunch: waits

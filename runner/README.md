@@ -158,7 +158,7 @@ query; macOS `ps`), with their descendants. NEVER: the runner, its
 ancestors, pid 0/1/4, the tree of any other runner child (managers, phone
 chats, other workers) or other live worker, anything in the main checkout,
 and a pid since reused by something that is not Claude Code. Windows:
-`taskkill /T /F /PID <pid>` per tree top (never `/IM`); POSIX: SIGTERM, then
+`taskkill /F /PID <pid>` per process (never `/T` or `/IM`), a child counting only if it started after its parent (Windows reuses pids), then a second look; POSIX: SIGTERM, then
 SIGKILL after 1.5 s. A finished worker's session is CLOSED first (up to 8 s),
 so a done worker no longer idles warm; the manager's next message resumes it
 as for any closed session. It runs inside `releaseWorktree` BEFORE the
@@ -183,7 +183,7 @@ cores · 23 node processes", "Heavy runs: 2 of 4 slots (owners)"), red when hot.
 
 **Needs a real-PC check (Windows code paths are statically tested only):**
 BELOW_NORMAL on a worker's `claude.exe` and its children (Task Manager →
-Details → Base priority); `taskkill /T` reaping a vite/playwright tree; the
+Details → Base priority); the reaper ending a vite/playwright tree; the
 CIM command-line sweep finding orphans of a stopped worker; node count via
 tasklist; macOS `ps` paths.
 
@@ -206,7 +206,7 @@ included; not what those start in turn (a session's shells, git's helpers).
 |---|---|---|
 | node process count (Windows) | every 10 min; 2 min while busy | 1 tasklist |
 | janitor | every 60 min, and at most every 15 min while the disk is low | 1 process list, 4 to 7 git per idle worktree |
-| a worker ends or is released | per event | 1 process list, 1 taskkill per leftover tree, git for the release |
+| a worker ends or is released | per event | 1 process list; with leftovers 1 taskkill per process and a second list; git for the release |
 | start, report, merge, hand-off | per event | git |
 | kill guard | once per runner start | 1 process list |
 | terminal session list on the Claude page | every 30 s while it is open | none (git only for unusual repositories: bare, submodule, `core.worktree`, config includes) |

@@ -20,8 +20,12 @@
  *             any process whose working directory (Linux) or command line
  *             (Windows, macOS) is inside its worktree. NEVER: the runner, its
  *             ancestors, another live session's process tree, pid 0/1/4.
- *             Windows kills with `taskkill /T /F /PID <pid>` (a tree by pid,
- *             never by image name); POSIX sends SIGTERM, then SIGKILL to what
+ *             Windows keeps a dead parent's pid in its children and hands the
+ *             pid out again, so there a child counts only if it started after
+ *             its parent (2026-12-26: another project's night run hung below
+ *             a worker that way). For the same reason `taskkill` gets single
+ *             pids, never /T (it follows the pids alone) and never an image
+ *             name; POSIX sends SIGTERM, then SIGKILL to what
  *             is left after a grace.
  */
 import { execFile, spawn as nodeSpawn } from 'node:child_process';
@@ -66,6 +70,7 @@ export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {
     // A memory-cap scope (memcap.mjs wrapSession): `systemd-run --user --scope
     // ... --` in front; it execs, so the pid is still the CLI's.
     let w = null;
+    const since = Date.now();   // before the start: nothing it starts can be older
     try { w = wrap ? wrap() : null; } catch (e) { log(`WARNING memory cap wrapper failed (${e.message}); this session runs NOT memory-capped`); }
     if (w) {
       args = [...w.prefix.slice(1), command, ...args];
@@ -90,12 +95,12 @@ export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {
       info.exitCode = code;
       info.signal = sig ?? null;
       if (code && code !== 0 && tail.trim()) log(`claude process ${child.pid} exited ${code}: ${tail.trim().split('\n').slice(-3).join(' | ').slice(0, 500)}`);
-      try { onExit(child.pid, code, sig); } catch { /* bookkeeping only */ }
+      try { onExit(child.pid, code, sig, Date.now()); } catch { /* bookkeeping only */ }
     });
     if (child.pid && value != null && !viaNice) {
       try { setPriority(child.pid, value); } catch (e) { log(`WARNING could not lower the priority of worker process ${child.pid} (${level}): ${e.message}`); }
     }
-    if (child.pid) { try { onSpawn(child.pid, w); } catch { /* bookkeeping only */ } }
+    if (child.pid) { try { onSpawn(child.pid, w, since); } catch { /* bookkeeping only */ } }
     return child;
   };
 }
@@ -109,16 +114,19 @@ export function findNice(platform = process.platform) {
 // ------------------------------------------------------------ processes ---
 
 /**
- * Every process this user can see: [{ pid, ppid, pgid?, cwd?, cmd }].
+ * Every process this user can see: [{ pid, ppid, pgid?, cwd?, cmd, started? }]
+ * (`started`: ms since 1970, Windows only, null where Windows does not say).
  * Linux reads /proc (cwd included); macOS `ps`; Windows one CIM query.
  */
 export async function listProcesses({ platform = process.platform, exec = run } = {}) {
   if (platform === 'linux') return procList();
   if (platform === 'win32') {
-    const ps = "Get-CimInstance Win32_Process | ForEach-Object { '{0}\t{1}\t{2}' -f $_.ProcessId, $_.ParentProcessId, ($_.CommandLine -replace '[\\r\\n\\t]', ' ') }";
+    const ps = "Get-CimInstance Win32_Process | ForEach-Object { '{0}\t{1}\t{2}\t{3}' -f $_.ProcessId, $_.ParentProcessId, $(if ($_.CreationDate) { [long][math]::Floor($_.CreationDate.ToFileTimeUtc() / 10000) - 11644473600000 }), ($_.CommandLine -replace '[\\r\\n\\t]', ' ') }";
     const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 30_000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 });
     if (r.code !== 0) throw new Error(`process list failed: ${r.stderr.trim().slice(0, 200) || `exit ${r.code}`}`);
-    return parseTabbed(r.stdout, false);
+    const procs = parseTabbed(r.stdout);
+    if (!procs.some((p) => p.started != null)) throw new Error(`the process list (${procs.length} entries) has no start times`);
+    return procs;
   }
   const r = await exec('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,command='], { timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
   if (r.code !== 0) throw new Error(`process list failed: ${r.stderr.trim().slice(0, 200) || `exit ${r.code}`}`);
@@ -126,10 +134,10 @@ export async function listProcesses({ platform = process.platform, exec = run } 
     .map((m) => ({ pid: +m[1], ppid: +m[2], pgid: +m[3], cmd: m[4] }));
 }
 
-/** "pid\tppid\tcommandline" lines (the Windows query). */
-export function parseTabbed(text, withPgid = false) {
+/** "pid\tppid\tstarted\tcommandline" lines (the Windows query). */
+export function parseTabbed(text) {
   return String(text).split(/\r?\n/).map((l) => l.split('\t')).filter((f) => /^\d+$/.test(f[0]?.trim() ?? ''))
-    .map((f) => ({ pid: +f[0], ppid: +f[1] || 0, ...(withPgid ? { pgid: +f[2] } : {}), cmd: (f[withPgid ? 3 : 2] ?? '').trim() }));
+    .map((f) => ({ pid: +f[0], ppid: +f[1] || 0, started: +f[2] || null, cmd: (f[3] ?? '').trim() }));
 }
 
 function procList() {
@@ -149,10 +157,24 @@ function procList() {
   return out;
 }
 
-/** Every descendant of `roots` (not the roots themselves) in a process list. */
-export function descendants(procs, roots) {
+/**
+ * Every descendant of `roots` (not the roots themselves) in a process list.
+ * By parent pid alone: on Windows that can be too many (a reused pid), which
+ * is right for what must be spared. For what may be killed pass `timed`: a
+ * child then counts only if it started no earlier than its parent, and not at
+ * all when either time is unknown. `since`/`until`: when a root that has
+ * exited (so is not in the list) was started and seen gone.
+ */
+export function descendants(procs, roots, { timed = false, since = null, until = null } = {}) {
+  const start = timed ? new Map(procs.map((p) => [p.pid, p.started ?? null])) : null;
+  const real = (p) => {
+    if (!timed) return true;
+    const gone = !start.has(p.ppid);
+    const from = gone ? since : start.get(p.ppid);
+    return p.started != null && from != null && p.started >= from && !(gone && until != null && p.started > until);
+  };
   const kids = new Map();
-  for (const p of procs) { if (!kids.has(p.ppid)) kids.set(p.ppid, []); kids.get(p.ppid).push(p.pid); }
+  for (const p of procs) { if (!real(p)) continue; if (!kids.has(p.ppid)) kids.set(p.ppid, []); kids.get(p.ppid).push(p.pid); }
   const out = new Set();
   const stack = [...roots];
   while (stack.length) {
@@ -199,27 +221,28 @@ export function mentions(cmd, dir, win = process.platform === 'win32') {
  * process whose cwd is inside its worktree or whose command line names it.
  * Minus everything protected: `protect` pids, their ancestors' entries are
  * the caller's (`protect` may be a function of the list: ancestorsIn), and the whole tree under each `others` pid.
+ * `since`/`until`: when the pid's process was started and (if it has) exited.
  * Returns the victims as a Set of pids.
  */
-export function pickVictims(procs, { pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, platform = process.platform } = {}) {
+export function pickVictims(procs, { pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, since = null, until = null, platform = process.platform } = {}) {
   const win = platform === 'win32';
   // The pid now belongs to something else (it exited and was reused): not ours, nor its children.
   const cur = pid ? procs.find((p) => p.pid === pid) : null;
-  if (cur && pidMatch && !pidMatch.test(cur.cmd ?? '')) pid = null;
+  if (cur && ((pidMatch && !pidMatch.test(cur.cmd ?? '')) || (until != null && cur.started > until))) pid = null;
   if (typeof others === 'function') others = others(procs);
   if (typeof protect === 'function') protect = protect(procs);
   dirs = [...dirs, dir].filter(Boolean);
   const guard = new Set([0, 1, 4, ...protect, ...others, ...descendants(procs, others)]);
   const out = new Set();
   if (pid) {
-    for (const d of descendants(procs, [pid])) out.add(d);
-    if (self) out.add(pid);
+    for (const d of descendants(procs, [pid], { timed: win, since, until })) out.add(d);
+    if (self && (cur || !win)) out.add(pid);   // Windows: gone from the list, so the pid is free for anyone
     if (!win) for (const p of procs) if (p.pgid === pid && (self || p.pid !== pid)) out.add(p.pid);
   }
   if (dirs.length) {
     const hits = procs.filter((p) => dirs.some((d) => (p.cwd && inside(p.cwd, d, win)) || mentions(p.cmd, d, win))).map((p) => p.pid);
     for (const h of hits) out.add(h);
-    for (const d of descendants(procs, hits)) out.add(d);
+    for (const d of descendants(procs, hits, { timed: win })) out.add(d);
   }
   if (pid && !self) out.delete(pid);
   for (const g of guard) out.delete(g);
@@ -229,25 +252,36 @@ export function pickVictims(procs, { pid = null, self = false, dir = null, dirs 
 /**
  * Kill one worker's processes (see pickVictims). Never throws: returns
  * { killed: [pids], errors: [..] }. POSIX: SIGTERM, then SIGKILL after `graceMs`.
- * Windows: `taskkill /T /F /PID` for each victim whose parent is not a victim.
+ * Windows: `taskkill /F /PID` for each victim, oldest (parents) first, then
+ * once more from a new list for what they started meanwhile.
  */
-export async function reapWorker({ pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, platform = process.platform, list = listProcesses, kill = process.kill.bind(process), exec = run, graceMs = 1500, log = () => {} } = {}) {
+export async function reapWorker({ pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, since = null, until = null, platform = process.platform, list = listProcesses, kill = process.kill.bind(process), exec = run, graceMs = 1500, log = () => {} } = {}) {
   const res = { killed: [], errors: [] };
   if (!pid && !dir && !dirs.length) return res;
   let procs;
   try { procs = await list({ platform, exec }); } catch (e) { res.errors.push(e.message); log(`reap: ${e.message}`); return res; }
+  const pick = (ps) => pickVictims(ps, { pid, self, dir, dirs, protect, others, pidMatch, since, until, platform });
   let victims;
-  try { victims = pickVictims(procs, { pid, self, dir, dirs, protect, others, pidMatch, platform }); } catch (e) { res.errors.push(e.message); log(`reap: nothing killed: ${e.message}`); return res; }
+  try { victims = pick(procs); } catch (e) { res.errors.push(e.message); log(`reap: nothing killed: ${e.message}`); return res; }
   if (!victims.size) return res;
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const what = [...victims].slice(0, 8).map((v) => `${v} ${String(byPid.get(v)?.cmd ?? '').slice(0, 60)}`).join('; ');
   if (platform === 'win32') {
-    const tops = [...victims].filter((v) => !victims.has(byPid.get(v)?.ppid));
-    for (const t of tops) {
-      const r = await exec('taskkill', ['/T', '/F', '/PID', String(t)], { timeout: 20_000, windowsHide: true });
-      if (r.code === 0 || /not found/i.test(r.stderr + r.stdout)) res.killed.push(t);
-      else res.errors.push(`taskkill ${t}: ${(r.stderr || r.stdout).trim().slice(0, 150)}`);
-    }
+    const end = async (pids, from) => {
+      for (const t of [...pids].sort((a, b) => (from.get(a)?.started ?? 0) - (from.get(b)?.started ?? 0))) {
+        const r = await exec('taskkill', ['/F', '/PID', String(t)], { timeout: 20_000, windowsHide: true });
+        if (r.code === 0 || /not found/i.test(r.stderr + r.stdout)) res.killed.push(t);
+        else res.errors.push(`taskkill ${t}: ${(r.stderr || r.stdout).trim().slice(0, 150)}`);
+      }
+    };
+    await end(victims, byPid);
+    try {
+      const now = await list({ platform, exec, fresh: true });
+      const here = new Set(now.map((p) => p.pid));
+      // The ones just ended stay in the picture: their children are found through them.
+      const late = [...pick([...now, ...procs.filter((p) => victims.has(p.pid) && !here.has(p.pid))])].filter((v) => here.has(v) && !victims.has(v));
+      await end(late, new Map(now.map((p) => [p.pid, p])));
+    } catch (e) { res.errors.push(`second look: ${e.message}`); }
   } else {
     for (const v of victims) { try { kill(v, 'SIGTERM'); res.killed.push(v); } catch (e) { if (e.code !== 'ESRCH') res.errors.push(`kill ${v}: ${e.code ?? e.message}`); } }
     if (res.killed.length) {

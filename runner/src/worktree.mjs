@@ -19,10 +19,11 @@
  *     read before any branch is deleted, so a branch checked out anywhere else
  *     is left alone (this box's rule, feedback_concurrent_sessions.md).
  */
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdir, readdir, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
+import { ancestorsIn, reapWorker } from './procguard.mjs';
 import { worktreesFromFiles } from './repofiles.mjs';
 
 /** A large checkout (LFS, many files) takes minutes: two minutes killed worker starts at 5%. */
@@ -58,11 +59,14 @@ export function gitTimeouts(env = process.env, config = {}) {
 /**
  * git and everything it started: `worktree add` checks out in child processes
  * (and LFS filters under those), which outlive a kill of git alone and go on
- * filling the worktree. POSIX: the process group. Windows: the pid tree.
+ * filling the worktree. POSIX: the process group. Windows: git by its handle,
+ * then what it started, by the reaper's rules (procguard.mjs: never a process
+ * that only seems its child because a pid was reused). Resolves when done.
  */
-function killTree(child, signal) {
+async function killTree(child, signal, since) {
   if (process.platform === 'win32') {
-    execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true }, () => {});
+    child.kill('SIGKILL');
+    await reapWorker({ pid: child.pid, since, until: Date.now() + 1000, protect: (procs) => ancestorsIn(procs) });
     return;
   }
   try { process.kill(-child.pid, signal); } catch { /* already gone */ }
@@ -80,7 +84,11 @@ export function runGit(args, { cwd, env, timeoutMs = gitTimeoutMs(), limit = 'en
     let timedOut = false;
     let overflow = false;
     const timers = [];
-    const done = (code) => {
+    const since = Date.now();
+    let killing = null;   // the first kill: the result waits for it
+    const kill = (signal) => { const k = killTree(child, signal, since); killing ??= k; };
+    const done = async (code) => {
+      await killing;
       for (const t of timers) clearTimeout(t);
       const stdout = Buffer.concat(out.stdout).toString();
       let stderr = Buffer.concat(out.stderr).toString();
@@ -95,14 +103,14 @@ export function runGit(args, { cwd, env, timeoutMs = gitTimeoutMs(), limit = 'en
       child[k].on('data', (d) => {
         bytes += d.length;
         if (bytes <= MAX_OUTPUT_BYTES) out[k].push(d);
-        else if (!overflow) { overflow = true; killTree(child, 'SIGKILL'); }
+        else if (!overflow) { overflow = true; kill('SIGKILL'); }
       });
     }
     timers.push(setTimeout(() => {
       timedOut = true;
-      killTree(child, 'SIGTERM');
+      kill('SIGTERM');
       timers.push(setTimeout(() => {
-        killTree(child, 'SIGKILL');
+        kill('SIGKILL');
         // A process that left the group can still hold the pipes open.
         timers.push(setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, KILL_GRACE_MS));
       }, KILL_GRACE_MS));
