@@ -73,3 +73,12 @@ Read from the thermostat's cloud (`GetTStatInfoList`), HA history and casa's aud
 - A manual temperature is an override of the running program and lasts until the
   program's next step. Away off returned to the program (69) although the request
   carried 62.
+
+## Open (2026-12-26)
+
+Waiting for Devon's choice: leave Away at 67, or program off with a fixed low
+temperature (and which). Nothing on the thermostat was changed by the follow-up.
+If program off is chosen: send it, read it back at once, after 15 minutes and
+after the next program step (seen at 07:15-07:31, 15:15-15:30 and 21:30); if it
+did not take, put back program selection 1 / mode 1 and Away. When Devon is home,
+turn the "winter" program on again.
