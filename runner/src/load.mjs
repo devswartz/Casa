@@ -3,7 +3,8 @@
  * sample (a delta of os.cpus() times, every 30 s; works on Windows, where
  * os.loadavg() is always 0), the 1-minute load average (POSIX), the number
  * of node processes (every 2 min: /proc on Linux, `ps` on macOS, tasklist on
- * Windows), and `hot` once the CPU has stayed above 85% for 5 minutes.
+ * Windows, where each count starts a process: there every 10 min, and every
+ * 2 min only while the CPU is hot or a session started or ended), and `hot` once the CPU has stayed above 85% for 5 minutes.
  */
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { cpus as osCpus, loadavg as osLoadavg } from 'node:os';
@@ -11,6 +12,7 @@ import { run } from './procguard.mjs';
 
 export const SAMPLE_MS = 30_000;
 export const COUNT_MS = 120_000;
+export const COUNT_IDLE_WIN_MS = 600_000;
 export const HOT_PCT = 85;
 export const HOT_MS = 5 * 60_000;
 
@@ -64,7 +66,12 @@ export class LoadMonitor {
     this.hot = false;
     this.nodeProcs = null;
     this.lastCount = 0;
+    this.countAt = null;      // when nodeProcs was counted
+    this.touched = false;     // a session started or ended since the last count
   }
+
+  /** A session started or ended: the node count changed, so the next count does not wait for the idle interval. */
+  touch() { this.touched = true; }
 
   async sample() {
     try {
@@ -86,9 +93,11 @@ export class LoadMonitor {
       this.log(hot ? `CPU HOT: above ${HOT_PCT}% for ${Math.round((this.at - this.hotSince) / 60_000)} min` : 'CPU back to normal');
       this.onChange(this.view());
     }
-    if (this.now() - this.lastCount >= COUNT_MS) {
+    const every = this.platform === 'win32' && !this.hot && !this.touched && !this.errors.nodeProcs ? COUNT_IDLE_WIN_MS : COUNT_MS;
+    if (this.now() - this.lastCount >= every) {
       this.lastCount = this.now();
-      try { this.nodeProcs = await this.count({ platform: this.platform }); delete this.errors.nodeProcs; } catch (e) { this.nodeProcs = null; this.errors.nodeProcs = e.message; }
+      this.touched = false;
+      try { this.nodeProcs = await this.count({ platform: this.platform }); this.countAt = this.lastCount; delete this.errors.nodeProcs; } catch (e) { this.nodeProcs = null; this.errors.nodeProcs = e.message; }
     }
     // Every sample is pushed (the runner sends it to casa), so the card never shows an old reading.
     try { this.onSample(this.view()); } catch { /* the next sample sends it */ }
@@ -104,7 +113,7 @@ export class LoadMonitor {
   stop() { clearInterval(this.timer); }
 
   /**
-   * For the hello and `disk` frames: { at, cpu (%), load1, cores, nodeProcs, hot, hotSince, errors }.
+   * For the hello and `disk` frames: { at, cpu (%), load1, cores, nodeProcs, nodeProcsAt, hot, hotSince, errors }.
    * `errors.cpu` / `errors.nodeProcs` / `errors.load1` say why a number is missing; a null number with no
    * error is still being measured. load1 is null on Windows (no load average there): `noLoadAvg` says so.
    */
@@ -116,6 +125,6 @@ export class LoadMonitor {
     }
     let cores = null;
     try { cores = this.cpus().length || null; } catch { /* cpu error already recorded */ }
-    return { at: this.at, cpu: this.cpu, load1, noLoadAvg: this.platform === 'win32', cores, nodeProcs: this.nodeProcs, hot: this.hot, hotSince: this.hot ? this.hotSince : null, errors };
+    return { at: this.at, cpu: this.cpu, load1, noLoadAvg: this.platform === 'win32', cores, nodeProcs: this.nodeProcs, nodeProcsAt: this.countAt, hot: this.hot, hotSince: this.hot ? this.hotSince : null, errors };
   }
 }

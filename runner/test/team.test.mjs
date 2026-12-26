@@ -2038,7 +2038,7 @@ test('worker processes: a worker (only) gets the low-priority spawner and the he
   assert.ok(r, JSON.stringify(reaps));
   assert.equal(r.wtExists, true, 'reaped before the worktree was removed');
   assert.equal(r.self, true);
-  assert.ok(r.protect.includes(process.pid), 'never the runner');
+  assert.ok(r.protect([{ pid: process.pid, ppid: process.ppid }]).includes(process.pid), 'never the runner');
   releaseHeld();
   for (const x of h.r.sessions.values()) x.close();
 });

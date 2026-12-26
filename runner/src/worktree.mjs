@@ -23,6 +23,7 @@ import { execFile, spawn } from 'node:child_process';
 import { mkdir, readdir, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
+import { worktreesFromFiles } from './repofiles.mjs';
 
 /** A large checkout (LFS, many files) takes minutes: two minutes killed worker starts at 5%. */
 export const DEFAULT_GIT_TIMEOUT_MS = 600_000;
@@ -269,8 +270,10 @@ export class Worktrees {
   /** Everything uncommitted, untracked included: what a cleanup would lose. */
   dirtyAll(dir) { return this.porcelain(dir); }
 
-  /** `git worktree list --porcelain`, as [{ path, branch }]. */
+  /** `git worktree list --porcelain`, as [{ path, branch }], main checkout first: from git's files, or git itself when they are unusual. */
   async list(top) {
+    const files = worktreesFromFiles(top);
+    if (files) return files;
     const out = await this.must(top, 'worktree', 'list', '--porcelain');
     const items = [];
     let cur = null;

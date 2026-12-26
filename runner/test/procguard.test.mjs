@@ -110,7 +110,7 @@ test('reap by pid: a worker\'s real process tree dies (and its orphans, by proce
   const orphan = Number((await new Promise((r) => o.stdout.once('data', r))).toString().trim());
   cleanup.push(orphan);
   await until(() => !alive(o.pid) || true);
-  const r = await reapWorker({ pid: w.pid, self: true, protect: ancestorPids(), graceMs: 300 });
+  const r = await reapWorker({ pid: w.pid, self: true, protect: await ancestorPids(), graceMs: 300 });
   assert.equal(r.errors.length, 0, r.errors.join());
   await until(() => !alive(w.pid) && tree.every((p) => !alive(p)), 5000, 'the tree to die');
   assert.ok(alive(other.pid), 'unrelated sleeper survives');
@@ -136,7 +136,7 @@ test('reap by worktree: a process whose cwd is inside it dies; others (another d
   cleanup.push(inWt.pid, notWt.pid, prot.pid);
   await until(async () => (await kids(prot.pid)).length > 0, 5000, 'the protected tree');
   const protKid = (await kids(prot.pid))[0];
-  const r = await reapWorker({ dir: wt, protect: ancestorPids(), others: [prot.pid], graceMs: 200 });
+  const r = await reapWorker({ dir: wt, protect: await ancestorPids(), others: [prot.pid], graceMs: 200 });
   assert.deepEqual(r.errors, []);
   await until(() => !alive(inWt.pid) || inWt.exitCode != null || inWt.signalCode != null, 5000, 'the dev server in the worktree');
   assert.equal(inWt.signalCode ?? 'SIGTERM', 'SIGTERM');

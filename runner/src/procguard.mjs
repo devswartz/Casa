@@ -161,6 +161,20 @@ export function descendants(procs, roots) {
   return out;
 }
 
+/**
+ * A pid and all its ancestors in a process list (this runner's by default):
+ * what must never be killed. Throws when the list does not hold the pid
+ * itself: that list is not the machine's, and nothing may be decided from it.
+ */
+export function ancestorsIn(procs, pid = process.pid, ppid = process.ppid) {
+  const parent = new Map(procs.map((p) => [p.pid, p.ppid]));
+  if (!parent.has(pid)) throw new Error(`the process list (${procs.length} entries) does not hold this runner (pid ${pid})`);
+  const out = [pid];
+  // A parent that has exited is not in the list: the chain ends there.
+  for (let cur = ppid; cur > 0 && !out.includes(cur) && out.length < 40; cur = parent.get(cur) ?? 0) out.push(cur);
+  return out;
+}
+
 const norm = (p, win) => { const s = resolve(String(p)); return win ? s.toLowerCase().replace(/\//g, '\\') : s; };
 /** Is `p` the directory `dir` or inside it? */
 export function inside(p, dir, win = process.platform === 'win32') {
@@ -184,7 +198,7 @@ export function mentions(cmd, dir, win = process.platform === 'win32') {
  * (and the pid itself when `self`), members of its process group, and any
  * process whose cwd is inside its worktree or whose command line names it.
  * Minus everything protected: `protect` pids, their ancestors' entries are
- * the caller's (ancestorPids), and the whole tree under each `others` pid.
+ * the caller's (`protect` may be a function of the list: ancestorsIn), and the whole tree under each `others` pid.
  * Returns the victims as a Set of pids.
  */
 export function pickVictims(procs, { pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, platform = process.platform } = {}) {
@@ -193,6 +207,7 @@ export function pickVictims(procs, { pid = null, self = false, dir = null, dirs 
   const cur = pid ? procs.find((p) => p.pid === pid) : null;
   if (cur && pidMatch && !pidMatch.test(cur.cmd ?? '')) pid = null;
   if (typeof others === 'function') others = others(procs);
+  if (typeof protect === 'function') protect = protect(procs);
   dirs = [...dirs, dir].filter(Boolean);
   const guard = new Set([0, 1, 4, ...protect, ...others, ...descendants(procs, others)]);
   const out = new Set();
@@ -221,7 +236,8 @@ export async function reapWorker({ pid = null, self = false, dir = null, dirs = 
   if (!pid && !dir && !dirs.length) return res;
   let procs;
   try { procs = await list({ platform, exec }); } catch (e) { res.errors.push(e.message); log(`reap: ${e.message}`); return res; }
-  const victims = pickVictims(procs, { pid, self, dir, dirs, protect, others, pidMatch, platform });
+  let victims;
+  try { victims = pickVictims(procs, { pid, self, dir, dirs, protect, others, pidMatch, platform }); } catch (e) { res.errors.push(e.message); log(`reap: nothing killed: ${e.message}`); return res; }
   if (!victims.size) return res;
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const what = [...victims].slice(0, 8).map((v) => `${v} ${String(byPid.get(v)?.cmd ?? '').slice(0, 60)}`).join('; ');

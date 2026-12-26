@@ -80,8 +80,8 @@ test('the hook: denies Bash and PowerShell, logs it, ignores other tools and pla
   assert.equal(log.length, 2);
 });
 
-test('ancestorPids starts with this process and its parent', () => {
-  const p = ancestorPids();
+test('ancestorPids starts with this process and its parent', async () => {
+  const p = await ancestorPids();
   assert.equal(p[0], process.pid);
   assert.equal(p[1], process.ppid);
   assert.ok(new Set(p).size === p.length);

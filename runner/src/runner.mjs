@@ -11,7 +11,7 @@ import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
 import { MODES, RunnerSession } from './session.mjs';
-import { classify, liveRegistry, tagTranscripts } from './external.mjs';
+import { classify, listProjectSessions, liveRegistry, lookupOptions, tagTranscripts, transcriptFolders } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects, loadConfig } from './config.mjs';
 import { APPROVAL_CEILINGS, APPROVAL_HOURS, addProject, applyLimits, checkLimits, checkProject, loadLimits, mergeLimits, saveLimits } from './projects.mjs';
@@ -23,8 +23,8 @@ import { digest, gitState, saveDoc } from './handoff.mjs';
 import { HeavyGuard, HeavySlots, heavyConfig } from './heavy.mjs';
 import { MemCaps, MemGuard, memcapConfig } from './memcap.mjs';
 import { LoadMonitor } from './load.mjs';
-import { listProcesses, makeSpawner, reapWorker, workerPriority } from './procguard.mjs';
-import { ancestorPids } from './killguard.mjs';
+import { ancestorsIn, listProcesses, makeSpawner, pickVictims, reapWorker, workerPriority } from './procguard.mjs';
+import { spawnCounter } from './spawns.mjs';
 import { samePath } from './worktree.mjs';
 import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
@@ -362,6 +362,7 @@ export class Runner {
       ...(realProbe ? {} : { probe: async () => ({ ok: false, why: 'under node --test' }) }),
       ...(this.o.memCapsOpts ?? {}),
     });
+    spawnCounter.start();
     this.loadMon = new LoadMonitor({ log: this.log, onChange: () => this.sendDisk(), onSample: () => this.sendDisk(), ...(this.o.loadMonitor ?? {}) });
     this.log(`worker processes: priority ${this.workerPriority}; heavy slots ${this.heavy ? `${hc.slots} (wait ${Math.round(hc.waitMs / 1000)} s)` : 'off'}`);
   }
@@ -372,9 +373,9 @@ export class Runner {
     return n && n.parent && n.role !== 'manager' ? n : null;
   }
 
-  /** For the hello and `disk` frames: CPU, load, node processes, heavy slots, worker priority, memory caps and pressure. */
+  /** For the hello and `disk` frames: CPU, load, node processes, heavy slots, worker priority, memory caps and pressure, process starts by command. */
   loadView() {
-    return { ...this.loadMon.view(), heavy: this.heavy?.view() ?? null, priority: this.workerPriority, memory: this.memcaps?.view() ?? null };
+    return { ...this.loadMon.view(), heavy: this.heavy?.view() ?? null, priority: this.workerPriority, memory: this.memcaps?.view() ?? null, spawns: spawnCounter.view() };
   }
 
   /**
@@ -408,7 +409,8 @@ export class Runner {
     return (this.o.reap ?? reapWorker)({
       pidMatch: /claude/i,   // a pid reused by something else since is not ours
       ...o,
-      protect: ancestorPids(),
+      // This runner and its ancestors, from the same process list; a list without them stops the reap.
+      protect: (procs) => ancestorsIn(procs),
       // The runner's other children (managers, phone chats, other workers) and their trees.
       others: (procs) => [...new Set([...procs.filter((p) => p.ppid === process.pid && p.pid !== o.pid).map((p) => p.pid), ...own])],
       list: (a) => this.processList(a),
@@ -416,7 +418,21 @@ export class Runner {
     });
   }
 
-  /** One process list serves every reap within 10 s (a janitor pass reaps many worktrees; on Windows each list is a CIM query). */
+  /**
+   * The janitor's reap of one idle worktree. One process list per pass says
+   * which worktrees have anything left running (on Windows each list starts a
+   * PowerShell); only those are reaped, from a list of that moment. Something
+   * that appears after the pass's list is found by the next pass.
+   */
+  async janitorReap(dir, node, pass = {}) {
+    if (!(node && this.workerPids.get(node.sid))) {
+      const procs = await (pass.procs ??= this.processList({ platform: this.o.platform }));
+      if (!pickVictims(procs, { dir }).size) return null;
+    }
+    return node ? this.reapNode({ ...node, worktree: dir }) : this.reap({ dir });
+  }
+
+  /** One process list serves every reap within 10 s. */
   processList(a) {
     const now = Date.now();
     if (this.procCache && now - this.procCache.at < 10_000) return this.procCache.list;
@@ -480,7 +496,7 @@ export class Runner {
       nodes: () => (this.team ? [...this.team.nodes.values()] : []),
       isLive: (sid) => !!this.live(sid),
       liveDirs: () => [...this.sessions.values()].filter((s) => !s.closed).map((s) => s.o.cwd).filter(Boolean),
-      reap: (dir, node) => (node ? this.reapNode({ ...node, worktree: dir }) : this.reap({ dir })),
+      reap: (dir, node, pass) => this.janitorReap(dir, node, pass),
       onReleased: (n, r) => { n.worktreeGone = true; n.released = { at: Date.now(), freed: r.freed ?? 0 }; this.team?.save(); },
       projects: () => this.c.projects, slug: (name) => wtSlug(name, 40),
     });
@@ -504,9 +520,11 @@ export class Runner {
     }, this.o.janitorDelayMs ?? JANITOR_START_DELAY_MS);
     this.janitorTimer.unref?.();
     this.loadMon.start(this.o.loadSampleMs);
+    this.spawnTimer = setInterval(() => { const l = spawnCounter.line(10); if (l) this.log(l); }, 600_000);
+    this.spawnTimer.unref?.();
   }
 
-  stopHygiene() { clearInterval(this.diskTimer); clearTimeout(this.janitorTimer); clearInterval(this.janitorTimer); this.loadMon?.stop(); this.memcaps?.stop(); this.hygieneOn = false; }
+  stopHygiene() { clearInterval(this.diskTimer); clearInterval(this.spawnTimer); clearTimeout(this.janitorTimer); clearInterval(this.janitorTimer); this.loadMon?.stop(); this.memcaps?.stop(); this.hygieneOn = false; }
 
   /** One measurement: low disk starts an aggressive janitor; critical warns every live manager once. */
   async diskTick() {
@@ -943,6 +961,7 @@ export class Runner {
       account: acct, accountReason: pick.reason ?? null, machine: this.c.machine,
     });
     this.sessions.set(sid, s);
+    this.loadMon.touch?.();
     this.noteBusy();   // 'starting' is set without a status event
     this.o.onSession?.(sid);
     s.start(null).finally(() => {
@@ -954,6 +973,7 @@ export class Runner {
       if (current) this.team?.sessionEnded(sid, s.status, { fault: s.faulted ?? null, detail: s.statusDetail ?? null });
       // Its memory scopes go (whatever the reap below misses inside them).
       if (current) this.memcaps?.sessionEnded(sid)?.catch?.(() => {});
+      this.loadMon.touch?.();
       // A worker's process is gone: what it left running in its process tree
       // or group goes too; its worktree as well once the worker is finished.
       const pid = s.pid ?? null;
@@ -1427,8 +1447,9 @@ export class Runner {
         // neither takes a place on a page; `older` says whether more exist.
         const owned = new Set([...(a.owned ?? []), ...(a.hidden ?? []), ...this.sessions.keys()]);
         const infos = [];
+        const seen = new Set();
         for (const p of this.c.projects) {
-          try { infos.push(...await this.o.sdk.listSessions({ dir: p.path })); } catch { /* no transcripts */ }
+          try { infos.push(...await listProjectSessions(this.o.sdk, p.path, seen)); } catch { /* no transcripts */ }
         }
         const uniq = [...new Map(infos.map((s) => [s.sessionId, s])).values()];
         const all = classify(uniq, await liveRegistry(this.configDir), owned);
@@ -1444,18 +1465,20 @@ export class Runner {
         // Title and cwd for transcripts casa holds only an id for (rows archived
         // without a body). Unknown ids are simply absent from the answer.
         const out = [];
-        for (const e of (Array.isArray(a.items) ? a.items : []).slice(0, 100)) {
+        const items = (Array.isArray(a.items) ? a.items : []).slice(0, 100);
+        const folders = await transcriptFolders(this.configDir, items.map((e) => String(e?.id ?? '')));
+        for (const e of items) {
           const id = String(e?.id ?? '');
           if (!id) continue;
           try {
-            const info = await this.o.sdk.getSessionInfo?.(id, e.cwd ? { dir: e.cwd } : undefined);
+            const info = await this.o.sdk.getSessionInfo?.(id, lookupOptions(id, e.cwd, folders));
             if (info?.sessionId) out.push({ id, title: String(info.customTitle || info.summary || info.firstPrompt || '(untitled)').slice(0, 120), cwd: info.cwd ?? null, last: info.lastModified ?? null });
           } catch { /* not on this machine */ }
         }
         return { items: out };
       }
       case 'external_read': {
-        const msgs = await this.o.sdk.getSessionMessages(a.id, a.cwd ? { dir: a.cwd } : undefined);
+        const msgs = await this.o.sdk.getSessionMessages(a.id, await this.lookup(a.id, a.cwd));
         const events = [];
         for (const m of msgs.slice(-600)) events.push(...await normalizeStored(m));
         // Same evidence as a take-over: the registry AND the transcript's mtime
@@ -1479,7 +1502,7 @@ export class Runner {
         // A terminal session: refused while anything may still be writing it.
         const cls = await this.liveness(a.id, a.cwd);
         if (cls?.live) throw new Error(`refused: that session may still be live (${cls.why}); stop it there first`);
-        const msgs = await this.o.sdk.getSessionMessages(a.id, a.cwd ? { dir: a.cwd } : undefined);
+        const msgs = await this.o.sdk.getSessionMessages(a.id, await this.lookup(a.id, a.cwd));
         if (!msgs?.length) throw new Error('that transcript has no messages to hand off');
         const d = digest(msgs, Math.min(400_000, Math.max(10_000, Number(a.max) || 150_000)));
         return { ...d, messages: msgs.length };
@@ -2301,10 +2324,13 @@ export class Runner {
     if (cls?.live) throw new Error(`refused: that session may still be live elsewhere (${cls.why})`);
   }
 
+  /** SDK options for one transcript: its folder is named only when that is needed (external.mjs lookupOptions). */
+  async lookup(id, cwd) { return cwd ? lookupOptions(id, cwd, await transcriptFolders(this.configDir, [id])) : undefined; }
+
   async liveness(id, dir) {
     const reg = await liveRegistry(this.configDir);
     let last = Date.now();   // unknown mtime counts as recent: fail closed
-    try { const info = await this.o.sdk.getSessionInfo?.(id, dir ? { dir } : undefined); if (typeof info?.lastModified === 'number') last = info.lastModified; } catch { /* keep fail-closed */ }
+    try { const info = await this.o.sdk.getSessionInfo?.(id, await this.lookup(id, dir)); if (typeof info?.lastModified === 'number') last = info.lastModified; } catch { /* keep fail-closed */ }
     const [cls] = classify([{ sessionId: id, lastModified: last }], reg, new Set());
     return cls;
   }

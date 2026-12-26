@@ -19,6 +19,7 @@
  */
 import { readdir, readFile as fsReadFile, open as fsOpen } from 'node:fs/promises';
 import { join } from 'node:path';
+import { insideGit, worktreesFromFiles } from './repofiles.mjs';
 
 export const LIVE_MS = 2 * 60_000;
 
@@ -113,6 +114,53 @@ const CONT_RES = [
 
 /** Claude Code names a project folder after its cwd: every non-alphanumeric becomes "-". */
 export const projectDirName = (cwd) => String(cwd ?? '').replace(/[^a-zA-Z0-9]/g, '-');
+
+/**
+ * A project's transcripts, its git worktrees' included: what
+ * `listSessions({ dir })` gives, without the `git worktree list` the SDK
+ * starts for it each time. The worktree paths come from git's files, and the
+ * SDK is asked per path. When the files are unusual the SDK does it its way.
+ * `seen` (paths already listed) is shared by projects of one repository.
+ */
+export async function listProjectSessions(sdk, dir, seen = new Set()) {
+  // Without a repository around it a folder has no worktrees to add; unusual repositories go to the SDK.
+  const trees = worktreesFromFiles(dir) ?? (insideGit(dir) ? null : []);
+  if (!trees) return sdk.listSessions({ dir });
+  const out = new Map();
+  for (const path of [dir, ...trees.map((t) => t.path)]) {
+    const key = process.platform === 'win32' ? path.replace(/\\/g, '/').toLowerCase() : path;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    for (const s of await sdk.listSessions({ dir: path, includeWorktrees: false })) {
+      if ((out.get(s.sessionId)?.lastModified ?? -1) < (s.lastModified ?? 0)) out.set(s.sessionId, s);
+    }
+  }
+  return [...out.values()];
+}
+
+/**
+ * The options for the SDK's calls about ONE transcript. With a `dir` they
+ * start `git worktree list`; without one they search every project folder,
+ * which finds the same file unless several folders hold that id. Only then is
+ * the folder named. `folders` is transcriptFolders()'s answer.
+ */
+export function lookupOptions(id, cwd, folders) {
+  return cwd && (!folders || (folders.get(id) ?? 0) > 1) ? { dir: cwd } : undefined;
+}
+
+/** How many project folders hold each of these transcript ids; null when they cannot be read. */
+export async function transcriptFolders(configDir, ids) {
+  const want = new Set(ids.map((id) => `${id}.jsonl`));
+  const out = new Map();
+  try {
+    const base = join(configDir, 'projects');
+    for (const d of await readdir(base, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue;
+      for (const f of await readdir(join(base, d.name))) if (want.has(f)) out.set(f.slice(0, -6), (out.get(f.slice(0, -6)) ?? 0) + 1);
+    }
+  } catch { return null; }
+  return out;
+}
 
 /** Pure: entrypoint, first prompt text and continuation prefix out of a transcript's first bytes. */
 export function parseHead(text) {

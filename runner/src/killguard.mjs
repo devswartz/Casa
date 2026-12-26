@@ -16,8 +16,7 @@
  * for a well-meaning model, not a sandbox: `node -e process.kill(...)` or a
  * script that kills for it is out of scope.
  */
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { ancestorsIn, listProcesses } from './procguard.mjs';
 
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 /** Image names whose death takes the runner (or its supervisor) with it. */
@@ -67,25 +66,13 @@ export function tokenize(cmd) {
   return pipes.filter((p) => p.length);
 }
 
-/** Process ids this runner must never lose: itself, its supervisor, every ancestor. */
-export function ancestorPids(pid = process.pid, ppid = process.ppid) {
-  const out = [pid];
-  let cur = ppid;
-  for (let i = 0; i < 12 && cur > 0 && !out.includes(cur); i++) {
-    out.push(cur);
-    cur = parentOf(cur);
-  }
-  return out;
-}
-function parentOf(pid) {
-  try {
-    if (process.platform === 'linux') return Number(readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\)\s+\S+\s+/, '').split(' ')[0]) || 0;
-    if (process.platform === 'win32') {
-      const o = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}').ParentProcessId`], { encoding: 'utf8', timeout: 8000, windowsHide: true });
-      return Number(o.trim()) || 0;
-    }
-    return Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 }).trim()) || 0;
-  } catch { return 0; }
+/**
+ * Process ids this runner must never lose: itself, its supervisor, every
+ * ancestor. One look at the process table, not one per ancestor. Throws when
+ * the table cannot be read.
+ */
+export async function ancestorPids({ list = listProcesses } = {}) {
+  return ancestorsIn(await list());
 }
 
 const WHY = 'This would kill the casa runner and every Claude session on this machine (workers, managers, phone chats), not just the process you mean.';
@@ -93,7 +80,7 @@ const HOW = 'Kill the specific PID instead: find it from the port or command lin
 const deny = (what) => `Denied by the casa runner kill guard: ${what}. ${WHY} ${HOW}`;
 
 /** Judge one command line. Returns a reason string to deny, or null. */
-export function judge(cmd, pids = ancestorPids(), depth = 0) {
+export function judge(cmd, pids = [process.pid, process.ppid], depth = 0) {
   if (depth > 4) return null;
   for (const pipe of tokenize(cmd)) {
     for (let si = 0; si < pipe.length; si++) {
@@ -201,21 +188,37 @@ function pidHit(v, pids) {
   return null;
 }
 
-let ownPids = null;   // the runner's ancestry never changes while it runs
+const RETRY_MS = 60_000;
+let own = null;   // { pids, at, ok }: the runner's ancestry never changes while it runs, so a good answer is kept
+
+/** The runner's ancestry, looked up once. While that fails: itself and its parent, said in the log, tried again after a minute. */
+export async function ownAncestors({ log, lookup = ancestorPids, now = Date.now } = {}) {
+  if (own?.ok || (own && !own.pending && now() - own.at < RETRY_MS)) return own.pids;
+  if (own?.pending) return own.pending;
+  const pending = Promise.resolve().then(lookup).then((pids) => { own = { pids, ok: true }; return pids; }, (e) => {
+    log?.(`WARNING killguard: the runner's ancestor processes are unknown (${e.message}); only pids ${process.pid} and ${process.ppid} are guarded until the next try`);
+    own = { pids: [process.pid, process.ppid], ok: false, at: now() };
+    return own.pids;
+  });
+  own = { pending };
+  return pending;
+}
+/** Tests only: forget the ancestry. */
+export function resetOwnAncestors() { own = null; }
 
 /**
- * The hook. `pids` is read lazily so tests can pin it and the real run pays the
- * ancestry walk (a PowerShell call on Windows) once, not per tool call.
+ * The hook. `pids` lets tests pin the protected pids; the real run looks its
+ * ancestry up at the first shell command (one PowerShell call on Windows).
  */
 export function makeKillGuard({ log, pids } = {}) {
-  const get = () => (typeof pids === 'function' ? pids() : pids ?? (ownPids ??= ancestorPids()));
+  const get = () => (typeof pids === 'function' ? pids() : pids ?? ownAncestors({ log }));
   return async (input = {}) => {
     const allow = { continue: true };
     if (!SHELL_TOOLS.has(input.tool_name)) return allow;
     const cmd = input.tool_input?.command;
     if (typeof cmd !== 'string') return allow;
     let reason;
-    try { reason = judge(cmd, get()); } catch { return allow; }
+    try { reason = judge(cmd, await get()); } catch (e) { log?.(`WARNING killguard: a command was not checked: ${e.message}`); return allow; }
     if (!reason) return allow;
     log?.(`killguard: denied ${input.tool_name}: ${cmd.replace(/\s+/g, ' ').slice(0, 200)}`);
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };

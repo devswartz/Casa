@@ -48,6 +48,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { gitDirOf } from './repofiles.mjs';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 
 export const GB = 1024 ** 3;
@@ -269,7 +270,7 @@ export async function inspect(wt, dir, { targets = [] } = {}) {
   let merged = null;
   const cands = [...new Set([...targets.filter(Boolean), listed[0]?.branch, 'main', 'master'].filter(Boolean))];
   for (const b of cands) {
-    if ((await wt.g(dir, 'rev-parse', '--verify', '--quiet', `refs/heads/${b}`)).code !== 0) continue;
+    // A branch that does not exist is a non-zero exit too: not merged there.
     if ((await wt.g(dir, 'merge-base', '--is-ancestor', tip, `refs/heads/${b}`)).code === 0) { merged = b; break; }
   }
   return { toplevel, gitDir, tip, main, isMain, dirty, busy, locked, pushed, merged };
@@ -319,7 +320,7 @@ export async function cleanBuildOutputs(wt, dir, { dry = false } = {}) {
  * Returns { action: 'removed'|'cleaned'|'kept'|'skipped', why, freed, would,
  *           dry, branch, cleanup, text }.
  */
-export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, cleanBuild = true, log = () => {} }) {
+export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, cleanBuild = true, info = null, log = () => {} }) {
   const result = (r) => ({ dir, freed: 0, would: 0, dry, ...r });
   // Kill what the worker left running in it first (src/procguard.mjs): dev
   // servers and test runners eat CPU and, on Windows, hold files open so the
@@ -332,8 +333,8 @@ export async function releaseWorktree(wt, { dir, branch = null, targets = [], to
     if (!existsSync(dir)) return result({ action: 'removed', freed: size, cleanup: c, text: `worktree released: freed ${fmtGB(size)}` });
     log(`hygiene: ${dir} kept by cleanup (${(c?.kept ?? []).join('; ') || 'no reason'})`);
   }
-  let info;
-  try { info = await inspect(wt, dir, { targets }); } catch (e) { return result({ action: 'skipped', why: e.message, text: `worktree left alone: ${e.message}` }); }
+  // `info`: the caller's own inspect of this moment (the janitor's, under the same lock).
+  try { info ??= await inspect(wt, dir, { targets }); } catch (e) { return result({ action: 'skipped', why: e.message, text: `worktree left alone: ${e.message}` }); }
   if (info.isMain) return result({ action: 'skipped', why: 'the main checkout', text: 'the main checkout is never touched' });
   const why = info.dirty.length ? `dirty: ${info.dirty.length} uncommitted/untracked file(s)`
     : info.busy ? `a ${info.busy} is in progress`
@@ -378,7 +379,7 @@ export class Janitor {
    * @param {(sid:string) => boolean} o.isLive      a live (open) session for that sid
    * @param {() => string[]} o.liveDirs            cwds of every open session on this runner
    * @param {import('./worktree.mjs').WorktreeLocks} [o.locks]   the team's per-worktree locks (shared with its launches)
-   * @param {(dir:string, node:object|null) => Promise} [o.reap]   kill leftover processes of a worktree nothing uses (src/procguard.mjs)
+   * @param {(dir:string, node:object|null, pass:object) => Promise} [o.reap]   kill leftover processes of a worktree nothing uses (src/procguard.mjs)
    * @param {(n:object, r:object) => void} [o.onReleased]   a node's worktree was removed
    * @param {() => {name:string}[]} [o.projects]    to name project folders in the report
    * @param {(name:string) => string} [o.slug]
@@ -408,8 +409,12 @@ export class Janitor {
    */
   async lastTouched(dir, node) {
     const times = [node?.updated, node?.lastTs].filter(Number.isFinite);
-    const gd = await this.o.wt.g(dir, 'rev-parse', '--absolute-git-dir');
-    const files = gd.code === 0 ? ['HEAD', join('logs', 'HEAD')].map((f) => join(gd.stdout.trim(), f)) : [dir];
+    let gitDir = gitDirOf(dir);
+    if (!gitDir) {
+      const gd = await this.o.wt.g(dir, 'rev-parse', '--absolute-git-dir');
+      if (gd.code === 0) gitDir = gd.stdout.trim();
+    }
+    const files = gitDir ? ['HEAD', join('logs', 'HEAD')].map((f) => join(gitDir, f)) : [dir];
     for (const f of files) { try { times.push((await stat(f)).mtimeMs); } catch { /* absent */ } }
     return times.length ? Math.max(...times) : 0;
   }
@@ -441,12 +446,13 @@ export class Janitor {
     if (mode === 'off') { this.last = { ...sum, off: true }; return this.last; }
     const dry = mode === 'dry';
     const nodes = this.o.nodes();
+    const pass = {};   // the reaper's own notes for this pass (one process list for all worktrees)
     for (const { dir, project } of await this.scan()) {
       const node0 = nodes.find((n) => n.worktree && samePath(n.worktree, dir)) ?? null;
       const item = { dir, project, sid: node0?.sid ?? null, state: node0?.state ?? 'orphan' };
       try {
         // Decided and done under the worktree's lock: a launch waits for it, and it re-reads everything first.
-        await this.locks.run(WorktreeLocks.key(dir), () => this.one(dir, item, { aggressive, dry, sum }));
+        await this.locks.run(WorktreeLocks.key(dir), () => this.one(dir, item, { aggressive, dry, sum, pass }));
       } catch (e) {
         sum.errors.push(`${dir}: ${e.message}`);
         sum.items.push({ ...item, action: 'error', why: e.message });
@@ -465,7 +471,7 @@ export class Janitor {
   }
 
   /** One worktree of a pass, under its lock. */
-  async one(dir, item, { aggressive, dry, sum }) {
+  async one(dir, item, { aggressive, dry, sum, pass = {} }) {
     const skip = (why) => { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why }); };
     const key = WorktreeLocks.key(dir);
     if (this.locks.pending(key)) return skip('a session is starting in it');
@@ -476,13 +482,13 @@ export class Janitor {
     const last = Math.max(this.locks.touchedAt(key), Number(node?.touchedAt) || 0, Number(node?.resumeTry?.at) || 0);
     if (this.now() - last < (this.o.graceMs ?? GRACE_MS)) return skip(`its worker was messaged or resumed in the last ${Math.round((this.o.graceMs ?? GRACE_MS) / 60_000)} min`);
     // Nothing works here any more: whatever still runs in it is a leftover (dev servers, test runners, browsers).
-    if (this.o.reap) { try { await this.o.reap(dir, node); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
+    if (this.o.reap) { try { await this.o.reap(dir, node, pass); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
     const age = this.now() - await this.lastTouched(dir, node);
     const releaseAfter = this.o.releaseAfterMs ?? RELEASE_AFTER_MS;
     if (!aggressive && age < releaseAfter) return skip(`touched in the last ${fmtDur(releaseAfter)}`);
+    let info = null;
     if (!node && !aggressive) {
       // An orphan: released only when nothing on it can be lost; otherwise left exactly as it is and reported.
-      let info;
       try { info = await inspect(this.o.wt, dir); } catch (e) { return skip(e.message); }
       const why = info.isMain ? 'the main checkout' : info.dirty.length ? `dirty: ${info.dirty.length} uncommitted/untracked file(s)` : info.busy ? `a ${info.busy} is in progress`
         : info.locked ? 'locked' : (!info.pushed.length && !info.merged) ? 'unmerged: its commits are on no remote branch and not merged' : null;
@@ -490,7 +496,7 @@ export class Janitor {
     }
     // Kept worktrees (dirty, unmerged) lose their build outputs only after buildCleanAfterMs, or when the disk is low.
     const cleanBuild = aggressive || age >= (this.o.buildCleanAfterMs ?? BUILD_CLEAN_AFTER_MS);
-    const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, cleanBuild, log: this.log });
+    const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, cleanBuild, info, log: this.log });
     sum.items.push({ ...item, action: r.action, why: r.why ?? null, freed: r.freed, would: r.would, text: r.text });
     if (r.action === 'removed') { sum.removed += 1; if (!dry && node) this.o.onReleased?.(node, r); }
     else if (r.action === 'cleaned') sum.cleaned += 1;
