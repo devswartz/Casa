@@ -13,7 +13,6 @@ import Fastify from 'fastify';
 import { LEASE_TTL_S, MachineLocks, WAITER_GONE_MS, conflicts, parseLocks } from '../dist/machine-lock.js';
 import { isAgentLockPath, registerLockRoutes } from '../dist/machine-lock-routes.js';
 import { LOCK_SCRIPT_SRC, VaultRelay } from '../runner/src/vault.mjs';
-import { locksCardHtml } from '../web/assets/locks-view.js';
 import { listHtml } from '../web/assets/claude-view.js';
 
 const who = (sid, project = sid) => ({ sid: `${sid}-0000000000`, runner: 'homepc', role: 'worker', project, title: null });
@@ -365,20 +364,10 @@ test('casa-lock through the runner relay to the real server: waits its turn, run
 });
 
 // ------------------------------------------------------ the Claude page ---
-test('Claude page: a card only while a lock is held or awaited; a fault is always shown; text is escaped', async () => {
-  const { l, clock, take } = setup();
-  const at = clock.t;
-  assert.equal(locksCardHtml({}, at), '');
-  assert.equal(locksCardHtml({ machine_locks: l.status() }, at), '');
-  await take({ ...A, title: 'UI <b>' }, 'screen', { reason: 'shots "x"' });
-  const ac = new AbortController();
-  const w = l.acquire(B, { machine: 'homepc', locks: 'quiet', reason: 'render', wait_s: 600 }, ac.signal).catch(() => {});
-  await nap(5);
-  const html = locksCardHtml({ machine_locks: l.status() }, at);
-  assert.match(html, /Home PC/); assert.match(html, /Game Design<\/b> · UI &lt;b&gt;/); assert.match(html, /shots &quot;x&quot;/);
-  assert.ok(html.includes(`data-lock-free="homepc/${A.sid}"`));
-  assert.match(html, /Next[^]*Stavro[^]*waits for Whole PC/);
-  assert.match(listHtml({ runners: [], sessions: [], machine_locks: l.status() }, {}, at), /class="lkcard"/);
-  assert.match(locksCardHtml({ machine_locks: { problem: 'cannot read its lock file', machines: [] } }, at), /cwarn[^]*cannot read/);
-  ac.abort(); await w;
+test('Claude page: held locks take no room; a lock fault is still shown, escaped', async () => {
+  const { take, l, clock } = setup();
+  await take(A, 'screen');
+  const home = (machine_locks) => listHtml({ runners: [], sessions: [], machine_locks }, {}, clock.t);
+  assert.equal(home(l.status()), home(undefined));
+  assert.match(home({ problem: 'cannot read its <lock> file', machines: [] }), /cwarn[^]*Machine locks: cannot read its &lt;lock&gt; file/);
 });

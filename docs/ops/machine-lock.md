@@ -81,7 +81,8 @@ Agents (runner bearer + `sid` of a team session, like casa-vault):
 `POST /api/v1/locks/agent/{acquire,renew,release,status}`.
 
 Devon: `GET /api/v1/locks`; `POST /api/v1/locks/release {machine, sid}`. The
-Claude overview carries `machine_locks`; the Claude page shows it.
+Claude overview carries `machine_locks`; the Claude page shows only its
+`problem` (no list of holders or waiters).
 
 | Refusal | |
 |---|---|

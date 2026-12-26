@@ -9,17 +9,16 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=134';
-import { esc } from './parts.js?v=134';
-import { paceCardHtml } from './pace-view.js?v=134';
-import { locksCardHtml } from './locks-view.js?v=134';
-import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=134';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=134';
-import { agoShort, needsHtml } from './needs-view.js?v=134';
-import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=134';
-import { terminalsModel } from './terminals-view.js?v=134';
-import { handoffCardHtml } from './handoff-view.js?v=134';
-import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=134';
+import { svg } from './icons.js?v=135';
+import { esc } from './parts.js?v=135';
+import { paceCardHtml } from './pace-view.js?v=135';
+import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=135';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=135';
+import { agoShort, needsHtml } from './needs-view.js?v=135';
+import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=135';
+import { terminalsModel } from './terminals-view.js?v=135';
+import { handoffCardHtml } from './handoff-view.js?v=135';
+import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=135';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -785,6 +784,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   for (const x of ov.rejected || []) if (!runners.some((r) => r.id === x.claimed)) warn.push(`Refused a runner${x.claimed ? ` claiming to be <b>${esc(x.claimed)}</b>` : ''}: ${esc(x.reason)} · ${esc(ago(x.at, now))}`);
   if (ov.push && !ov.push.configured) warn.push('Push is not configured, so you will not be told when a session needs you.');
   if (ov.push?.last_error) warn.push(`Last push failed: ${esc(ov.push.last_error)}`);
+  if (ov.machine_locks?.problem) warn.push(`Machine locks: ${esc(ov.machine_locks.problem)}`);
   if (ov.files === false) warn.push('CASA_SIGNING_SECRET is unset, so images and files cannot be shown.');
 
   const head = `<div class="hhead"><h1>Claude</h1>${v ? `<button type="button" class="hverdict ${v[0]}" data-usage title="Machines and usage"><i></i><span>${esc(v[1])}</span></button>` : ''}<button class="hplus" data-new type="button" aria-label="New session" title="New session">${svg('add')}</button></div>`;
@@ -843,7 +843,6 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
     ${warn.map((w) => `<div class="cwarn">${w}</div>`).join('')}
     ${paceCardHtml(ov, now)}
     ${needsHtml(ov.needs, now, ui.agents)}
-    ${locksCardHtml(ov, now)}
     ${projSec}
     ${usageSec}
     ${termSec}
