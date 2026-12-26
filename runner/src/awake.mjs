@@ -35,8 +35,10 @@
  * releasing (an update, a restart, a crash, a kill) the helper holds on for
  * LINGER_MS more and then exits by itself. The next runner takes its own hold
  * meanwhile; if none comes back, the PC may sleep after that. It is started
- * `detached` because Node on Windows keeps its other children in a job object
- * that kills them the moment node exits.
+ * through `cmd /c start /b`: Node on Windows keeps its own children in a job
+ * object that kills them the moment node exits, but not their children. Not
+ * `detached`: without a console Windows PowerShell exits 0 at once, running
+ * nothing (seen on homepc).
  *
  * By hand, for a gap no runner covers (`hold`, default 15 min, max 120):
  *   node src/awake.mjs hold 20
@@ -290,7 +292,7 @@ export class JobWatch {
 
 /**
  * The helper's script. {PARENT} is this runner's pid, {LINGER} seconds. It
- * prints `held` once Windows accepted the request, waits for the runner to
+ * prints `held <its pid>` once Windows accepted the request, waits for the runner to
  * end, holds for {LINGER} s more and exits. A runner that releases kills it.
  * No stdin: PowerShell itself reads a redirected one.
  */
@@ -301,7 +303,7 @@ try { $parent = [System.Diagnostics.Process]::GetProcessById({PARENT}); $null = 
 Add-Type -Namespace CasaRunner -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
 # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x1). Not ES_DISPLAY_REQUIRED.
 if ([CasaRunner.Power]::SetThreadExecutionState([uint32]2147483649) -eq 0) { [Console]::Out.WriteLine('refused'); exit 3 }
-try { [Console]::Out.WriteLine('held') } catch { }
+try { [Console]::Out.WriteLine("held $PID") } catch { }
 if ($parent) { try { $parent.WaitForExit() } catch { } }
 Start-Sleep -Seconds {LINGER}
 exit 0
@@ -310,46 +312,54 @@ exit 0
 /** PowerShell's -EncodedCommand: base64 of UTF-16LE, so nothing needs quoting. */
 export const encodePs = (script) => Buffer.from(script, 'utf16le').toString('base64');
 
-/** Start one helper. cwd is the home folder: a process's cwd cannot be deleted on Windows, and `hold` may run from a worktree. */
+/** The helper's pid once Windows accepted its request, from what it printed. */
+const heldPid = (out) => Number(/^held (\d+)\s/m.exec(out)?.[1]) || null;
+
+/** Start one helper; the child returned is the short-lived cmd, whose `close` comes when the helper itself ends (its pipes). cwd is the home folder: a process's cwd cannot be deleted on Windows, and `hold` may run from a worktree. */
 function startHelper(sp, pid, lingerMs) {
   const script = HELPER_PS.replace('{PARENT}', String(pid)).replace('{LINGER}', String(Math.round(lingerMs / 1000)));
-  return sp('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodePs(script)],
-    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: true, cwd: homedir() });
+  return sp('cmd.exe', ['/d', '/c', 'start', '/b', 'powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodePs(script)],
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, cwd: homedir() });
 }
 
 /**
  * The Windows inhibitor: a hidden `powershell` child per held period.
- * @param {{spawn?: typeof spawn, log?: (m: string) => void, pid?: number}} [o]
+ * @param {{spawn?: typeof spawn, log?: (m: string) => void, pid?: number, kill?: (pid: number) => void}} [o]
  */
 export function windowsInhibitor(o = {}) {
   const sp = o.spawn ?? spawn;
   const log = o.log ?? ((m) => console.log(`[runner] ${m}`));
   const pid = o.pid ?? process.pid;
-  let child = null;
+  let child = null;   // { pid: the helper's, once held; released }
+  const end = o.kill ?? ((p) => process.kill(p));
+  const kill = (h) => { try { end(h.pid); } catch { /* gone */ } };
   return {
     acquire() {
       if (child) return;
       const c = startHelper(sp, pid, LINGER_MS);
-      child = c;
+      const h = { pid: null, released: false };
+      child = h;
       let out = '';
       let err = '';
       c.stdout?.on('data', (b) => {
+        if (h.pid) return;
         out += b;
-        if (out.includes('held')) { log(`keep-awake: Windows accepted the request (helper pid ${c.pid})`); out = ''; }
+        h.pid = heldPid(out);
+        if (!h.pid) return;
+        if (h.released) kill(h);
+        else log(`keep-awake: Windows accepted the request (helper pid ${h.pid})`);
       });
       c.stderr?.on('data', (b) => { err = (err + b).slice(-400); });
-      c.on('error', (e) => { log(`keep-awake: helper could not start: ${e.message}`); if (child === c) child = null; });
-      c.on('exit', (code) => {
-        if (child === c) {
-          child = null;
-          log(`keep-awake: helper ended unexpectedly (exit ${code}${out.includes('refused') ? ', Windows refused the request' : ''}${err.trim() ? `: ${err.trim().replace(/\s+/g, ' ')}` : ''}); the PC may sleep`);
-        }
-      });
+      const ended = (why) => { if (child === h) { child = null; log(`keep-awake: helper ${why}; the PC may sleep`); } h.pid = null; };
+      c.on('error', (e) => ended(`could not start: ${e.message}`));
+      c.on('close', () => ended(`ended unexpectedly${out.includes('refused') ? ' (Windows refused the request)' : ''}${err.trim() ? `: ${err.trim().replace(/\s+/g, ' ')}` : ''}`));
     },
     release() {
-      const c = child;
+      const h = child;
       child = null;
-      try { c?.kill(); } catch { /* gone */ }
+      if (!h) return;
+      h.released = true;   // still starting: ended the moment it says its pid
+      if (h.pid) kill(h);
     },
     /** The runner is about to end: leave the helper to outlive it; start one if the last had died. */
     handOver() { if (!child) this.acquire(); },
@@ -373,12 +383,13 @@ export function holdCli(args, { platform = process.platform, spawn: sp = spawn, 
     let text = '';
     const see = (b) => {
       text += b;
-      if (/^held/m.test(text)) { out(`holding this PC awake for ${min} min (helper pid ${c.pid}; end it early with: taskkill /F /PID ${c.pid})`); res(0); }
+      const h = heldPid(text);
+      if (h) { out(`holding this PC awake for ${min} min (helper pid ${h}; end it early with: taskkill /F /PID ${h})`); res(0); }
     };
     c.stdout.on('data', see);
     c.stderr.on('data', see);
     c.on('error', (e) => { out(`NOT held: ${e.message}`); res(1); });
-    c.on('exit', (code) => { out(`NOT held: the helper exited ${code}: ${text.trim().slice(-400)}`); res(1); });
+    c.on('close', () => { if (!heldPid(text)) out(`NOT held: the helper ended: ${text.trim().slice(-400)}`); res(1); });
   });
 }
 

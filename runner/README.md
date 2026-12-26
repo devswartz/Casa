@@ -614,8 +614,10 @@ runner: when the runner ends without releasing (update, restart, crash, kill,
 task restart) the child holds for 5 min more (`LINGER_MS`) and exits by
 itself. The new runner takes its own hold at start (a manager) or when it
 resumes its workers (15 s later), so the two overlap; if no runner comes back
-the PC may sleep after the 5 min. No extra process is started, and the startup
-cleanup does not touch it (it is `powershell`, not a `node … main.mjs`). An
+the PC may sleep after the 5 min. The startup cleanup does not touch the
+child (it is `powershell`, not a `node … main.mjs`). It is started through a
+short-lived `cmd /c start /b` (one more process start per
+hold): Node's job object kills node's own children with it. An
 update in progress also counts as working.
 
 **By hand**, for a gap no runner covers: `node src/awake.mjs hold 20` (minutes,

@@ -114,45 +114,51 @@ test('awake: the helper asks for system-required only (never the display), and o
 
 test('awake: the Windows inhibitor spawns one hidden helper, ends it by killing it, and logs an unexpected exit', () => {
   const spawned = [];
+  const killed = [];
   const logs = [];
   const sp = (cmd, args, opts) => {
     const c = new EventEmitter();
     c.pid = 4242 + spawned.length;
     c.stdout = new EventEmitter(); c.stderr = new EventEmitter();
-    c.kill = () => { c.killed = true; };
     spawned.push({ cmd, args, opts, c });
     return c;
   };
-  const inh = windowsInhibitor({ spawn: sp, log: (m) => logs.push(m), pid: 777 });
+  const inh = windowsInhibitor({ spawn: sp, log: (m) => logs.push(m), pid: 777, kill: (p) => killed.push(p) });
   inh.acquire(); inh.acquire();
   assert.equal(spawned.length, 1);
   const { cmd, args, opts, c } = spawned[0];
-  assert.equal(cmd, 'powershell.exe');
+  assert.equal(cmd, 'cmd.exe');
+  assert.deepEqual(args.slice(0, 5), ['/d', '/c', 'start', '/b', 'powershell.exe'], 'a grandchild: Node\'s job object kills its own children with the runner');
+  assert.ok(args.join(' ').length < 8000, 'cmd takes 8191 characters');
   assert.equal(opts.windowsHide, true);
   assert.ok(args.includes('-NoProfile') && args.includes('-EncodedCommand'));
   const script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
   assert.match(script, /GetProcessById\(777\)/);
   assert.match(script, /Start-Sleep -Seconds 300\b/);
-  assert.equal(opts.detached, true, 'or Node\'s job object kills it with the runner');
+  assert.ok(!opts.detached, 'Windows PowerShell runs nothing without a console');
   assert.equal(opts.stdio[0], 'ignore');
-  c.stdout.emit('data', 'held\r\n');
-  assert.ok(logs.some((m) => /accepted the request \(helper pid 4242\)/.test(m)));
+  c.stdout.emit('data', 'held 5151\r\n');
+  c.emit('exit', 0);   // cmd is done; the helper lives on
+  assert.ok(logs.some((m) => /accepted the request \(helper pid 5151\)/.test(m)));
   inh.handOver();
   assert.equal(spawned.length, 1, 'handing over starts nothing');
-  assert.ok(!c.killed && inh.held);
+  assert.ok(!killed.length && inh.held);
   inh.release();
-  assert.equal(c.killed, true);
+  assert.deepEqual(killed, [5151]);
   assert.equal(inh.held, false);
-  c.emit('exit', 0);
+  c.emit('close', 0);
   assert.equal(logs.filter((m) => /unexpectedly/.test(m)).length, 0, 'a requested exit is not news');
   inh.acquire();
   const c2 = spawned[1].c;
   c2.stdout.emit('data', 'refused\r\n');
-  c2.emit('exit', 3);
-  assert.ok(logs.some((m) => /helper ended unexpectedly \(exit 3, Windows refused the request\)/.test(m)));
+  c2.emit('close', 0);
+  assert.ok(logs.some((m) => /helper ended unexpectedly \(Windows refused the request\)/.test(m)));
   assert.equal(inh.held, false);
   inh.handOver();
   assert.equal(spawned.length, 3, 'a helper that had died is replaced before the runner goes');
+  inh.release();
+  spawned[2].c.stdout.emit('data', 'held 6161\r\n');
+  assert.deepEqual(killed, [5151, 6161], 'released while still starting: ended as soon as its pid is known');
 });
 
 test('awake: the helper is nothing the startup cleanup, the worker reaper or a session would take for a leftover', () => {
@@ -175,11 +181,11 @@ test('awake: a hold by hand says when Windows accepted it, and fails visibly', a
     act?.(c);
     return p.then((code) => ({ code, said: said.join(' '), script }));
   };
-  const ok = await start(['hold', '20'], (c) => c.stdout.emit('data', 'held\r\n'));
+  const ok = await start(['hold', '20'], (c) => c.stdout.emit('data', 'held 77\r\n'));
   assert.equal(ok.code, 0);
-  assert.match(ok.said, /20 min \(helper pid 9/);
+  assert.match(ok.said, /20 min \(helper pid 77/);
   assert.match(ok.script, /Start-Sleep -Seconds 1200\b/);
-  const no = await start(['hold'], (c) => { c.stdout.emit('data', 'refused\r\n'); c.emit('exit', 3); });
+  const no = await start(['hold'], (c) => { c.stdout.emit('data', 'refused\r\n'); c.emit('close', 0); });
   assert.equal(no.code, 1);
   assert.match(no.said, /NOT held.*refused/);
   for (const bad of ['0', '121', 'x']) assert.equal((await start(['hold', bad])).code, 64);
