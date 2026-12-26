@@ -221,7 +221,8 @@ export class Runner {
    * @param {object} o.z           zod
    * @param {object} o.link        a Link (or a fake with sendDurable/send/on)
    * @param {(account?: string) => string} o.readToken   the account's token (the name is required: there is no default account)
-   * @param {Record<string,string|undefined>} o.parentEnv   the runner's own env, read-only
+   * @param {Record<string,string|undefined>} o.parentEnv   the runner's own env, read-only; sessions' env is built from it
+   * @param {Record<string,string|undefined>} [o.gitParentEnv]   the same with the PATH for the runner's own git (src/gitexe.mjs); default parentEnv
    * @param {string} [o.sdkVersion]
    * @param {(m:string) => void} [o.log]
    * @param {import('./update.mjs').Updater} [o.updater]   remote self-update (feature update1)
@@ -484,7 +485,7 @@ export class Runner {
       statePath: this.o.diskAlertFile !== undefined ? this.o.diskAlertFile : dataDir ? join(dataDir, 'disk-alert.json') : null,
     });
     this.hygieneTiming = hygieneTiming(this.o.parentEnv, (m) => this.log(`WARNING ${m}`));
-    const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts(), skipLfs: (top) => this.skipLfs(top) });
+    const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.gitParentEnv ?? this.o.parentEnv), timeouts: () => this.gitTimeouts(), skipLfs: (top) => this.skipLfs(top) });
     this.hygieneWt = wt;
     this.janitor = new Janitor({
       root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, graceMs: this.o.janitorGraceMs,
@@ -609,7 +610,7 @@ export class Runner {
     return new Team({
       sdk: this.o.sdk, z: this.o.z,
       context: this.ctxCfg,
-      wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv), timeouts: () => this.gitTimeouts(), skipLfs: (top) => this.skipLfs(top) }),
+      wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.gitParentEnv ?? this.o.parentEnv), timeouts: () => this.gitTimeouts(), skipLfs: (top) => this.skipLfs(top) }),
       launch: (node, content, { resume, account }) => this.launch(node, content, resume, account),
       live: (sid) => this.live(sid),
       sendDurable: (f) => this.o.link.sendDurable(f),
@@ -1490,7 +1491,7 @@ export class Runner {
       // ------------------------------------------- Hand off (handoff1) ---
       case 'git_state': {
         this.checkCwd(a.cwd);
-        return await gitState(a.cwd, { env: gitEnv(this.o.parentEnv), git: this.o.git });
+        return await gitState(a.cwd, { env: gitEnv(this.o.gitParentEnv ?? this.o.parentEnv), git: this.o.git });
       }
       case 'handoff_save': {
         const text = String(a.text ?? '');

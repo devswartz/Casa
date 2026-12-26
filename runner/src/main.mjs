@@ -23,6 +23,7 @@ import { Runner, RESTART_RESUME_DELAY_MS } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
 import { Updater, makeRun, updateEnv } from './update.mjs';
 import { gitEnv } from './runner.mjs';
+import { pickGit, sessionParent } from './gitexe.mjs';
 import { JobWatch, keepAwakeFor } from './awake.mjs';
 import { harnessCall } from './harness.mjs';
 import { comfyCall } from './comfy.mjs';
@@ -86,6 +87,17 @@ try {
   sdkVersion = JSON.parse(readFileSync(join(dirname(require.resolve('@anthropic-ai/claude-agent-sdk')), 'package.json'), 'utf8')).version;
 } catch { /* shown as unknown on the page */ }
 
+// Windows: git without its wrapper, for this process (its git calls and the
+// SDK's) only. Sessions keep the PATH the runner was started with (src/gitexe.mjs).
+let parentEnv = process.env;
+{
+  const { dirname } = await import('node:path');
+  const path = process.env.PATH;
+  const g = await pickGit({ path, envFor: (p) => gitEnv(sessionParent(process.env, p)), cwd: dirname(configPath) });
+  if (g.path) { parentEnv = sessionParent(process.env, path); process.env.PATH = g.path; }
+  if (g.note) console.log(`[runner] ${g.note}`);
+}
+
 // This checkout's commit rides every hello, and casa's Update button moves it
 // to origin/main (src/update.mjs). git and npm get the no-secrets git env plus
 // proxy/CA settings (a corporate network), nothing else.
@@ -115,7 +127,7 @@ const awake = keepAwakeFor(process.platform);
 // ...and while a harness or ComfyUI job runs here (polled locally; config keepAwakeJobs).
 const jobWatch = awake ? new JobWatch({ harness: harnessCall, comfy: comfyCall }) : null;
 runner = new Runner({
-  config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
+  config, sdk, z, link, readToken, parentEnv, gitParentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
   updater, code, exit: (c) => stop(c), awake, jobWatch, configPath,
   // save_to_library uploads to the host the link dials, with the link's credential (src/library-save.mjs).
   // A getter: it follows the URL the link is on now (LAN or its fallback).

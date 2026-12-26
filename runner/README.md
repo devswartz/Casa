@@ -222,6 +222,15 @@ included; not what those start in turn (a session's shells, git's helpers).
 | env `CASA_RUNNER_BUILD_CLEAN_HOURS` | 6 | higher: a kept worktree's `git clean -n` starts later |
 | env `CASA_RUNNER_MIN_FREE_GB` / config `minFreeGB` | 20 | a disk below it runs the janitor up to every 15 min; better to free space than to lower it |
 
+**Windows: git without its wrapper** (`src/gitexe.mjs`). `Git\cmd\git.exe`
+only starts `Git\mingw64\bin\git.exe`: two starts per command. At its start the
+runner puts the real one first on its own PATH, for its git calls and the SDK's,
+once the real one has shown it finds the same shell tools and reads the same
+configuration as the wrapper; otherwise nothing changes. `runner.log` says which
+(`git: ... directly` or `git: using the wrapper ... (why)`). Sessions keep the
+original PATH: Claude Code finds bash.exe from where git.exe is. So git run by
+an agent still costs two.
+
 Env is read at runner start. There is no setting for the node count or for
 the process list at a worker's end. On a runner from before this section, also
 close the Claude page's session list: each 30 s refresh started one `git
@@ -1977,6 +1986,6 @@ from the repo root.
 `src/safety.mjs` (the guards), `src/session.mjs` (one SDK session),
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
-`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard), `src/procguard.mjs` (worker priority, the reaper), `src/heavy.mjs` (heavy slots), `src/load.mjs` (CPU load), `src/spawns.mjs` (process-start counter), `src/repofiles.mjs` (worktrees and branches from git's files). In-process MCP tools: `show_user` is
+`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard), `src/procguard.mjs` (worker priority, the reaper), `src/heavy.mjs` (heavy slots), `src/load.mjs` (CPU load), `src/spawns.mjs` (process-start counter), `src/repofiles.mjs` (worktrees and branches from git's files), `src/gitexe.mjs` (Windows: git without its wrapper). In-process MCP tools: `show_user` is
 built in `RunnerSession.options()`, the team tools in `src/team.mjs`, `save_to_library`'s upload in `src/library-save.mjs`, casa-vault's relay and `vault_search` in `src/vault.mjs`. The usage scanner is `src/scanner.mjs`; agent-to-agent
 tools belong in modules of their own beside these.
