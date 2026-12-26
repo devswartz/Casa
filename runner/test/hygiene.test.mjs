@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   CLEANUP_DIR, DiskGuard, GB, Janitor, buildOutputs, dirSize, fmtGB, hygieneTiming, janitorMode, measureFree, releaseWorktree, sweepTmp,
+  inspect,
 } from '../src/hygiene.mjs';
 import { tmpDir } from '../../test/tmp.mjs';
 import { samePath, WorktreeLocks } from '../src/worktree.mjs';
@@ -137,6 +138,17 @@ test('the main checkout is never touched', async () => {
   const r = await releaseWorktree(wt, { dir: repo, branch: 'main', targets: ['main'] });
   assert.equal(r.action, 'skipped');
   assert.ok(existsSync(join(repo, 'target/x')));
+});
+
+test('the main checkout is never touched, also when the worktree list spells its path another way (Windows: mapped drive, 8.3 name)', async () => {
+  const { repo, w, wt } = await fixture();
+  put(repo, 'target/x', 'build');
+  const list = wt.list.bind(wt);
+  wt.list = async (d) => (await list(d)).map((x, i) => (i ? x : { ...x, path: 'X:/REPO~1' }));
+  const r = await releaseWorktree(wt, { dir: repo, branch: 'main', targets: ['main'] });
+  assert.equal(r.why, 'the main checkout');
+  assert.ok(existsSync(join(repo, 'target/x')));
+  assert.equal((await inspect(wt, w.path)).isMain, false);
 });
 
 // ---------------------------------------------------------------- janitor ---

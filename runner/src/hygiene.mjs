@@ -261,7 +261,9 @@ export async function inspect(wt, dir, { targets = [] } = {}) {
   const [toplevel, gitDir, tip] = rp.stdout.trim().split('\n').map((s) => s.trim());
   const listed = await wt.list(dir);
   const main = listed[0]?.path ?? null;
-  const isMain = !!main && samePath(main, toplevel);
+  // Only a linked worktree's git dir is <repo>/worktrees/<id>. Paths alone may spell one
+  // folder two ways on Windows (a mapped drive, an 8.3 name): then the main checkout would pass as linked.
+  const isMain = (!!main && samePath(main, toplevel)) || !/[\\/]worktrees[\\/][^\\/]+$/.test(gitDir);
   const dirty = await wt.dirtyAll(dir);
   const busy = IN_PROGRESS.find((f) => existsSync(join(gitDir, f))) ?? null;
   const locked = existsSync(join(gitDir, 'locked'));
