@@ -11,7 +11,8 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -304,6 +305,28 @@ test('installCli: copies only casa-vault, executable, with LF line endings (a CR
   const r = await new Promise((resolve) => { const p = spawn(join(bin, 'casa-vault'), ['search', 'x'], { env: { PATH: process.env.PATH } }); let e = ''; p.stderr.on('data', (c) => { e += c; }); p.on('close', (status) => resolve({ status, e })); });
   assert.equal(r.status, 3);
   assert.match(r.e, /only inside a casa team session/);
+});
+
+test('installCli: a script in use (Windows refuses to replace it) is moved aside; a failure leaves the old one in place', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'casa-lock-bin-'));
+  const bin = join(d, 'bin'); const src = join(d, 'src'); const dest = join(bin, 'casa-lock');
+  const put = (text, move) => { writeFileSync(src, text); return installCli(bin, { src, name: 'casa-lock', move }); };
+  await put('one\n');
+  const eperm = () => Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+  // As Windows does: renaming ONTO an existing file that is running is refused, renaming it away is not.
+  const inUse = async (from, to) => { if (existsSync(to)) throw eperm(); return rename(from, to); };
+  await put('two\n', inUse);
+  assert.equal(readFileSync(dest, 'utf8'), 'two\n');
+  assert.equal(statSync(dest).mode & 0o111, 0o111);
+  assert.deepEqual(readdirSync(bin), ['casa-lock']);
+  // The new file cannot be put in place at all: the old one comes back, nothing is left over, the error is told.
+  await assert.rejects(put('three\n', async (from, to) => { if (from.endsWith('.tmp')) throw eperm(); return rename(from, to); }), /EPERM/);
+  assert.equal(readFileSync(dest, 'utf8'), 'two\n');
+  assert.deepEqual(readdirSync(bin), ['casa-lock']);
+  // A set-aside copy that could not be deleted then goes at the next install; another script's does not.
+  writeFileSync(`${dest}.1-a.old`, 'x'); writeFileSync(join(bin, 'casa-vault.1-a.old'), 'x');
+  await put('four\n');
+  assert.deepEqual(readdirSync(bin).sort(), ['casa-lock', 'casa-vault.1-a.old']);
 });
 
 test('vault_search (managers): names and ids as text; an empty result says so; a failure throws the reason', async () => {

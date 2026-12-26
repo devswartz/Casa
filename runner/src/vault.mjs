@@ -23,7 +23,7 @@
  */
 import { createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { call } from './library-save.mjs';
@@ -295,16 +295,28 @@ export function writeFields(form) {
  * Copy scripts/casa-vault (or `src`) into `dir` (alone, so nothing else of scripts/ lands
  * on PATH) with LF line endings: Git for Windows checks text out as CRLF by
  * default, which bash cannot run. Refreshed at every runner start, so an
- * update's new script is what sessions get. Returns the directory.
+ * update's new script is what sessions get, also while a command still runs the
+ * old one. Returns the directory.
  */
-export async function installCli(dir, { src = SCRIPT_SRC, name = 'casa-vault' } = {}) {
+export async function installCli(dir, { src = SCRIPT_SRC, name = 'casa-vault', move = rename } = {}) {
   const text = (await readFile(src, 'utf8')).replace(/\r\n/g, '\n');
   await mkdir(dir, { recursive: true });
   const dest = join(dir, name);
+  // Copies set aside by an earlier install; one a command still runs cannot be deleted yet and waits for the next.
+  for (const f of await readdir(dir)) if (f.startsWith(`${name}.`) && f.endsWith('.old')) await rm(join(dir, f), { force: true }).catch(() => {});
   const tmp = `${dest}.${process.pid}.tmp`;
-  await writeFile(tmp, text, { mode: 0o755 });
-  await chmod(tmp, 0o755);
-  await rename(tmp, dest);
+  try {
+    await writeFile(tmp, text, { mode: 0o755 });
+    await chmod(tmp, 0o755);
+    await move(tmp, dest).catch(async (e) => {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      // Windows does not replace a file a bash is running (casa-lock waiting or holding), but lets it be renamed.
+      const old = `${dest}.${process.pid}-${Date.now().toString(36)}.old`;
+      await move(dest, old);
+      try { await move(tmp, dest); } catch (e2) { await move(old, dest); throw e2; }
+      await rm(old, { force: true }).catch(() => {});
+    });
+  } catch (e) { await rm(tmp, { force: true }).catch(() => {}); throw e; }
   return dir;
 }
 
