@@ -99,6 +99,41 @@ test('migration: an existing claude_sessions table gains the team columns in pla
   assert.deepEqual(store.projectSettings('ct105', 'p').models, { light: 'haiku', standard: 'sonnet', heavy: 'opus' });
 });
 
+test('migration: a row from before model_choice gets the alias its resolved id came from; other models stay', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-mig-'));
+  const first = new ClaudeStore(dir);
+  const row = { runner: 'ct105', account: 'personal', machine: 'M', project: 'p', cwd: '/p', title: 't', status: 'done', mode: 'default', owner: 'devon',
+    created_at: 1, last_activity: 2, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0 };
+  const was = ['claude-opus-5-5', 'claude-sonnet-5-5[1m]', 'claude-haiku-4-5-20251001', 'opus', 'other-1', null];
+  was.forEach((model, i) => first.create({ ...row, id: `s${i}`, model }));
+  first.db.exec('ALTER TABLE claude_sessions DROP COLUMN model_choice');
+  first.db.close();
+  const choices = (s) => was.map((_, i) => s.get(`s${i}`).model_choice);
+  const store = new ClaudeStore(dir);
+  assert.deepEqual(choices(store), ['opus', 'sonnet[1m]', 'haiku', 'opus', 'other-1', null]);
+  assert.deepEqual(was.map((_, i) => store.get(`s${i}`).model), was, 'what it ran on is kept');
+  store.update('s0', { model_choice: 'claude-opus-5-5' });
+  store.db.close();
+  assert.equal(new ClaudeStore(dir).get('s0').model_choice, 'claude-opus-5-5', 'only once: a later deliberate pin stays');
+});
+
+test('rotation: the successor\'s row takes the choice; a model picked on a closed session is kept for its resume', async () => {
+  const { default: Fastify } = await import('fastify');
+  const { registerClaudeRoutes } = await import('../dist/claude-routes.js');
+  const h = await setup();
+  const r = await fakeRunner(h.url, { onReq: (f) => (f.op === 'model' ? { live: false } : undefined) });
+  const mgr = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'lead', owner: 'devon', manager: true });
+  h.hub.ingest(h.store.get(mgr.id), null, Date.now(), { k: 'init', model: 'claude-opus-5-5', mode: mgr.mode });
+  await r.acked(r.send({ type: 'spawn', sid: NEXT, parent: null, root: NEXT, depth: 0, role: 'manager', rotate_of: mgr.id, project: 'proj', cwd: '/srv/proj', ts: Date.now() }));
+  assert.deepEqual([h.store.get(NEXT).model, h.store.get(NEXT).model_choice], ['opus', 'opus']);
+  const app = Fastify();
+  app.addHook('preHandler', async (req) => { req.principal = { user: 'devon', role: 'admin', device: 'test' }; });
+  registerClaudeRoutes(app, { hub: h.hub, policy: { surfaces: { claude: { roles: ['admin'] } } }, audit: { log: () => {} }, signingSecret: 's3cret' });
+  assert.equal((await app.inject({ method: 'POST', url: `/api/v1/claude/sessions/${NEXT}/model`, payload: { model: 'sonnet' } })).statusCode, 200);
+  assert.equal(h.store.get(NEXT).model_choice, 'sonnet');
+  await app.close(); r.ws.close(); h.close();
+});
+
 test('casa advertises team1 in its welcome', async () => {
   const h = await setup();
   const r = await fakeRunner(h.url);

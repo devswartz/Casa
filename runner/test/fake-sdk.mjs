@@ -14,9 +14,10 @@ export const LAUNCH_FAILED = "Claude Code native binary at C:\\fake\\claude.exe 
 /**
  * `checkCwd`: accountInfo fails the way the real SDK does when the working
  * directory is missing (Work PC 2026-12-09). `failLaunches`: that many
- * launches fail first (a transient failure).
+ * launches fail first (a transient failure). `resolveModel`: what `init` reports for
+ * the model asked for (the real one turns an alias into a full id).
  */
-export function fakeSdk({ script, initMode, accountOverride, checkCwd = false, failLaunches = 0 } = {}) {
+export function fakeSdk({ script, initMode, accountOverride, checkCwd = false, failLaunches = 0, resolveModel = (m) => m } = {}) {
   let failsLeft = failLaunches;
   const calls = { queries: [], prompts: [], interrupts: 0, modes: [], models: [], renamed: [] };
 
@@ -47,7 +48,7 @@ export function fakeSdk({ script, initMode, accountOverride, checkCwd = false, f
           first = false;
           yield {
             type: 'system', subtype: 'init', apiKeySource, permissionMode: (typeof initMode === 'function' ? initMode(options) : initMode) ?? options.permissionMode,
-            model: options.model ?? 'claude-test', cwd: options.cwd, claude_code_version: '0.0.0-fake',
+            model: resolveModel(options.model) ?? 'claude-test', cwd: options.cwd, claude_code_version: '0.0.0-fake',
             tools: ['Bash', 'Read'], session_id: options.sessionId ?? options.resume,
           };
         }

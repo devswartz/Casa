@@ -27,7 +27,7 @@
  */
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import type { ClaudeHub, SessionRow } from './claude.js';
+import { DEFAULT_MANAGER_MODEL, type ClaudeHub, type SessionRow } from './claude.js';
 import { accountWords, otherAccount } from './account-view.js';
 
 // ------------------------------------------------------------- template ---
@@ -432,7 +432,7 @@ export class Handoffs {
     const team = this.hub.teamArg(row);
     try {
       await this.hub.request(row.runner, 'send', {
-        sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: [{ type: 'text', text }], takeover: false, from: 'handoff',
+        sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model_choice, content: [{ type: 'text', text }], takeover: false, from: 'handoff',
         ...(team ? { team } : {}), ...(row.kind === 'handoff_writer' ? { bare: true } : {}),
       });
     } catch (err) {
@@ -650,7 +650,7 @@ export class Handoffs {
       oldId: row.id, oldTitle: row.title, srcRunner: row.runner, srcMachine: c.srcMachine, cross: c.cross, warnings, manager: c.manager,
       archive: () => this.hub.store.update(row.id, { archived: 1, moved_to: target.new_id }),
       unarchive: () => this.hub.store.update(row.id, { archived: 0, moved_to: null }),
-      mode: row.mode, model: row.model, closeOld: row,
+      mode: row.mode, model: row.model_choice, closeOld: row,
     });
   }
 
@@ -744,9 +744,10 @@ export class Handoffs {
   /** A top manager: casa records the new row and moves the team rows; the runner moves its own team and starts it. */
   private async startManager(old: SessionRow, newId: string, prompt: string, by: string): Promise<SessionRow> {
     const now = Date.now();
+    const model = old.model_choice || DEFAULT_MANAGER_MODEL;
     this.hub.store.create({
       id: newId, runner: old.runner, account: this.hub.initialAccount(old.runner), machine: old.machine, project: old.project, cwd: old.cwd,
-      title: old.title, status: 'starting', mode: old.mode, model: old.model, owner: by, created_at: now, last_activity: now,
+      title: old.title, status: 'starting', mode: old.mode, model, owner: by, created_at: now, last_activity: now,
       fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
       role: 'manager', root_id: newId, ask_deploy: old.ask_deploy, team_state: 'working',
     });
@@ -759,7 +760,7 @@ export class Handoffs {
     });
     tx();
     try {
-      await this.hub.request(old.runner, 'handoff_team', { sid: old.id, new_sid: newId, content: [{ type: 'text', text: prompt }], team: this.hub.teamArg(this.hub.store.get(newId)!), title: old.title, model: old.model }, 60_000);
+      await this.hub.request(old.runner, 'handoff_team', { sid: old.id, new_sid: newId, content: [{ type: 'text', text: prompt }], team: this.hub.teamArg(this.hub.store.get(newId)!), title: old.title, model }, 60_000);
     } catch (err) {
       // Put the team back exactly as it was, then report.
       db.transaction(() => {

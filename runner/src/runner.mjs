@@ -915,6 +915,7 @@ export class Runner {
     const tn = extras === WRITER_EXTRAS ? null : this.team?.get(sid);
     // A manager with no model chosen runs the manager default (Opus), not the CLI's own (Sonnet).
     if (!model && tn?.role === 'manager') model = DEFAULT_MANAGER_MODEL;
+    if (tn) this.team.setModel?.(tn, model);
     const prepare = tn?.parent ? () => this.team.prepareLaunch(tn, { resume: !!resume }) : null;
     const compactAt = this.compactAt(sid, extras);
     const heavy = wn && this.heavy ? new HeavyGuard({ slots: this.heavy, sid, owner, waitMs: this.heavyWaitMs, log: this.log, learned: this.memcaps?.learned ?? null, cwd }) : null;
@@ -1101,7 +1102,7 @@ export class Runner {
     if (s.faulted) return;
     this.book.noteLimit(s.o.account ?? this.legacy, l ?? {});
     this.resumer.limited(sid, l, {
-      cwd: s.o.cwd, mode: s.mode, model: s.model, account: s.o.account ?? this.legacy,
+      cwd: s.o.cwd, mode: s.mode, model: s.choice, account: s.o.account ?? this.legacy,
       bare: this.bare.has(sid), team: !!this.team?.get(sid),
     });
   }
@@ -1402,7 +1403,7 @@ export class Runner {
         const s = this.live(a.sid);
         return { mode: s ? await s.setMode(a.mode) : a.mode, live: !!s };
       }
-      case 'model': { this.refuseWorker(a.sid, 'a model change from casa'); const s = this.live(a.sid); if (s) await s.setModel(a.model); return { live: !!s }; }
+      case 'model': { this.refuseWorker(a.sid, 'a model change from casa'); const s = this.live(a.sid); if (s) await s.setModel(a.model); const n = this.team?.get(a.sid); if (n) this.team.setModel(n, a.model); return { live: !!s }; }
       case 'close': { this.refuseWorker(a.sid, 'a close from casa (use stop_worker)'); this.resumer.clear(a.sid, 'Devon closed it', 'devon'); const s = this.live(a.sid); if (s) s.close('closed'); return { live: !!s }; }
       case 'rename': {
         try { await this.o.sdk.renameSession?.(a.sid, String(a.title).slice(0, 200), { dir: a.cwd }); } catch { /* casa's title is authoritative */ }
@@ -1928,7 +1929,7 @@ export class Runner {
       .filter((b) => !(b?.type === 'text' && String(b.text ?? '').startsWith('[runner update]')));
     run.queued[s.sid] = queued;
     run.entries = run.entries.filter((e) => e.sid !== s.sid);
-    run.entries.push({ sid: s.sid, kind: n ? (n.parent ? 'worker' : 'manager') : 'session', cwd: s.o.cwd, mode: s.mode, model: s.model ?? null, account: s.o.account ?? null, bare: this.bare.has(s.sid), queued, at: Date.now() });
+    run.entries.push({ sid: s.sid, kind: n ? (n.parent ? 'worker' : 'manager') : 'session', cwd: s.o.cwd, mode: s.mode, model: s.choice, account: s.o.account ?? null, bare: this.bare.has(s.sid), queued, at: Date.now() });
     this.savePaused(run);
     const late = s.tools.size > 0;
     this.log(`pause: stopping ${s.sid.slice(0, 8)} at the deadline${late ? ` (its tool call ran past ${Math.round(grace / 1000)} s)` : ' between tool calls'}`);

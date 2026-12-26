@@ -156,7 +156,9 @@ export type Mode = typeof MODES[number];
 
 export interface SessionRow {
   id: string; runner: string; account: string; machine: string; project: string; cwd: string;
-  title: string; status: Status; mode: Mode; model: string | null; owner: string;
+  title: string; status: Status; mode: Mode;
+  /** The model it RUNS on: what was asked for until its `init`, then the resolved id Claude Code reports. For display only. */
+  model: string | null; owner: string;
   created_at: number; last_activity: number; fault: string | null;
   tokens_in: number; tokens_out: number; origin: 'casa' | 'takeover';
   api_key_source: string | null; archived: number; pending: number; detail: string | null;
@@ -175,6 +177,12 @@ export interface SessionRow {
    */
   role: TeamRole | null; parent_id: string | null; root_id: string | null; depth: number;
   task: string | null; scope: string | null; branch: string | null; worktree: string | null;
+  /**
+   * The model that was CHOSEN: an alias ('opus'), an explicit id, or null for
+   * the default. This, never `model`, is what a resume, a hand off or a
+   * rotation asks for, so an alias keeps meaning the newest of its family.
+   */
+  model_choice: string | null;
   model_reason: string | null; budget: string | null; ask_deploy: number;
   /** Why the runner put this worker on its account (runner/src/accounts.mjs); null when there was no choice to make. */
   account_reason?: string | null;
@@ -240,6 +248,8 @@ export const TEAM_UNFINISHED: readonly string[] = ['working', 'asking', 'waiting
 export const DEFAULT_MODELS = { light: 'haiku', standard: 'sonnet', heavy: 'opus' } as const;
 /** A manager session's model when none was chosen (Devon, 2026-12-14); workers use the tiers above. Same constant in runner/src/team.mjs. */
 export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
+/** The alias of a resolved model id's family ("claude-opus-5-5[1m]" -> "opus[1m]"); anything else as it is. Same function in runner/src/team.mjs. */
+export const familyAlias = (id: string): string => id.replace(/^claude-(opus|sonnet|haiku|fable)-\d[\w.-]*/, '$1');
 export interface ProjectSettings {
   runner: string; project: string; manager_default: boolean; ask_deploy: boolean; models: { light: string; standard: string; heavy: string };
   updated_at: number | null; updated_by: string | null;
@@ -259,14 +269,15 @@ const TEAM_COLUMNS: [string, string][] = [
   ['title_custom', 'INTEGER NOT NULL DEFAULT 0'],
   // Why the runner put this worker on its account (runner/src/accounts.mjs).
   ['account_reason', 'TEXT'],
+  ['model_choice', 'TEXT'],
 ];
 
 export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
 /** The most events one read of a session sends the page (ClaudeStore.page). */
 export const EVENT_PAGE = 2000;
 
-type TeamField = 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to' | 'moved_to' | 'account_reason';
-const TEAM_BLANK: Pick<SessionRow, TeamField> = {
+type TeamField = 'model_choice' | 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to' | 'moved_to' | 'account_reason';
+const TEAM_BLANK: Omit<Pick<SessionRow, TeamField>, 'model_choice'> = {
   role: null, parent_id: null, root_id: null, depth: 0, task: null, scope: null, branch: null, worktree: null,
   model_reason: null, budget: null, ask_deploy: 0, team_state: null, team_wait: 0, report: null, rotated_to: null, moved_to: null,
   account_reason: null,
@@ -346,6 +357,11 @@ export class ClaudeStore {
     // Migration: the team columns, added in place to an existing table.
     const have = new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name));
     for (const [name, type] of [...TEAM_COLUMNS, ['mode_pinned', 'INTEGER NOT NULL DEFAULT 0'] as [string, string]]) if (!have.has(name)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${name} ${type}`);
+    // Rows from before model_choice only kept the id their alias resolved to at the time; the choice was the alias.
+    if (!have.has('model_choice')) {
+      const set = this.db.prepare('UPDATE claude_sessions SET model_choice = ? WHERE model = ?');
+      for (const { model } of this.db.prepare('SELECT DISTINCT model FROM claude_sessions WHERE model IS NOT NULL').all() as { model: string }[]) set.run(familyAlias(model), model);
+    }
     this.db.exec('CREATE INDEX IF NOT EXISTS claude_sessions_root ON claude_sessions (root_id)');
     // Migration: the project's repository (every project is a GitHub repo; Devon, 2026-12-01).
     const pc = new Set((this.db.prepare('PRAGMA table_info(claude_projects)').all() as { name: string }[]).map((c) => c.name));
@@ -452,14 +468,15 @@ export class ClaudeStore {
       FROM claude_sessions s WHERE s.root_id = ? AND s.parent_id IS NOT NULL ORDER BY s.created_at`).all(rootId) as SessionRow[];
   }
 
+  /** `row.model` is what was asked for, so it is the choice too. */
   create(row: Omit<SessionRow, 'pending' | 'kind' | 'name' | 'description' | TeamField> & Partial<Pick<SessionRow, 'kind' | 'name' | 'description' | TeamField>>): void {
     this.db.prepare(`INSERT INTO claude_sessions (id, runner, account, machine, project, cwd, title, status, mode, model, owner,
       created_at, last_activity, fault, detail, tokens_in, tokens_out, origin, api_key_source, archived, kind, name, description,
-      role, parent_id, root_id, depth, task, scope, branch, worktree, model_reason, budget, ask_deploy, team_state, team_wait, report, rotated_to, moved_to, account_reason)
+      role, parent_id, root_id, depth, task, scope, branch, worktree, model_reason, budget, ask_deploy, team_state, team_wait, report, rotated_to, moved_to, account_reason, model_choice)
       VALUES (@id, @runner, @account, @machine, @project, @cwd, @title, @status, @mode, @model, @owner,
       @created_at, @last_activity, @fault, @detail, @tokens_in, @tokens_out, @origin, @api_key_source, @archived,
       @kind, @name, @description, @role, @parent_id, @root_id, @depth, @task, @scope, @branch, @worktree, @model_reason,
-      @budget, @ask_deploy, @team_state, @team_wait, @report, @rotated_to, @moved_to, @account_reason)`).run({ ...TEAM_BLANK, kind: 'session', name: null, description: null, ...row });
+      @budget, @ask_deploy, @team_state, @team_wait, @report, @rotated_to, @moved_to, @account_reason, @model_choice)`).run({ ...TEAM_BLANK, kind: 'session', name: null, description: null, model_choice: row.model, ...row });
   }
 
   addRateLimit(r: { runner: string; account: string; session_id: string | null; ts: number; info: Record<string, any>; windows: Record<string, any> | null }): void {
@@ -1646,7 +1663,7 @@ export class ClaudeHub {
       if (old.role !== 'manager' || old.parent_id) throw new Error('only a top manager rotates');
       this.store.create({
         id: sid, runner: old.runner, account: old.account, machine: old.machine, project: old.project, cwd: old.cwd,
-        title: old.title, status: 'starting', mode: old.mode, model: old.model || DEFAULT_MANAGER_MODEL, owner: old.owner, created_at: now, last_activity: now,
+        title: old.title, status: 'starting', mode: old.mode, model: (typeof f.model === 'string' && f.model.slice(0, 80)) || old.model_choice || DEFAULT_MANAGER_MODEL, owner: old.owner, created_at: now, last_activity: now,
         fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
         role: 'manager', root_id: sid, ask_deploy: old.ask_deploy, team_state: 'working', title_custom: old.title_custom ?? 0,
       });
@@ -2476,7 +2493,7 @@ export class ClaudeHub {
     } else if (k === 'mode') {
       patch.mode = e.mode as Mode;
     } else if (k === 'model') {
-      patch.model = (e.model as string) ?? null;
+      patch.model = patch.model_choice = (e.model as string) ?? null;
     } else if (k === 'limit') {
       // Filed under the account the session runs on NOW (the row follows the runner's `account` event).
       if (!this.accountUnknown.has(row.id) && row.account) {
@@ -3311,7 +3328,7 @@ export class ClaudeHub {
       // A new chat held while its machine slept: started now, as start() would have.
       if (m.origin === 'devon' && row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, false);
       const team = this.teamArg(row);
-      await this.request(row.runner, 'start', { sid: row.id, project: row.project, content: m.blocks, model: row.model, mode: row.mode, title: row.title, from: m.origin, ...(team ? { team } : {}) });
+      await this.request(row.runner, 'start', { sid: row.id, project: row.project, content: m.blocks, model: row.model_choice, mode: row.mode, title: row.title, from: m.origin, ...(team ? { team } : {}) });
       return;
     }
     // A turn already running only reads him at its next tool result: text
@@ -3320,7 +3337,7 @@ export class ClaudeHub {
     if (m.origin === 'devon' && row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, busy);
     const takeover = row.origin === 'takeover' && !this.store.latestOf(row.id, 'init');
     const team = this.teamArg(row);
-    await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
+    await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model_choice, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
   }
 
   private hold(row: SessionRow, m: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }, op: QueueOp = 'send'): void {
@@ -3451,7 +3468,7 @@ export class ClaudeHub {
     let r: { skipped?: string } | null;
     try {
       const team = this.teamArg(row);
-      r = await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, from: 'casa', ...(team ? { team } : {}) });
+      r = await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model_choice, content: '/compact', takeover: false, from: 'casa', ...(team ? { team } : {}) });
     } catch (err) {
       logged();
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Compact not delivered: ${(err as Error).message}` });

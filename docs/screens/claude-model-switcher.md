@@ -19,3 +19,18 @@ Because the alias's label parses to 5.6, it wins its family, so the pills read O
 Sonnet 5.6 · Haiku 5.5. A session reporting `claude-opus-5-6` selects the `opus` pill; one still on
 `claude-opus-5-5` keeps an extra "Opus 5.5 (current)" pill. No UI code changed for this; the test
 `test/model-label.test.mjs` pins that list.
+
+## Chosen model and running model (2026-12-26)
+
+A session has two models. The **chosen** one (`claude_sessions.model_choice` in casa, `node.model` and
+the session's `choice` in the runner) is what was asked for: an alias such as `opus`, or an exact id
+somebody picked. The **running** one (`claude_sessions.model`, reported by each `init`) is the id the
+alias resolved to, and is only for display.
+
+Every start, resume, hand off and rotation asks for the chosen model. Until this date they asked for the
+running one, so a manager started as `opus` was pinned to `claude-opus-5-5` at its first `init`, and every
+successor inherited the pin after the SDK moved to 5.6.
+
+Existing pins are undone once: casa when it adds the column, the runner when it loads a version 1
+`team-state.json` (top managers only). Both turn an exact id into its family alias. A pin somebody picked
+on purpose before then looks the same, so it is undone too; one picked later is kept.

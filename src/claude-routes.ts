@@ -630,7 +630,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       } catch (err) { return fail(reply, err); }
     });
 
-  const control = (path: string, op: string, args: (b: any, row: SessionRow) => Record<string, unknown> | string) =>
+  const control = (path: string, op: string, args: (b: any, row: SessionRow) => Record<string, unknown> | string, done?: (row: SessionRow, a: any, res: any) => void) =>
     app.post<{ Params: { id: string }; Body: any }>(`/api/v1/claude/sessions/:id/${path}`, async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
@@ -639,12 +639,18 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       const a = args(req.body ?? {}, row);
       if (typeof a === 'string') return reply.code(400).send({ error: a });
       log(p, req, row.id, a);
-      try { return await hub!.request(row.runner, op, { sid: row.id, ...a }); } catch (err) { return fail(reply, err); }
+      try {
+        const res = await hub!.request<any>(row.runner, op, { sid: row.id, ...a });
+        done?.(row, a, res);
+        return res;
+      } catch (err) { return fail(reply, err); }
     });
 
   control('interrupt', 'interrupt', () => ({}));
   control('close', 'close', () => ({}));
-  control('model', 'model', (b) => ({ model: b.model ? String(b.model).slice(0, 80) : null }));
+  control('model', 'model', (b) => ({ model: b.model ? String(b.model).slice(0, 80) : null }),
+    // A live session says so itself (its `model` event); a closed one is asked for this model when it resumes.
+    (row, a, res) => { if (res?.live === false) { hub!.store.update(row.id, { model: a.model, model_choice: a.model }); hub!.broadcastOverview(); } });
 
   // Mode is recorded even while the process is closed: it applies at resume.
   app.post<{ Params: { id: string }; Body: { mode?: string } }>('/api/v1/claude/sessions/:id/mode', async (req, reply) => {

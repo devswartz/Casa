@@ -428,6 +428,30 @@ test('a manager hand off keeps its team: casa re-parents the workers, the runner
   h.close();
 });
 
+test('MODEL: a hand off asks for the model that was chosen, not the id it resolved to: a manager and a plain session', async () => {
+  for (const [chosen, asked] of [[undefined, 'opus'], ['sonnet', 'sonnet'], ['claude-opus-5-5', 'claude-opus-5-5']]) {
+    for (const manager of [true, false]) {
+      const h = await setup();
+      const s = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'lead', owner: 'devon', manager, model: chosen });
+      await until(() => h.store.events(s.id).some((x) => x.e.k === 'turn'));
+      const ran = asked.startsWith('claude-') ? asked : `claude-${asked}-5-5`;
+      h.r.ev(s.id, { k: 'init', model: ran, mode: s.mode, apiKeySource: 'none' });
+      h.r.ev(s.id, { k: 'status', status: 'idle' });
+      await until(() => h.store.get(s.id).status === 'idle');
+      assert.equal(h.store.get(s.id).model, ran, 'the page still shows what it runs on');
+      await h.hub.handoff.begin({ kind: 'casa', id: s.id }, { runner: 'ct105', project: 'proj' }, { by: 'devon' });
+      await h.settle();
+      assert.equal(h.card(s.id).state, 'done', JSON.stringify(h.card(s.id)));
+      const want = manager ? asked : chosen ?? null;
+      assert.ok(h.r.reqs('send').every((f) => f.args.model === want), 'a resume asks for the choice too');
+      const move = manager ? h.r.reqs('handoff_team')[0] : h.r.reqs('start')[1];
+      assert.equal(move.args.model, want);
+      assert.equal(h.store.get(move.args.new_sid ?? move.args.sid).model_choice, want);
+      h.close();
+    }
+  }
+});
+
 test('a manager hand off whose team move fails puts every row back and says so', async () => {
   const h = await setup({ runner: { onReq: (f) => (f.op === 'handoff_team' ? new Error('the manager is running; it must be quiet') : undefined) } });
   const mgr = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'lead', owner: 'devon', manager: true });

@@ -162,6 +162,9 @@ export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet'
  */
 export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
 
+/** The alias of a resolved model id's family ("claude-opus-5-5[1m]" -> "opus[1m]"); anything else as it is. Same function in src/claude.ts. */
+export const familyAlias = (id) => id.replace(/^claude-(opus|sonnet|haiku|fable)-\d[\w.-]*/, '$1');
+
 /** How long message_project waits for casa to confirm before saying it is still on its way. */
 export const XP_REPLY_MS = 20_000;
 /** How long a refused start_worker call stays kept for `again: true`. */
@@ -601,7 +604,11 @@ export class Team {
       // marked lost, start_worker refused it with "this manager is lost" until
       // casa happened to resume it (2026-12-02, TV box). A manager an older
       // runner saved as lost is put back.
-      if (!n.parent) { if (n.state === 'lost') { n.state = 'working'; n.detail = null; } }
+      if (!n.parent) {
+        if (n.state === 'lost') { n.state = 'working'; n.detail = null; }
+        // Before v2 a handed-off manager's `model` was the id its alias had resolved to, not the choice.
+        if (!(j.v >= 2) && n.model) n.model = familyAlias(n.model);
+      }
       // A worker that already called report is finished, whatever its state
       // says: report() records the report at once but the state only follows
       // at its turn end, so a runner that died in between left it "working"
@@ -633,7 +640,7 @@ export class Team {
   saveSync() {
     if (!this.o.statePath) return;
     try {
-      writeFileSync(`${this.o.statePath}.tmp`, JSON.stringify({ v: 1, nodes: [...this.nodes.values()] }, null, 1), { mode: 0o600 });
+      writeFileSync(`${this.o.statePath}.tmp`, JSON.stringify({ v: 2, nodes: [...this.nodes.values()] }, null, 1), { mode: 0o600 });
       renameSync(`${this.o.statePath}.tmp`, this.o.statePath);
     } catch (e) { this.log(`team state not saved: ${e.message}`); }
   }
@@ -663,7 +670,7 @@ export class Team {
     if (!this.o.statePath || this.saving) { if (this.saving) this.dirty = true; return; }
     this.saving = true;
     const path = this.o.statePath;
-    const body = JSON.stringify({ v: 1, nodes: [...this.nodes.values()] }, null, 1);
+    const body = JSON.stringify({ v: 2, nodes: [...this.nodes.values()] }, null, 1);
     (async () => {
       await mkdir(dirname(path), { recursive: true });
       await writeFile(`${path}.tmp`, body, { mode: 0o600 });
@@ -759,6 +766,13 @@ export class Team {
     }
     this.save();
     return { askDeploy: n.askDeploy, models: n.models };
+  }
+
+  /** The model CHOSEN for a node (alias, id or null), never the id it resolved to: its relaunches and its successor use it. */
+  setModel(n, model) {
+    if (n.model === (model || null)) return;
+    n.model = model || null;
+    this.save();
   }
 
   notice(sid, text) {
@@ -2250,7 +2264,7 @@ export class Team {
     caller.state = 'rotating';
     caller.next = sid;
     this.save();
-    this.o.sendDurable({ type: 'spawn', id: randomUUID(), sid, parent: null, root: sid, depth: 0, role: 'manager', rotate_of: caller.sid, project: n.project, cwd: n.cwd, ts: this.now() });
+    this.o.sendDurable({ type: 'spawn', id: randomUUID(), sid, parent: null, root: sid, depth: 0, role: 'manager', rotate_of: caller.sid, model: n.model, project: n.project, cwd: n.cwd, ts: this.now() });
     caller.handoff = text;
     // The new session starts when this turn ends (finishRotation), so the two
     // never run at once on one team.

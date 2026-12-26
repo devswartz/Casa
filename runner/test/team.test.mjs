@@ -2273,6 +2273,41 @@ test('MANAGER MODEL: a manager with no model runs Opus, a sub-manager too, a wor
   assert.equal(h2.optsOf(MGR).model, 'sonnet', 'Devon chose sonnet');
 });
 
+/** The bundled Claude Code's aliases, before and after an SDK bump. */
+const aliases = (v) => (m) => ({ opus: `claude-opus-${v}`, sonnet: `claude-sonnet-${v}` })[m] ?? m;
+const rotated = async (h, from) => {
+  await until(() => h.r.live(from)?.status === 'idle', 4000, 'manager idle');
+  const r = await h.call(from, 'rotate_self', { handoff: 'Goal: ship r. Nothing is running. Next: deploy, then report to Devon.' });
+  assert.equal(r.error, null);
+  const spawn = h.link.durable.find((f) => f.type === 'spawn' && f.rotate_of === from);
+  h.team().turnEnded(h.team().get(from), { subtype: 'success' });
+  await until(() => h.r.live(spawn.sid)?.status === 'idle', 4000, 'new manager');
+  return spawn;
+};
+
+test('MANAGER MODEL: a rotation carries the CHOSEN model (alias or deliberate id), never the id it resolved to', async () => {
+  for (const [chosen, runs] of [['sonnet', 'claude-sonnet-5-5'], ['claude-opus-5-5', 'claude-opus-5-5'], [undefined, 'claude-opus-5-5']]) {
+    const h = setup({ sdkOpts: { resolveModel: aliases('5-5') } });
+    const res = await h.req('start', { sid: MGR, project: 'proj', mode: 'default', model: chosen, content: [{ type: 'text', text: 'go' }], title: 't', team: { role: 'manager' } });
+    assert.equal(res.ok, true, res.error);
+    const spawn = await rotated(h, MGR);
+    assert.equal(h.r.live(spawn.sid).model, runs, 'the session shows what it runs on');
+    assert.equal(h.optsOf(spawn.sid).model, chosen ?? 'opus');
+    assert.equal(spawn.model, chosen ?? 'opus', 'casa is told the choice');
+    for (const s of h.r.sessions.values()) s.close();
+  }
+});
+
+test('MANAGER MODEL: a model picked mid-session is the one its successor gets', async () => {
+  const h = setup({ sdkOpts: { resolveModel: aliases('5-6') } });
+  await h.startManager();
+  await until(() => h.r.live(MGR)?.status === 'idle', 4000, 'manager idle');
+  assert.equal((await h.req('model', { sid: MGR, model: 'sonnet' })).ok, true);
+  const spawn = await rotated(h, MGR);
+  assert.equal(h.optsOf(spawn.sid).model, 'sonnet');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
 test('MANAGER MODEL: a plain (non-manager) session still gets no model of its own', async () => {
   const h = setup();
   const res = await h.req('start', { sid: MGR, project: 'proj', mode: 'default', content: [{ type: 'text', text: 'go' }], title: 't' });

@@ -46,6 +46,18 @@ function setup({ wt = {} } = {}) {
 
 const mgrText = (s) => s.launched.filter((l) => l.sid === 'mgr').map((l) => l.text).join('\n');
 
+test('a manager an older runner saved with its RESOLVED model goes back to the alias, once; a choice saved since is kept', () => {
+  const s = setup();
+  const models = () => { const t = s.mk(); const m = ['mgr', 'm2', 'm3', 'w1'].map((x) => t.get(x).model); t.saveSync(); t.stopAll(); return m; };
+  const m = (sid, model) => ({ ...s.mgr, sid, root: sid, model });
+  s.write([m('mgr', 'claude-opus-5-5'), m('m2', 'claude-sonnet-5-5[1m]'), m('m3', null), s.w('w1', { state: 'done', model: 'claude-opus-5-5' })]);
+  assert.deepEqual(models(), ['opus', 'sonnet[1m]', null, 'claude-opus-5-5'], 'a worker\'s model was always the choice');
+  const t = s.mk();
+  t.setModel(t.get('mgr'), 'claude-opus-5-5');
+  t.saveSync(); t.stopAll();
+  assert.equal(models()[0], 'claude-opus-5-5', 'a deliberate pin survives restarts');
+});
+
 test('lost 1: lost workers never count as active, so they do not hold the team cap', () => {
   const s = setup();
   const nodes = [s.mgr, ...Array.from({ length: 21 }, (_, i) => s.w(`l${i}`, { state: 'lost' })), s.w('run', { state: 'working' })];

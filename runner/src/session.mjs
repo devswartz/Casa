@@ -85,7 +85,8 @@ export class RunnerSession {
     this.killGuard = o.killGuard ?? makeKillGuard({ log: o.log ?? ((m) => console.log(`[runner] ${m}`)) });
     this.sid = o.sid;
     this.mode = o.mode;
-    this.model = o.model || null;
+    this.choice = o.model || null;  // what was asked for (alias, id or null): every resume and successor asks for this again
+    this.model = this.choice;       // what it runs on: the resolved id once init says so
     this.status = 'starting';
     this.asks = new Map();          // rid -> { resolve, tool, input, ask }
     this.queue = [];                // pending user messages
@@ -235,7 +236,7 @@ export class RunnerSession {
     return {
       cwd: this.o.cwd,
       env: this.o.makeEnv(),
-      ...(this.model ? { model: this.model } : {}),
+      ...(this.choice ? { model: this.choice } : {}),
       permissionMode: this.mode,
       // Required for the phone's "bypass" option to be selectable mid-session.
       // The init gate verifies the mode actually in effect, so this cannot
@@ -658,7 +659,7 @@ export class RunnerSession {
 
   async setModel(model) {
     await this.q.setModel(model || undefined);
-    this.model = model || null;
+    this.choice = this.model = model || null;
     this.o.emit({ k: 'model', model: this.model });
   }
 
