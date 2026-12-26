@@ -169,7 +169,7 @@ test('awake: the helper is nothing the startup cleanup, the worker reaper or a s
   assert.match(ps1, /Win32_Process -Filter "Name = 'node\.exe'"[\s\S]{0,120}main\\\.mjs/);
   assert.doesNotMatch(cmd, /node\.exe|main\.mjs|casa-runner|worktrees/);
   // The old runner (777) is gone; the new one (900) reaps its worker 901 by tree and by worktree.
-  const procs = [{ pid: 900, ppid: 800, cmd: 'node main.mjs' }, { pid: 901, ppid: 900, cmd: 'claude.exe' }, { pid: 902, ppid: 901, cmd: 'vite' }, { pid: 50, ppid: 777, cmd }];
+  const procs = [{ pid: 900, ppid: 800, started: 2000, cmd: 'node main.mjs' }, { pid: 901, ppid: 900, started: 3000, cmd: 'claude.exe' }, { pid: 902, ppid: 901, started: 4000, cmd: 'vite' }, { pid: 50, ppid: 777, started: 1000, cmd }];
   assert.deepEqual([...pickVictims(procs, { pid: 901, self: true, dir: 'C:\\Users\\d\\worktrees\\proj\\abc', protect: [900, 800], platform: 'win32' })].sort(), [901, 902]);
 });
 
