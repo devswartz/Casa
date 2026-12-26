@@ -72,7 +72,8 @@ kill processes by name: `taskkill /IM node.exe` (also `//IM`, any case, claude),
 `Stop-Process -Name node*`, `Get-Process node | Stop-Process`, `pkill`/`killall`
 node or claude (`pkill -f` patterns naming them), `kill-port`, `fuser -k`,
 `... | xargs kill`, `kill $(pgrep node)`. A PID kill is denied only for the
-runner's own pid, its supervisor and the ancestors (walked once at first use);
+runner's own pid, its supervisor and the ancestors (one process list at the first
+shell command; if it fails, the log says so and it is tried again a minute later);
 `kill 1234` / `taskkill /PID 1234` for any other process is allowed. Only the
 command position of each pipeline segment is inspected (through `sudo`,
 `cmd /c`, `bash -c`, `powershell -Command`/`-EncodedCommand`), so `git commit -m
@@ -163,16 +164,21 @@ so a done worker no longer idles warm; the manager's next message resumes it
 as for any closed session. It runs inside `releaseWorktree` BEFORE the
 worktree is removed or cleaned (on Windows that also frees locked files),
 with the janitor mode `off` too, and the janitor reaps every worktree nothing
-uses before judging it (process lists are cached 10 s for a pass). `runner.log`:
+uses before judging it: one process list per pass says which worktrees still
+have something running, and only those are reaped, from a new list. Reaps
+within 10 s share a list. A list that does not hold the runner itself stops
+the reap with an error (nothing is killed). `runner.log`:
 `reap: killed 3 process(es) of pid 1234, <worktree> (...)`.
 
 **Load.** Every 30 s: CPU percent from a delta of `os.cpus()` times (Windows
 has no load average), the 1-minute load average (POSIX), node processes every
-2 min (`/proc/<pid>/exe` on Linux, tasklist on Windows, `ps` on macOS); `hot`
+2 min (`/proc/<pid>/exe` on Linux, `ps` on macOS; tasklist on Windows, there
+every 10 min unless the CPU is hot, a session came or went, or the last count
+failed); `hot`
 once above 85% for 5 minutes (`CPU HOT` in `runner.log`). The hello and every
-`disk` frame carry `load: {at, cpu, load1, cores, nodeProcs, hot, hotSince,
+`disk` frame carry `load: {at, cpu, load1, cores, nodeProcs, nodeProcsAt, hot, hotSince,
 heavy: {slots, used, runs: [{owner, what, kind, since, background}]},
-priority}`; casa's Machines card shows a Load row ("CPU 42% · load 3.5 on 16
+priority, spawns}`; casa's Machines card shows a Load row ("CPU 42% · load 3.5 on 16
 cores · 23 node processes", "Heavy runs: 2 of 4 slots (owners)"), red when hot.
 
 **Needs a real-PC check (Windows code paths are statically tested only):**
@@ -180,6 +186,47 @@ BELOW_NORMAL on a worker's `claude.exe` and its children (Task Manager →
 Details → Base priority); `taskkill /T` reaping a vite/playwright tree; the
 CIM command-line sweep finding orphans of a stopped worker; node count via
 tasklist; macOS `ps` paths.
+
+## Process spawn load (Windows kernel leak)
+
+On Work PC a third-party kernel driver leaks about 9.3 KB of nonpaged memory
+per process START (measured 2026-12), freed only by a Windows restart. So the
+runner starts as few processes as it can.
+
+**See it.** `runner.log` has a line every 10 minutes in which anything
+started: `process starts in the last 10 min: 14 (git status 6, powershell 2,
+...)`. The hello and `disk` frames carry the same as `load.spawns: {since,
+last10: {minutes, total, by}, last60}` (casa does not show it yet). It counts
+every process the runner itself starts, the Claude SDK's own git calls
+included; not what those start in turn (a session's shells, git's helpers).
+
+**What starts processes:**
+
+| source | when | processes |
+|---|---|---|
+| node process count (Windows) | every 10 min; 2 min while busy | 1 tasklist |
+| janitor | every 60 min, and at most every 15 min while the disk is low | 1 process list, 4 to 7 git per idle worktree |
+| a worker ends or is released | per event | 1 process list, 1 taskkill per leftover tree, git for the release |
+| start, report, merge, hand-off | per event | git |
+| kill guard | once per runner start | 1 process list |
+| terminal session list on the Claude page | every 30 s while it is open | none (git only for unusual repositories: bare, submodule, `core.worktree`, config includes) |
+| disk measurement, CPU load | 5 min, 30 s | none |
+
+**Settings that lower it without code:**
+
+| setting | default | effect |
+|---|---|---|
+| env `CASA_RUNNER_JANITOR_EVERY_MIN` | 60 | time between janitor passes |
+| env `CASA_RUNNER_JANITOR` / config `janitor` | `on` | `off`: no passes at all, so finished worktrees missed at report time stay on disk |
+| env `CASA_RUNNER_RELEASE_AFTER_MIN` | 30 | higher: recently used worktrees are skipped before the git checks |
+| env `CASA_RUNNER_BUILD_CLEAN_HOURS` | 6 | higher: a kept worktree's `git clean -n` starts later |
+| env `CASA_RUNNER_MIN_FREE_GB` / config `minFreeGB` | 20 | a disk below it runs the janitor up to every 15 min; better to free space than to lower it |
+
+Env is read at runner start. There is no setting for the node count or for
+the process list at a worker's end. On a runner from before this section, also
+close the Claude page's session list: each 30 s refresh started one `git
+worktree list` per project, and up to one per archived session casa has no
+title for.
 
 ## Memory caps: a scope per session and per media job (`src/memcap.mjs`)
 
@@ -1930,6 +1977,6 @@ from the repo root.
 `src/safety.mjs` (the guards), `src/session.mjs` (one SDK session),
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
-`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard), `src/procguard.mjs` (worker priority, the reaper), `src/heavy.mjs` (heavy slots), `src/load.mjs` (CPU load). In-process MCP tools: `show_user` is
+`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard), `src/procguard.mjs` (worker priority, the reaper), `src/heavy.mjs` (heavy slots), `src/load.mjs` (CPU load), `src/spawns.mjs` (process-start counter), `src/repofiles.mjs` (worktrees and branches from git's files). In-process MCP tools: `show_user` is
 built in `RunnerSession.options()`, the team tools in `src/team.mjs`, `save_to_library`'s upload in `src/library-save.mjs`, casa-vault's relay and `vault_search` in `src/vault.mjs`. The usage scanner is `src/scanner.mjs`; agent-to-agent
 tools belong in modules of their own beside these.
