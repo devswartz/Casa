@@ -74,11 +74,30 @@ Read from the thermostat's cloud (`GetTStatInfoList`), HA history and casa's aud
   program's next step. Away off returned to the program (69) although the request
   carried 62.
 
-## Open (2026-12-26)
+## Now in force: program off, heat held at 62 (since Sat 2026-12-26 18:19 CST)
 
-Waiting for Devon's choice: leave Away at 67, or program off with a fixed low
-temperature (and which). Nothing on the thermostat was changed by the follow-up.
-If program off is chosen: send it, read it back at once, after 15 minutes and
-after the next program step (seen at 07:15-07:31, 15:15-15:30 and 21:30); if it
-did not take, put back program selection 1 / mode 1 and Away. When Devon is home,
-turn the "winter" program on again.
+Devon chose this for the time away. Set and read back from the thermostat's cloud:
+
+| | Before | Now |
+|---|---|---|
+| Built-in program | on, schedule 1 "winter" | **off** (schedule 1 still selected) |
+| Away | on (67/85) | **off** |
+| Heat / cool | 67 / 85 | **62** / 85 |
+| Fan | on (Away did that) | auto, as before Away |
+
+Turning the program off first brought back an old 69 for about 15 s; 62 had to be
+sent again after it (`hold` in the script does both).
+
+**Do not tap Away in casa meanwhile**: it would hold 67, warmer than now.
+
+### When Devon is home: turn the winter program back on
+
+- Quick warmth from casa: raise the heat on the thermostat card. That works, but
+  it then stays at that number day and night, because the program is still off.
+- The program itself **cannot be switched from casa or Home Assistant**: neither
+  has a control for it. Either switch the program/schedule on at the thermostat's
+  own screen (choose "winter"), or have an agent on CT105 run
+  `scripts/thermostat-program.sh winter`, then `... status`.
+- The program back on gives 69 by day and 67 by night again. `winter` in the
+  script has not been run yet (only `status` has); it reads back and says so if
+  it did not take.
