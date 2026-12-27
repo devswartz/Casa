@@ -88,6 +88,10 @@ Devon chose this for the time away. Set and read back from the thermostat's clou
 Turning the program off first brought back an old 69 for about 15 s; 62 had to be
 sent again after it (`hold` in the script does both).
 
+Checked 18:35, 20:10 and 21:36 CST: still 62, program and Away off. The 21:30
+program step, which overwrote the manual 62 on 12-24, changed nothing. The house
+went from 67 to 64 without heating.
+
 **Do not tap Away in casa meanwhile**: it would hold 67, warmer than now.
 
 ### When Devon is home: turn the winter program back on
