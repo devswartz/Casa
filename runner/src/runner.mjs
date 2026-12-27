@@ -18,6 +18,7 @@ import { APPROVAL_CEILINGS, APPROVAL_HOURS, addProject, applyLimits, checkLimits
 import { listDirs, makeDir } from './browse.mjs';
 import { ACTIVE, DEFAULT_MANAGER_MODEL, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
 import { Worktrees, slug as wtSlug, gitTimeouts } from './worktree.mjs';
+import { worktreeLock } from './repofiles.mjs';
 import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, CLEANUP_DIR, DiskGuard, FINISHED, JANITOR_START_DELAY_MS, Janitor, fmtGB, hygieneTiming, janitorMode, releaseWorktree } from './hygiene.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { HeavyGuard, HeavySlots, heavyConfig } from './heavy.mjs';
@@ -387,8 +388,9 @@ export class Runner {
    * Kill what a worker left running (src/procguard.mjs reapWorker): its
    * session is closed first (up to 8 s), then the tree of its Claude Code
    * process, its process group, and (with `sweep`) whatever runs in its
-   * worktree. Never the runner, its ancestors, another session's tree, or
-   * anything in the main checkout. Never throws.
+   * worktree and was started before its work ended. Never the runner, its
+   * ancestors, another session's tree, anything in the main checkout, or
+   * anything by folder in a locked worktree. Never throws.
    */
   async reapNode(n, { sweep = true } = {}) {
     try {
@@ -399,43 +401,56 @@ export class Runner {
         await Promise.race([s.done, new Promise((r) => { const t = setTimeout(r, this.o.reapCloseMs ?? 8000); t.unref?.(); })]);
       }
       const pid = this.workerPids.get(n.sid) ?? null;
-      const dir = sweep && n.worktree && !(n.repo && samePath(n.worktree, n.repo)) && !(this.c.projects ?? []).some((p) => samePath(p.path, n.worktree)) ? n.worktree : null;
+      const dir = sweep && n.worktree && !worktreeLock(n.worktree) && !(n.repo && samePath(n.worktree, n.repo)) && !(this.c.projects ?? []).some((p) => samePath(p.path, n.worktree)) ? n.worktree : null;
       if (!pid && !dir) return null;
-      const r = await this.reap({ pid, self: true, dir });
+      const r = await this.reap({ pid, self: true, dir, ended: this.endedAt(n) });
       if (pid) this.workerPids.delete(n.sid);
       return r;
     } catch (e) { this.log(`reap ${n.sid.slice(0, 8)} failed: ${e?.message ?? e}`); return null; }
   }
 
+  /** When a finished worker's work ended (its last sign of life where that was not recorded); null while it is not finished. */
+  endedAt(n) { return FINISHED.includes(n.state) ? n.ended ?? Math.max(n.updated ?? 0, n.lastTs ?? 0) : null; }
+
+  /** The runner's other children (managers, phone chats, other workers): with their trees, never `pid`'s to reap. */
+  otherSessions(procs, pid = null) {
+    const own = [...this.workerPids.entries()].filter(([sid, p]) => p !== pid && this.live(sid) && !this.live(sid).closed).map(([, p]) => p);
+    return [...new Set([...procs.filter((p) => p.ppid === process.pid && p.pid !== pid).map((p) => p.pid), ...own])];
+  }
+
   /** reapWorker with the runner's protections: itself, its ancestors, and every other session's process tree. */
   reap(o) {
-    const own = new Set([...this.workerPids.entries()].filter(([sid]) => this.live(sid) && !this.live(sid).closed).map(([, pid]) => pid));
-    own.delete(o.pid);
     return (this.o.reap ?? reapWorker)({
       pidMatch: /claude/i,   // a pid reused by something else since is not ours
       ...this.workerTimes.get(o.pid),
       ...o,
       // This runner and its ancestors, from the same process list; a list without them stops the reap.
       protect: (procs) => ancestorsIn(procs),
-      // The runner's other children (managers, phone chats, other workers) and their trees.
-      others: (procs) => [...new Set([...procs.filter((p) => p.ppid === process.pid && p.pid !== o.pid).map((p) => p.pid), ...own])],
+      others: (procs) => this.otherSessions(procs, o.pid),
       list: (a) => this.processList(a),
       log: this.log,
     });
   }
 
   /**
-   * The janitor's reap of one idle worktree. One process list per pass says
-   * which worktrees have anything left running (on Windows each list starts a
-   * PowerShell); only those are reaped, from a list of that moment. Something
-   * that appears after the pass's list is found by the next pass.
+   * The janitor's reap of one idle worktree. Only what is shown to be its
+   * finished worker's own is killed: its process tree, and what runs in the
+   * folder since before its work ended. Anything else there (all of it in an
+   * orphan's) belongs to someone else, whether or not its parents can still be
+   * followed to a session: nothing is killed and the worktree is in use, said
+   * by returning { inUse }. One process list per pass answers this for every
+   * worktree (on Windows each list starts a PowerShell).
    */
   async janitorReap(dir, node, pass = {}) {
-    if (!(node && this.workerPids.get(node.sid))) {
-      const procs = await (pass.procs ??= this.processList({ platform: this.o.platform }));
-      if (!pickVictims(procs, { dir }).size) return null;
-    }
-    return node ? this.reapNode({ ...node, worktree: dir }) : this.reap({ dir });
+    const procs = await (pass.procs ??= this.processList({ platform: this.o.platform }));
+    const platform = this.o.platform ?? process.platform;
+    const here = pickVictims(procs, { dir, platform });
+    const pid = (node && this.workerPids.get(node.sid)) ?? null;
+    if (!here.size && !pid) return null;
+    const own = node ? pickVictims(procs, { dir, pid, self: true, pidMatch: /claude/i, ...this.workerTimes.get(pid), ended: this.endedAt(node), others: (ps) => this.otherSessions(ps, pid), platform }) : new Set();
+    const other = procs.find((p) => here.has(p.pid) && !own.has(p.pid));
+    if (other) return { inUse: `in use by a process its worker did not start: ${other.pid} ${String(other.cmd ?? '').slice(0, 100)}` };
+    return this.reapNode({ ...node, worktree: dir });
   }
 
   /** One process list serves every reap within 10 s. */

@@ -1646,6 +1646,24 @@ Each pass measures bytes per project; the hello's `worktrees` carries
 cleaned, kept, skipped, freed, would, errors, orphans: [{dir, why}], tmp}}`,
 shown on casa's Machines card ("Disk").
 
+**Running something in a worktree that is not yours** (or whose worker is
+finished): lock it, `git worktree lock --reason "gate run" <dir>`, and
+`git worktree unlock <dir>` afterwards. A locked worktree is left alone by the
+janitor (low disk included) and by the release on finish, stop and merge:
+nothing in it is killed for being there, cleaned or removed. Only the
+worker's own process tree still ends with the worker. The pass's log line and
+`last.locked` (`[{dir, project, why}]`) name it with the reason.
+
+Without a lock the janitor kills only what it can show is the finished
+worker's own: its process tree, and what has run in the folder since before
+the worker ended (`ended` on the node). Any other process there (in an orphan:
+any at all) means the worktree is in use, and it is skipped with that process
+named. It does not depend on following parents to a live session, which breaks
+on Windows when a Git Bash in between has exited. What the start time cannot
+tell: another session's process that was already running there when the
+folder's own worker finished. That needs the lock. macOS lists carry no start
+times, so a leftover there is skipped, not killed.
+
 **Disk guard** (`DiskGuard`): free space on the volume(s) holding
 `worktreeRoot` and the config directory, measured at start (before the link
 comes up) and every 5 min, with `fs.statfs`, falling back to PowerShell

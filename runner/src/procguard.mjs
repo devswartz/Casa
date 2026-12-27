@@ -115,7 +115,7 @@ export function findNice(platform = process.platform) {
 
 /**
  * Every process this user can see: [{ pid, ppid, pgid?, cwd?, cmd, started? }]
- * (`started`: ms since 1970, Windows only, null where Windows does not say).
+ * (`started`: ms since 1970, Windows and Linux, null where Windows does not say).
  * Linux reads /proc (cwd included); macOS `ps`; Windows one CIM query.
  */
 export async function listProcesses({ platform = process.platform, exec = run } = {}) {
@@ -140,8 +140,11 @@ export function parseTabbed(text) {
     .map((f) => ({ pid: +f[0], ppid: +f[1] || 0, started: +f[2] || null, cmd: (f[3] ?? '').trim() }));
 }
 
+/** Linux: start times are clock ticks (1/100 s) since boot. This process knows both of its own, which dates the rest (a container's boot time may be another clock). */
 function procList() {
   const out = [];
+  const ticks = (stat) => +stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  const zero = Date.now() - process.uptime() * 1000 - ticks(readFileSync('/proc/self/stat', 'utf8')) * 10;
   for (const d of readdirSync('/proc')) {
     if (!/^\d+$/.test(d)) continue;
     try {
@@ -151,7 +154,7 @@ function procList() {
       try { cwd = readlinkSync(`/proc/${d}/cwd`); } catch { /* another user's, or gone */ }
       let cmd = '';
       try { cmd = readFileSync(`/proc/${d}/cmdline`, 'utf8').replace(/\0+$/, '').replace(/\0/g, ' '); } catch { /* gone */ }
-      out.push({ pid: +d, ppid: +f[1], pgid: +f[2], cwd, cmd });
+      out.push({ pid: +d, ppid: +f[1], pgid: +f[2], started: Math.round(zero + f[19] * 10), cwd, cmd });
     } catch { /* exited meanwhile */ }
   }
   return out;
@@ -222,9 +225,11 @@ export function mentions(cmd, dir, win = process.platform === 'win32') {
  * Minus everything protected: `protect` pids, their ancestors' entries are
  * the caller's (`protect` may be a function of the list: ancestorsIn), and the whole tree under each `others` pid.
  * `since`/`until`: when the pid's process was started and (if it has) exited.
- * Returns the victims as a Set of pids.
+ * `ended`: when the work in `dir`/`dirs` ended. A process found there by its
+ * folder that started later (or at an unknown time) is someone else's and is
+ * not a victim. Returns the victims as a Set of pids.
  */
-export function pickVictims(procs, { pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, since = null, until = null, platform = process.platform } = {}) {
+export function pickVictims(procs, { pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, since = null, until = null, ended = null, platform = process.platform } = {}) {
   const win = platform === 'win32';
   // The pid now belongs to something else (it exited and was reused): not ours, nor its children.
   const cur = pid ? procs.find((p) => p.pid === pid) : null;
@@ -240,7 +245,7 @@ export function pickVictims(procs, { pid = null, self = false, dir = null, dirs 
     if (!win) for (const p of procs) if (p.pgid === pid && (self || p.pid !== pid)) out.add(p.pid);
   }
   if (dirs.length) {
-    const hits = procs.filter((p) => dirs.some((d) => (p.cwd && inside(p.cwd, d, win)) || mentions(p.cmd, d, win))).map((p) => p.pid);
+    const hits = procs.filter((p) => (ended == null || (p.started != null && p.started <= ended)) && dirs.some((d) => (p.cwd && inside(p.cwd, d, win)) || mentions(p.cmd, d, win))).map((p) => p.pid);
     for (const h of hits) out.add(h);
     for (const d of descendants(procs, hits, { timed: win })) out.add(d);
   }
@@ -255,12 +260,12 @@ export function pickVictims(procs, { pid = null, self = false, dir = null, dirs 
  * Windows: `taskkill /F /PID` for each victim, oldest (parents) first, then
  * once more from a new list for what they started meanwhile.
  */
-export async function reapWorker({ pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, since = null, until = null, platform = process.platform, list = listProcesses, kill = process.kill.bind(process), exec = run, graceMs = 1500, log = () => {} } = {}) {
+export async function reapWorker({ pid = null, self = false, dir = null, dirs = [], protect = [], others = [], pidMatch = null, since = null, until = null, ended = null, platform = process.platform, list = listProcesses, kill = process.kill.bind(process), exec = run, graceMs = 1500, log = () => {} } = {}) {
   const res = { killed: [], errors: [] };
   if (!pid && !dir && !dirs.length) return res;
   let procs;
   try { procs = await list({ platform, exec }); } catch (e) { res.errors.push(e.message); log(`reap: ${e.message}`); return res; }
-  const pick = (ps) => pickVictims(ps, { pid, self, dir, dirs, protect, others, pidMatch, since, until, platform });
+  const pick = (ps) => pickVictims(ps, { pid, self, dir, dirs, protect, others, pidMatch, since, until, ended, platform });
   let victims;
   try { victims = pick(procs); } catch (e) { res.errors.push(e.message); log(`reap: nothing killed: ${e.message}`); return res; }
   if (!victims.size) return res;

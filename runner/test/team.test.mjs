@@ -2073,6 +2073,36 @@ function holdAfterRemoval(h) {
   return st;
 }
 
+test('a locked worktree is left alone when its worker finishes, is stopped, and by the janitor: nothing killed by folder, cleaned or removed', async () => {
+  const reaps = [];
+  const h = setup({ runnerOpts: { reap: async (o) => { reaps.push(o); return { killed: [], errors: [] }; } } });
+  const w = await doneWorker(h);
+  // Someone else runs in the worker's worktree and says so; the build output is theirs too.
+  git(h.repo, 'worktree', 'lock', '--reason', 'gate run of 3506ce37', w.worktree);
+  mkdirSync(join(w.worktree, '__pycache__'));
+  writeFileSync(join(w.worktree, '__pycache__', 'x.pyc'), 'x');
+  const untouched = (when) => {
+    assert.ok(existsSync(join(w.worktree, '__pycache__', 'x.pyc')), `${when}: not cleaned`);
+    assert.deepEqual(reaps.filter((r) => r.dir), [], `${when}: nothing is looked for by folder`);
+  };
+  releaseHeld();
+  await h.settle([w.sid]);
+  await until(() => h.events(MGR, 'user').some((e) => /reported done/.test(e.text)), 4000, 'the report');
+  git(h.repo, 'push', '-q', 'origin', w.branch);   // pushed and done: it would be released
+  const r = await h.r.team.hygiene(h.r.team.get(w.sid));
+  assert.equal(r.action, 'skipped');
+  assert.match(r.text, /locked \(gate run of 3506ce37\)/);
+  untouched('finish');
+  const s = await h.call(MGR, 'stop_worker', { id: w.id });
+  assert.equal(s.error, null, s.error);
+  untouched('stop');
+  const j = await h.r.runJanitor('test', true);
+  assert.equal(j.removed, 0, JSON.stringify(j.items));
+  assert.deepEqual(j.locked.map((l) => l.why), ['gate run of 3506ce37']);
+  untouched('janitor');
+  for (const x of h.r.sessions.values()) x.close();
+});
+
 test('RACE: message_worker during the worker\'s own turn-end release waits for it, puts the worktree back and resumes (no "failed to launch")', async () => {
   const h = setup({ sdkOpts: { checkCwd: true } });
   const w = await doneWorker(h);

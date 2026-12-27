@@ -103,6 +103,17 @@ export function branchCommit(common, branch) {
 }
 
 /**
+ * Why a worktree is locked (`git worktree lock [--reason ...]`): git's own
+ * "locked" file, which holds the reason. null when it is not locked.
+ */
+export function worktreeLock(dir) {
+  let file;
+  try { file = join(resolve(dir, /^gitdir: (.+)$/.exec(read(join(dir, '.git')))[1]), 'locked'); } catch { return null; }   // not a linked worktree
+  if (!existsSync(file)) return null;
+  try { return read(file).trim() || 'no reason given'; } catch (e) { return `its reason is unreadable: ${e.code ?? e.message}`; }
+}
+
+/**
  * What a folder that should be a linked worktree is, from git's files:
  *   { broken: why }              git cannot work in it as a worktree: no .git of its own,
  *                                or one naming a git dir that no longer exists

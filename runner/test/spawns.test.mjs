@@ -208,13 +208,19 @@ test('LoadMonitor on Windows: counts node every 10 min when nothing changes, aft
   assert.equal(m.view().nodeProcs, 3);
 });
 
-test('janitorReap: one process list for a pass; only a worktree with something running is reaped, from a fresh list', async () => {
+test('janitorReap: one process list for a pass; a finished worker\'s leftovers are reaped, a process nobody can place means the worktree is in use', async () => {
   let lists = 0; const reaped = [];
-  const procs = [{ pid: process.pid, ppid: 1, cmd: 'node' }, { pid: 900, ppid: 1, cmd: 'node /srv/worktrees/casa/busy/dev.js' }];
-  const r = Object.assign(Object.create(Runner.prototype), { o: { platform: 'linux' }, workerPids: new Map([['s2', 77]]), processList: async () => { lists++; return procs; }, reap: async (o) => { reaped.push(o.dir); }, reapNode: async (n) => { reaped.push(n.worktree); } });
+  const at = 1_000_000;
+  const procs = [{ pid: process.pid, ppid: 1, started: 1, cmd: 'node' }, { pid: 900, ppid: 1, started: at - 5, cmd: 'node /srv/worktrees/casa/busy/dev.js' }];
+  const r = Object.assign(Object.create(Runner.prototype), { o: { platform: 'linux' }, workerPids: new Map([['s2', 77]]), workerTimes: new Map(), live: () => null, processList: async () => { lists++; return procs; }, reapNode: async (n) => { reaped.push(n.worktree); return null; } });
   const pass = {};
-  for (const d of ['a-idle', 'b-idle', 'busy']) await r.janitorReap(`/srv/worktrees/casa/${d}`, null, pass);
-  await r.janitorReap('/srv/worktrees/casa/known', { sid: 's2' }, pass);
+  const done = (sid, ended = at) => ({ sid, state: 'done', ended });
+  for (const d of ['a-idle', 'b-idle']) assert.equal(await r.janitorReap(`/srv/worktrees/casa/${d}`, null, pass), null);
+  assert.match((await r.janitorReap('/srv/worktrees/casa/busy', null, pass)).inUse, /900 node/, 'an orphan has no worker whose leftover it could be');
+  assert.match((await r.janitorReap('/srv/worktrees/casa/busy', done('s1', at - 10), pass)).inUse, /900 node/, 'started after its worker ended');
+  assert.deepEqual(reaped, []);
+  assert.equal(await r.janitorReap('/srv/worktrees/casa/busy', done('s1'), pass), null);
+  await r.janitorReap('/srv/worktrees/casa/known', done('s2'), pass);
   assert.equal(lists, 1);
   assert.deepEqual(reaped, ['/srv/worktrees/casa/busy', '/srv/worktrees/casa/known'], 'a worker whose pid is still noted is always reaped');
   await assert.rejects(Object.assign(r, { processList: async () => { throw new Error('process list failed'); } }).janitorReap('/srv/worktrees/casa/a-idle', null, {}), /process list failed/);

@@ -22,7 +22,8 @@
  *             and anything touched in the last 30 min unless the disk is low
  *             (aggressive). Never, aggressive or not: one a session is
  *             starting in, or whose worker was messaged or resumed in the last
- *             GRACE_MS (10 min). Each worktree is decided and released under
+ *             GRACE_MS (10 min); one locked with `git worktree lock`; one
+ *             where a process runs that its worker did not start. Each worktree is decided and released under
  *             its lock (WorktreeLocks, shared with the team's launches), so a
  *             release and a launch never overlap. A kept (dirty/unmerged)
  *             worktree's build outputs go only after 6 h idle (at once when
@@ -48,7 +49,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
-import { branchCommit, gitDirOf, linkedWorktree, worktreesFromFiles } from './repofiles.mjs';
+import { branchCommit, gitDirOf, linkedWorktree, worktreeLock, worktreesFromFiles } from './repofiles.mjs';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 
 export const GB = 1024 ** 3;
@@ -391,6 +392,9 @@ export async function releaseWorktree(wt, { dir, branch = null, targets = [], to
   // removal below would fail. Even in a dry run: that is about CPU, not disk.
   if (reap) { try { await reap(); } catch (e) { log(`hygiene: reap before release of ${dir} failed: ${e.message}`); } }
   if (!existsSync(dir)) return result({ action: 'removed', why: 'already gone', text: 'worktree already removed' });
+  // Locked = in use by someone: not removed, not cleaned (and `reap` killed nothing for being in it).
+  const lock = worktreeLock(dir);
+  if (lock) return result({ action: 'skipped', why: `locked: ${lock}`, text: `worktree left alone: locked (${lock})` });
   if (cleanup) {
     const size = await dirSize(dir);
     const c = await cleanup();
@@ -439,7 +443,7 @@ export class Janitor {
    * @param {(sid:string) => boolean} o.isLive      a live (open) session for that sid
    * @param {() => string[]} o.liveDirs            cwds of every open session on this runner
    * @param {import('./worktree.mjs').WorktreeLocks} [o.locks]   the team's per-worktree locks (shared with its launches)
-   * @param {(dir:string, node:object|null, pass:object) => Promise} [o.reap]   kill leftover processes of a worktree nothing uses (src/procguard.mjs)
+   * @param {(dir:string, node:object|null, pass:object) => Promise<{inUse?:string}|null>} [o.reap]   kill a finished worker's leftover processes; { inUse } = someone else's run there, leave it alone
    * @param {(n:object, r:object) => void} [o.onReleased]   a node's worktree was removed
    * @param {() => {name:string}[]} [o.projects]    to name project folders in the report
    * @param {(name:string) => string} [o.slug]
@@ -558,7 +562,7 @@ export class Janitor {
 
   async pass({ aggressive = false, reason = 'scheduled' } = {}) {
     const mode = this.o.mode();
-    const sum = { at: this.now(), reason, mode, aggressive, removed: 0, cleaned: 0, kept: 0, skipped: 0, broken: 0, freed: 0, would: 0, items: [], orphans: [], errors: [] };
+    const sum = { at: this.now(), reason, mode, aggressive, removed: 0, cleaned: 0, kept: 0, skipped: 0, broken: 0, freed: 0, would: 0, items: [], orphans: [], locked: [], errors: [] };
     if (mode === 'off') { this.last = { ...sum, off: true }; return this.last; }
     const dry = mode === 'dry';
     const nodes = this.o.nodes();
@@ -586,7 +590,7 @@ export class Janitor {
     }
     await this.measure();
     this.last = sum;
-    this.log(`janitor (${reason}${aggressive ? ', aggressive' : ''}${dry ? ', DRY RUN' : ''}): ${sum.removed} released, ${sum.cleaned} build outputs cleaned, ${sum.kept} kept, ${sum.skipped} skipped${sum.broken ? ` (${sum.broken} of them left-over folders that are no git worktree, left alone)` : ''}; ${dry ? `would free ${fmtGB(sum.would)}` : `freed ${fmtGB(sum.freed)}`}${sum.errors.length ? `; ${sum.errors.length} error(s): ${sum.errors.slice(0, 3).join('; ')}` : ''}`);
+    this.log(`janitor (${reason}${aggressive ? ', aggressive' : ''}${dry ? ', DRY RUN' : ''}): ${sum.removed} released, ${sum.cleaned} build outputs cleaned, ${sum.kept} kept, ${sum.skipped} skipped${sum.broken ? ` (${sum.broken} of them left-over folders that are no git worktree, left alone)` : ''}${sum.locked.length ? ` (${sum.locked.length} locked: ${sum.locked.map((l) => `${l.dir}: ${l.why}`).join('; ')})` : ''}; ${dry ? `would free ${fmtGB(sum.would)}` : `freed ${fmtGB(sum.freed)}`}${sum.errors.length ? `; ${sum.errors.length} error(s): ${sum.errors.slice(0, 3).join('; ')}` : ''}`);
     return sum;
   }
 
@@ -595,14 +599,20 @@ export class Janitor {
     const skip = (why) => { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why }); };
     const key = WorktreeLocks.key(dir);
     if (this.locks.pending(key)) return skip('a session is starting in it');
+    const lock = worktreeLock(dir);
+    if (lock) { sum.locked.push({ dir, project: item.project, why: lock }); return skip(`locked: ${lock}`); }
     // Fresh: a message or resume may have arrived while the pass worked on others.
     const node = this.o.nodes().find((n) => n.worktree && samePath(n.worktree, dir)) ?? null;
     const busy = this.inUse(dir, node);
     if (busy) return skip(busy);
     const last = Math.max(this.locks.touchedAt(key), Number(node?.touchedAt) || 0, Number(node?.resumeTry?.at) || 0);
     if (this.now() - last < (this.o.graceMs ?? GRACE_MS)) return skip(`its worker was messaged or resumed in the last ${Math.round((this.o.graceMs ?? GRACE_MS) / 60_000)} min`);
-    // Nothing works here any more: whatever still runs in it is a leftover (dev servers, test runners, browsers).
-    if (this.o.reap) { try { await this.o.reap(dir, node, pass); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
+    // What its worker left running goes (dev servers, test runners, browsers); anyone else's process means the worktree is in use.
+    if (this.o.reap) {
+      let r = null;
+      try { r = await this.o.reap(dir, node, pass); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); return skip(`could not tell whether anything runs in it: ${e.message}`); }
+      if (r?.inUse) { this.log(`janitor: ${dir} left alone: ${r.inUse}`); return skip(r.inUse); }
+    }
     const st = linkedWorktree(dir);
     const age = this.now() - await this.lastTouched(dir, node, st);
     const releaseAfter = this.o.releaseAfterMs ?? RELEASE_AFTER_MS;
@@ -697,7 +707,7 @@ export class Janitor {
     return {
       mode: this.o.mode(), running: !!this.running,
       ...(this.sizes ? { at: this.sizes.at, bytes: this.sizes.bytes, projects: this.sizes.projects.slice(0, 50), top: (this.sizes.top ?? []).slice(0, 5).map(({ dir, project, bytes, state }) => ({ dir, project, bytes, state })) } : { at: null, bytes: null, projects: [], top: [] }),
-      last: l ? { at: l.at, reason: l.reason, aggressive: l.aggressive, dry: l.mode === 'dry', removed: l.removed, cleaned: l.cleaned, kept: l.kept, skipped: l.skipped, freed: l.freed, would: l.would, errors: (l.errors ?? []).slice(0, 5), orphans: (l.orphans ?? []).slice(0, 10) } : null,
+      last: l ? { at: l.at, reason: l.reason, aggressive: l.aggressive, dry: l.mode === 'dry', removed: l.removed, cleaned: l.cleaned, kept: l.kept, skipped: l.skipped, freed: l.freed, would: l.would, errors: (l.errors ?? []).slice(0, 5), orphans: (l.orphans ?? []).slice(0, 10), locked: (l.locked ?? []).slice(0, 10) } : null,
     };
   }
 }

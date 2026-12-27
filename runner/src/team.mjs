@@ -741,6 +741,8 @@ export class Team {
     n.state = state;
     n.detail = detail;
     n.updated = this.now();
+    // When its work ended (a later merge or stop does not move it): what started after that in its worktree is not its own (runner.mjs janitorReap).
+    if (FINISHED.includes(state)) n.ended ??= n.updated; else delete n.ended;
     this.emitTeam(n, extra);
     this.save();
   }
