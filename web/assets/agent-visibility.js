@@ -18,9 +18,9 @@
  * manager" agent whose manager cannot answer. Those stay on the row. Only the
  * first group is ever labelled "Needs you" (needsDevon).
  */
-import { esc } from './parts.js?v=136';
-import { stateOf, toneOf, workerLine, STATE, currentCrew, crewSince } from './team-view.js?v=136';
-import { agoShort } from './needs-view.js?v=136';
+import { esc } from './parts.js?v=137';
+import { stateOf, toneOf, workerLine, STATE, currentCrew, crewSince } from './team-view.js?v=137';
+import { agoShort } from './needs-view.js?v=137';
 
 export const KEY = 'casa.claude.hideAgents';
 export const DEFAULTS = { on: true, scope: 'all', projects: [] };

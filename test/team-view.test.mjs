@@ -38,7 +38,7 @@ test('the home: workers never appear in the list; the manager is a Projects row 
   assert.doesNotMatch(html, /class="prow wait"|Needs you/, 'a worker waiting on the manager is not Devon\'s to act on');
   assert.match(html, /<b>Ship the thing<\/b>/);
   assert.match(html, /class="pcrew" role="img" aria-label="2 working · 1 waiting on manager · 2 done"/);
-  assert.match(html, /data-sid="plain"[^]*<b>A quick fix<\/b>/, 'a plain chat is a row too');
+  assert.match(html, /data-sid="plain"[^]*<b>proj<\/b><s>· A quick fix<\/s>/, 'a plain chat is a row too, headed by its project');
   assert.doesNotMatch(html, /data-sid="w-1"/, 'workers live on the team page');
   // The header never counts workers: their running is the manager's business.
   const busy = { ...OV, sessions: SESSIONS.map((s) => (s.parent_id ? { ...s, status: 'running' } : s)) };

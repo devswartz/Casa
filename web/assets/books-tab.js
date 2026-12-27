@@ -11,14 +11,14 @@
  * Every screen is one go(). A failed fetch is errorHtml with the server's
  * reason; only a successful empty answer is emptyHtml.
  */
-import { esc } from './parts.js?v=136';
-import { wireArt } from './media-view.js?v=136';
-import { wirePhotos } from './photo-viewer.js?v=136';
+import { esc } from './parts.js?v=137';
+import { wireArt } from './media-view.js?v=137';
+import { wirePhotos } from './photo-viewer.js?v=137';
 import {
   backBar, countText, detailHtml, emptyHtml, errorHtml, filterSort, gridHtml, homeHtml, libraryHeadHtml,
   loadingHtml, normBook, normDetail, normProgress, serverSort,
-} from './books-view.js?v=136';
-import { normError } from './movies-view.js?v=136';
+} from './books-view.js?v=137';
+import { normError } from './movies-view.js?v=137';
 
 const P = '/api/v1/books';
 const SORT_KEY = 'casa.books.sort';

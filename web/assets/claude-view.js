@@ -9,16 +9,16 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=136';
-import { esc } from './parts.js?v=136';
-import { paceCardHtml } from './pace-view.js?v=136';
-import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=136';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=136';
-import { agoShort, needsHtml } from './needs-view.js?v=136';
-import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=136';
-import { terminalsModel } from './terminals-view.js?v=136';
-import { handoffCardHtml } from './handoff-view.js?v=136';
-import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=136';
+import { svg } from './icons.js?v=137';
+import { esc } from './parts.js?v=137';
+import { paceCardHtml } from './pace-view.js?v=137';
+import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=137';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=137';
+import { agoShort, needsHtml } from './needs-view.js?v=137';
+import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=137';
+import { terminalsModel } from './terminals-view.js?v=137';
+import { handoffCardHtml } from './handoff-view.js?v=137';
+import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=137';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -797,17 +797,22 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const mgrs = unfolded.filter((t) => t.manager.role === 'manager');
   const rank = (m) => mgrs.filter((x) => x.manager.runner === m.runner && x.manager.project === m.project && (x.manager.created_at || 0) < (m.created_at || 0)).length + 1;
   const shown = ui.older ? [...projects, ...olderProjects] : projects;
+  // A plain chat's card is headed by its project (a manager's title already is the project's name, unless
+  // Devon renamed it). With several cards on one project, the chat's own title follows to tell them apart.
+  const card = (m) => (m.role === 'manager' || m.title_custom || !m.project ? { m, sub: '' }
+    : { m: { ...m, title: m.project }, sub: unfolded.filter((x) => x.manager.runner === m.runner && x.manager.project === m.project).length > 1 && m.title ? `· ${m.title}` : '' });
   const projRows = shown.map((t) => {
     const m = t.manager;
     const { shown: crew, hidden } = splitAgents(t.members, m, ui.agents, ov.needs, now);
     // The folded sub-managers' agents count in this card's status line and crew bar.
     const rolled = (t.subs || []).flatMap((x) => x.members || []);
-    const row = projectRowHtml({ manager: m, members: [...crew, ...rolled] }, {
+    const { m: head, sub } = card(m);
+    const row = projectRowHtml({ manager: head, members: [...crew, ...rolled] }, {
       where: [multi ? machineOf(ov, m.runner) : '', asleep(runners.find((r) => r.id === m.runner)) ? 'asleep' : ''].filter(Boolean).join(' · '),
       when: agoShort(m.last_activity || m.created_at || now, now),
       machine: machineOf(ov, m.runner),
       notify: (ov.needs || []).some((n) => n.kind === 'notify' && n.sid === m.id),
-      suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
+      suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : sub,
       now,
     });
     const ag = agentsBlockHtml(m, hidden, !!ui.agentsOpen?.[m.id], now, t.subs || [], ov.needs);

@@ -678,7 +678,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     const title = String(req.body?.title ?? '').trim().slice(0, 120);
     if (!title) return reply.code(400).send({ error: 'empty_title' });
     log(p, req, row.id, { title });
-    hub!.store.update(row.id, row.role === 'manager' && !row.parent_id ? { title, title_custom: 1 } : { title });
+    // title_custom: a title set by hand is never replaced by the project's name (managers, home cards).
+    hub!.store.update(row.id, { title, title_custom: 1 });
     hub!.broadcastOverview();
     // Best effort: casa's index is the authority on the title.
     if (hub!.online(row.runner)) hub!.request(row.runner, 'rename', { sid: row.id, cwd: row.cwd, title }).catch(() => {});

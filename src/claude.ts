@@ -2983,8 +2983,9 @@ export class ClaudeHub {
     if (this.store.get(id)) throw new Error('session id already in use');
     const model = o.model || (o.manager ? DEFAULT_MANAGER_MODEL : null);
     const now = Date.now();
-    // An attachment-only first message is named after its first file.
-    const title = o.title ? String(o.title).slice(0, 120) : titleFrom(o.text || o.files?.[0]?.name || '');
+    // Otherwise the first line; an attachment-only first message is named after its first file.
+    // A manager is its project, so it takes the project's name.
+    const title = o.title ? String(o.title).slice(0, 120) : o.manager ? project.name : titleFrom(o.text || o.files?.[0]?.name || '');
     this.store.create({
       id, runner: o.runner, account: this.initialAccount(o.runner), machine: hello.machine, project: project.name, cwd: project.path,
       title, status: 'starting', mode, model: model, owner: o.owner, created_at: now, last_activity: now,

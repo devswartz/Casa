@@ -262,11 +262,11 @@ test('Projects rows: most recent first (needing you does not jump); a tile per p
     casaRow({ id: 'd', title: 'Busy', status: 'running', last_activity: NOW - 30 * 60_000 }),
   ] };
   const html = listHtml(ov, {}, NOW);
-  const order = ['Quiet one', 'Busy', 'Asks', 'Last night'].map((t) => html.indexOf(`<b>${t}</b>`));
+  const order = ['Quiet one', 'Busy', 'Asks', 'Last night'].map((t) => html.indexOf(`<s>· ${t}</s>`));
   assert.deepEqual([...order].sort((x, y) => x - y), order);
   assert.match(html, /<span class="hsec"|<div class="hsec"><b>Projects<\/b><span>4<\/span>/);
   assert.match(html, /class="prow wait"[^]*class="ptile"[^]*2 need your answer/);
-  assert.match(html, /<b>Quiet one<\/b>[^]*<span class="pst"><i class="pdot idle"><\/i>2m<\/span>/);
+  assert.match(html, /<b>home<\/b><s>· Quiet one<\/s>[^]*<span class="pst"><i class="pdot idle"><\/i>2m<\/span>/);
   assert.doesNotMatch(html.slice(0, html.indexOf('<b>In terminals</b>')), /HomeLab/, 'one machine: its name is not repeated on every row');
   assert.equal(bucketOf(NOW - 60_000, NOW), 'today');
   assert.equal(bucketOf(NOW - 20 * 3600_000, NOW), 'yesterday');
@@ -434,4 +434,14 @@ test('an offline manager says "PC asleep" when casa can wake it, "Runner offline
   assert.equal(awake.kind, 'notrunning');
   assert.equal(offlineKind(null).kind, 'offline');
   assert.match(badge('idle', false, run({ wake: { state: 'waiting' } }).runners[0]), /PC asleep/);
+});
+
+test('Projects: a plain chat card is headed by its project; a title set by hand stays', async () => {
+  const { listHtml } = await import('../web/assets/claude-view.js');
+  const NOW = 1e12;
+  const chat = (id, title, extra = {}) => ({ id, title, project: 'Car Rental', runner: 'ct105', role: null, status: 'idle', created_at: 1, last_activity: NOW - 1000, archived: 0, parent_id: null, ...extra });
+  const html = (...sessions) => listHtml({ runners: [{ id: 'ct105', online: true }], sessions, needs: [] }, {}, NOW);
+  assert.match(html(chat('a', 'Read the docs')), /<span class="pname"><b>Car Rental<\/b><\/span>/);
+  assert.match(html(chat('a', 'My name', { title_custom: 1 })), /<b>My name<\/b>/);
+  assert.match(html(chat('a', 'Read the docs'), chat('b', 'Fix the map')), /<b>Car Rental<\/b><s>· Fix the map<\/s>/);
 });
