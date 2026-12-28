@@ -488,7 +488,7 @@ export class RunnerSession {
     }));
     for (const e of events) {
       // Per-turn context size and compactions, for the next usage analysis.
-      if (e.k === 'turn') { e.context = this.ctx; e.compactions = this.compactions; }
+      if (e.k === 'turn') { e.context = this.ctx; e.compactions = this.compactions; if (this.hitLimit) e.limited = true; }
       this.o.emit(e);
     }
     if (m.type === 'result') {

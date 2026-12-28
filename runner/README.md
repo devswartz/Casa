@@ -1896,30 +1896,22 @@ and stored on casa's row.
 
 The routing rule for a new session:
 
-- **Auto**, use it or lose it (Devon, 2026-12-09; urgency, spread and the
-  capacity forecast 2026-12-16; full rule, settings, simulator and decision
-  table in `docs/ops/no-default-account.md`):
+- **Auto** (Devon, 2026-12-28; full rule, settings, simulator and decision table in
+  `docs/ops/no-default-account.md`). No account is known by name, only whether
+  it has a 5-hour window (work does; stavro and personal do not):
   1. *Hard gates*: known numbers, 5-hour window under 92 %
      (`FIVE_HOUR_CEILING`), week under 97 % (`WEEK_CEILING`; 99.5 % within
      12 h of its own reset); each session started on an account in the last
      5 min counts +1.5 % of its 5-hour window (the reservation).
-  2. *Spread* (never block): a 5-hour account whose 5-hour use would reach 90 %
-     of its cap within 3 h (or by its window's end) at its load plus this session
-     (max(measured burn, (busy + 1) x the learned session cost)) goes last
-     while another account has room.
-  3. *At risk*: an account that resets within 24 h with more than 2 % unused,
-     then a 5-hour account behind its pace line by more than 2 %.
-  4. *Urgency*: unused share x burn hours / hours left to its TARGET, a day
-     before its reset (`urgencyOf`; time floored at 1 h, so past the target it
-     is very urgent, never cut off), plus a 5-hour account's pace deficit. Burn
-     hours = hours of flat-out use one week takes (work 90, stavro 120,
-     personal 24: personal, with no 5-hour limit, can be burned hard at the end
-     and so stays lowest until late). The higher wins; the other is conserved:
-     `stavro: its week resets in 36 h with 28% unused, 19% behind its pace
-     (work conserved: …; urgency 2.90 vs 0.59)`.
-  5. *Work's 5-hour window*: while under 30 % and work is not ahead of its pace,
-     its urgency counts 1.5x (near-ties go to work); off while another account
-     is at risk (3).
+  2. *Last*: an account whose 5-hour window would reach 90 % within 5 h (or by
+     its end) at its load plus this session (max(measured burn, (busy + 1) x
+     the learned session cost)): it spills to the others before anyone is cut off.
+  3. *First*: an account whose week resets within 24 h with more than 2 % unused.
+  4. *Then* an account with a 5-hour window (window time not used is lost),
+     unless its week is more than 5 % ahead of its pace (`WINDOWED_AHEAD`).
+  5. *The rest* by unused week per hour left to a day before the reset
+     (`spareOf`), each running or just started session counted as 1 % of the
+     week, so equal accounts share a burst.
   6. Nothing under the gates with known numbers: an account whose usage is
      still unknown, least recently used (never used counts as oldest), then
      alphabetical, said plainly. Config order never decides.
@@ -1931,15 +1923,11 @@ The routing rule for a new session:
      With no usable token at all, `start` fails with the reason.
   All thresholds come from `CASA_ACCOUNT_*` in the runner's environment
   (`policyFromEnv`; the list is in the header of `src/accounts.mjs`).
-- **Capacity forecast** (`forecastOf`, `AccountBook.forecast()`): at the burn of
-  the last 72 h, per account and in total (in work-weeks, each account's
-  allowance from `accounts.allowances` below), does demand run every account
-  dry, or past what their 5-hour limits can take, within 3 days, before a reset
-  brings relief? On the hello/accounts frame as `accounts.forecast` (`warn`,
-  `why` allowance|rate, `text`, `runs_out_at`, `relief`, `short_by`, per-account
-  `remaining`/`rate_per_day`) and logged. `forecast.alert` `{id, at, text}` gets
-  a NEW id at most once per 12 h while the warning holds, and only once a day of
-  readings backs the rate; a new id sends an accounts frame at once (for a push).
+- **No usage alert here** (since 2026-12-28): casa works out from all runners'
+  readings whether the accounts TOGETHER run short, and sends the one push
+  (`src/claude-forecast.ts`). The runner only says, per account, `limit:
+  {window, until}` while a refused window lasts, `routing.next` (where a new
+  session would go now), and `limited: true` on a turn cut off by a limit.
 - **Weekly allowances, measured** (`accounts.allowances` on the hello/accounts
   frame; `src/allowance.mjs`, 2026-12-16): how large each account's week is
   relative to work's. The runner counts the weighted usage units (tokens x
@@ -1953,15 +1941,14 @@ The routing rule for a new session:
   `CASA_ACCOUNT_ALLOWANCE` or `allowance` on the account in the config
   (`set`), then a measurement (`measured`), then the default work 1, stavro 2,
   personal 2 (`default`; measured from casa.db for Dec 1-16 as 1 : 1.89 : 2.01,
-  confirmed by Devon). The forecast and the simulator use it. Caveat: a runner
+  confirmed by Devon). casa's pace card and usage alert, and the simulator, use it. Caveat: a runner
   counts only its own sessions, so use of the same account on another machine
   in an interval inflates the rise and lowers that interval's ratio; the
   median absorbs the odd one.
-- **Simulator**: `node scripts/account-sim.mjs --seeds 40 --load 0.95 --stints
-  0.4 --forecast` runs the old and new pickers over seeded weeks with the real
-  reset times, measured allowances (1 : 2 : 2) and measured 5-hour caps (10 % of
-  work's week, 12.5 % of stavro's), and prints blocks, 5-hour hits (and how
-  many were avoidable), waste and forecast lead.
+- **Simulator**: `node scripts/account-sim.mjs --scenario all --forecast --seeds 20`
+  runs the 2026-12-16 rule and the current one over a normal, a heavy and a
+  quiet week and from 2026-12-28's numbers, and prints use, cut-offs, waiting,
+  the gap between stavro and personal, and how well casa's alert did.
 - **Pinned** (`worker_account {mode: "<account>"}` from casa's machine
   popover): every new session on that account, even over its ceilings
   (Devon chose it: a deliberate choice, not a default), refused (never
@@ -1984,7 +1971,7 @@ was seen on it, or a check failed. Numbers older than 30 minutes are freshened
 first with the smallest turn Claude Code can make (Haiku, no tools, no settings,
 one turn, `persistSession: false`, through all three billing gates), at most
 twice an hour per account. An account never checked yet is treated as
-unknown usage (rule 3), not excluded; its first reading records its
+unknown usage (rule 6), not excluded; its first reading records its
 fingerprint. Running workers never move.
 
 **Identity is a heuristic.** A setup-token's `accountInfo()` has no email or
@@ -2003,7 +1990,7 @@ API simply reports no `five_hour` window, and routing already treats an absent
 5-hour reading as no limit. For an account that DOES report one, the flag makes
 the book drop the `five_hour` reading wherever it enters (probe, rate_limit_event,
 saved state, a turn's 5-hour limit), so the 92 % gate, the 97.5 % exclusion, the
-start reservation, work's fill preference and the 5-hour display never see it.
+start reservation, the 5-hour preference and the 5-hour display never see it.
 The week still counts. Default: absent = the window applies (work unchanged).
 
 Config (old single-account configs keep working unchanged; an `"account"`

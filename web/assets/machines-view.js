@@ -5,10 +5,10 @@
  * casa's build with an Update button (runner/src/update.mjs), and a fault only
  * when there is one. Pure functions from the overview to HTML.
  */
-import { esc } from './parts.js?v=137';
-import { paceWords } from './usage-view.js?v=137';
-import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=137';
-import { resumeClock } from './team-view.js?v=137';
+import { esc } from './parts.js?v=138';
+import { paceWords } from './usage-view.js?v=138';
+import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=138';
+import { resumeClock } from './team-view.js?v=138';
 
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep', degraded: 'Degraded: memory pressure' };
 const MAX_PROJECTS = 8;
@@ -290,10 +290,8 @@ export function routingWords(r) {
   if (!multiAccount(r)) return '';
   const pin = r.worker_account && r.worker_account !== 'auto' ? r.worker_account : null;
   if (pin) return `Every new session runs on ${accountLabel(pin)} (pinned).`;
-  // The runner's use-it-or-lose-it policy (runner/src/accounts.mjs decide; Devon, 2026-12-09).
-  return (r.accounts || []).some((a) => a.name === 'work')
-    ? 'Each new session runs on the account whose unused week must be used fastest before its own reset (use it or lose it); the other is conserved. Work is favoured while its short-term window is nearly empty, and neither is used past its ceilings. There is no default.'
-    : 'Each new session runs on the account whose unused week must be used fastest before its own reset. There is no default.';
+  // The runner's rule (runner/src/accounts.mjs decide; Devon, 2026-12-28).
+  return 'New sessions go first to an account with a short-term window (time not used in it is lost) while it has room and is not ahead of its week; the others share the rest by unused week and time to reset. There is no default.';
 }
 
 /**
@@ -324,7 +322,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
     ${wakeResultHtml(r, now)}${wakeNote(r)}
     <dl>
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
-      ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}${r.forecast?.warn && r.forecast.text ? `<p class="mdemand mforecast">Usage forecast: ${esc(r.forecast.text)}</p>` : ''}</dd>` : ''}
+      ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}</dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n, now) != null ? ` <s>· ${esc(capOf(r, n, now))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
       ${loadHtml(r, now)}
       ${memoryHtml(r, now)}

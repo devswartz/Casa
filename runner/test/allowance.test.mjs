@@ -72,6 +72,5 @@ test('book: allowances() default 1:2:2, then measured from readings and spent un
     assert.deepEqual([a.stavro.allowance, a.stavro.source, a.stavro.samples >= 4], [2.2, 'measured', true]);
     if (b.policy.allowanceSet?.length) assert.deepEqual([a.personal.allowance, a.personal.source, a.personal.measuredAllowance], [2.5, 'set', 1.8]);
     else assert.deepEqual([a.personal.allowance, a.personal.source], [1.8, 'measured']);
-    assert.equal(b.allowanceMap().stavro, 2.2);
   }
 });

@@ -53,7 +53,7 @@ test('forecast warning is a separate flag and never changes the verdict', () => 
 
 test('no advice to switch accounts: the line only says where new sessions are already going', () => {
   const accts = () => [acct('personal', 1, 35), acct('stavro', 0.8, 33), acct('work', 0.11, 168)];
-  const routing = { accounts: [{ name: 'stavro', urgency: 3.2 }, { name: 'work', urgency: 0.4 }] };
+  const routing = { next: 'stavro', accounts: [{ name: 'stavro' }, { name: 'work' }] };
   const d = paceSummary(accts(), { warn: true, text: 'x' }, NOW, al, routing);
   assert.equal(d.verdict, 'ok');
   assert.equal(d.status, 'New sessions going to Stavro (resets in 33h)');
@@ -63,10 +63,28 @@ test('no advice to switch accounts: the line only says where new sessions are al
   assert.match(html, /New sessions going to Stavro/); assert.doesNotMatch(html, /Shift to|Use Stavro/);
   // no routing (one account, a pin, an older runner): nothing shown
   assert.equal(paceSummary(accts(), null, NOW, al).status, null);
-  assert.equal(paceSummary(accts(), null, NOW, al, { accounts: [{ name: 'stavro', urgency: 1 }] }).status, null);
+  assert.equal(paceSummary(accts(), null, NOW, al, { next: null, accounts: [{ name: 'stavro' }] }).status, null);
+  assert.equal(paceSummary(accts(), null, NOW, al, { accounts: [{ name: 'stavro', urgency: 3.2 }, { name: 'work', urgency: 0.4 }] }).status, null, 'an older runner: not guessed');
   // behind verdict does not turn into "Use X" either
-  const r = paceSummary([acct('work', 0.1, 84), acct('stavro', 0.1, 30)], null, NOW, al, { accounts: [{ name: 'stavro', urgency: 2 }, { name: 'work', urgency: 1 }] });
+  const r = paceSummary([acct('work', 0.1, 84), acct('stavro', 0.1, 30)], null, NOW, al, { next: 'stavro', accounts: [] });
   assert.equal(r.verdict, 'ramp'); assert.equal(r.status, 'New sessions going to Stavro (resets in 30h)');
+});
+
+test('an account the forecast could not count is named with the reason, also when nothing is wrong', () => {
+  const on = [acct('work', 0.58, 84), acct('stavro', 0.58, 84)];
+  const s = paceSummary(on, { warn: false, text: null, uncounted: [{ name: 'stavro', why: 'no token on any connected machine' }] }, NOW, al);
+  assert.equal(s.uncounted, 'Not counted: Stavro (no token on any connected machine)');
+  assert.match(paceCardHtml({ pace: s }, NOW), /Not counted: Stavro \(no token on any connected machine\)/);
+  assert.equal(paceSummary(on, { warn: false, text: null, uncounted: [] }, NOW, al).uncounted, null);
+  // Already named by the "no data" line: not said twice.
+  const nd = paceSummary([on[0], acct('stavro', null, 84, { limits: null, as_of: null })], { warn: false, text: null, uncounted: [{ name: 'stavro', why: 'no reading yet' }] }, NOW, al);
+  assert.equal(nd.verdict, 'nodata'); assert.match(nd.line, /Stavro/); assert.equal(nd.uncounted, null);
+});
+
+test("allowances: the runner's own shape is read; a default among them is an estimate", () => {
+  const sent = (source) => ({ ref: 'work', accounts: [{ name: 'work', allowance: 1, source: 'measured' }, { name: 'stavro', allowance: 1.8, source }] });
+  assert.deepEqual(allowancesOf([null, sent('measured')]), { weights: { work: 1, stavro: 1.8 }, estimated: false });
+  assert.equal(allowancesOf([sent('default')]).estimated, true);
 });
 
 test('bar widths follow allowance (work 1 : stavro 2 : personal 2)', () => {

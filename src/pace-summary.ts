@@ -16,11 +16,11 @@
  * NO CONTRADICTIONS (rule): the headline is about the TOTAL and nothing else changes it. The
  * capacity forecast is a separate chip (forecast_warn/forecast_text), never part of the verdict.
  * The card NEVER advises switching to or using an account: switching is automatic (the runner's
- * picker chooses an account for every new session by urgency). The one optional line, `status`,
+ * picker chooses an account for every new session). The one optional line, `status`,
  * only reports what casa is already doing: "New sessions going to Stavro (resets in 33h)". It is
- * derived from the picker's own `accounts.routing` output (the usable account with the highest
- * urgency, which is what runner/src/accounts.mjs decide() routes on); the rules are not repeated
- * here. No routing (one account, a pin, an older runner, nothing usable): no line.
+ * the picker's own answer (`accounts.routing.next`, runner/src/accounts.mjs); the rules are not
+ * repeated here. None (one account, a pin, an older runner, nothing usable): no line. `uncounted`
+ * names the accounts the capacity forecast could not count, with the reason.
  * An account with no fresh reading makes the verdict "no data": never a guess.
  */
 import type { AccountView } from './account-view.js';
@@ -47,7 +47,9 @@ export interface Allowances { weights: Record<string, number>; estimated: boolea
  * The first runner sending a usable one wins; none: the defaults, estimated.
  */
 export function allowancesOf(xs: unknown[]): Allowances {
-  for (const x of xs) {
+  for (const sent of xs) {
+    // The runner's shape is { ref, accounts: [{ name, allowance, source }] }.
+    const x: any = Array.isArray((sent as any)?.accounts) ? (sent as any).accounts : sent;
     if (!x || typeof x !== 'object') continue;
     const entries: [string, any][] = Array.isArray(x) ? x.filter((e) => e && typeof e.name === 'string').map((e) => [e.name, e]) : Object.entries(x as object);
     const weights: Record<string, number> = {};
@@ -56,7 +58,7 @@ export function allowancesOf(xs: unknown[]): Allowances {
       const n = typeof v === 'number' ? v : v && typeof v === 'object' ? [v.value, v.allowance, v.weight, v.relative].find((y) => typeof y === 'number') : undefined;
       if (typeof n === 'number' && Number.isFinite(n) && n > 0) {
         weights[name] = n;
-        if (v && typeof v === 'object' && (v.default === true || v.is_default === true || v.estimated === true)) estimated = true;
+        if (v && typeof v === 'object' && (v.default === true || v.is_default === true || v.estimated === true || v.source === 'default')) estimated = true;
       }
     }
     if (Object.keys(weights).length) return { weights, estimated };
@@ -78,7 +80,7 @@ export interface PaceSummary {
   /** Everything as one sentence (screen readers, tooltips). */
   line: string;
   estimated: boolean; pace_pct: number | null; used_pts: number | null; expected_pts: number | null;
-  forecast_warn: boolean; forecast_text: string | null; accounts: PaceAccount[];
+  forecast_warn: boolean; forecast_text: string | null; uncounted: string | null; accounts: PaceAccount[];
 }
 
 const pct = (x: number) => Math.round(x * 100);
@@ -109,36 +111,35 @@ export function paceAccount(a: Pick<AccountView, 'name' | 'limits' | 'stale' | '
   return { name: a.name, ok: true, why: null, weight, used, expected, gap, pace_pct: pace === null ? null : Math.round(pace * 100), width: 0, resets, resets_in_h: Math.round((resets - now) / 3_600_000), full, age_ms: a.stale && !full ? age : null, dry_by: target, word };
 }
 
-/**
- * "New sessions going to Stavro (resets in 33h)": the account the picker favours now, read from the
- * runner's `accounts.routing` (usable accounts with their urgency). Null unless that is a real choice.
- */
+/** "New sessions going to Stavro (resets in 33h)": the runner's own answer (`routing.next`); null without one. */
 export function goingTo(routing: unknown, rows: PaceAccount[], now: number): string | null {
-  const list = (routing as any)?.accounts;
-  if (!Array.isArray(list) || list.length < 2) return null;
-  const top = list.filter((a) => a && typeof a.name === 'string' && Number.isFinite(a.urgency)).sort((x, y) => y.urgency - x.urgency)[0];
-  const row = top && rows.find((r) => r.name === top.name);
+  const next = (routing as { next?: unknown } | null)?.next;
+  const row = rows.find((r) => r.name === next);
   if (!row || row.resets == null) return null;
   return `New sessions going to ${cap(row.name)} (resets in ${hoursLeft(row.resets - now)})`;
 }
 
 export function paceSummary(accounts: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>[], forecast: Forecast | null | undefined, now = Date.now(), al: Allowances = { weights: ALLOWANCE_DEFAULT, estimated: true }, routing: unknown = null): PaceSummary {
   const rows = accounts.map((a) => paceAccount(a, now, al.weights));
-  const nodata = (line: string): PaceSummary => ({ verdict: 'nodata', label: 'No data', detail: null, status: null, line, estimated: al.estimated, pace_pct: null, used_pts: null, expected_pts: null, forecast_warn: false, forecast_text: null, accounts: rows });
+  const warn = forecast?.warn === true;
+  const capacity = (skip: string[] = []) => {
+    const u = (forecast?.uncounted ?? []).filter((x) => !skip.includes(x.name));
+    return { forecast_warn: warn, forecast_text: warn ? forecast?.text ?? null : null, uncounted: u.length ? `Not counted: ${u.map((x) => `${cap(x.name)} (${x.why})`).join(', ')}` : null };
+  };
+  const nodata = (line: string, named: string[] = []): PaceSummary => ({ verdict: 'nodata', label: 'No data', detail: null, status: null, line, estimated: al.estimated, pace_pct: null, used_pts: null, expected_pts: null, ...capacity(named), accounts: rows });
   if (!rows.length) return nodata('No data: no Claude account has reported yet.');
   const missing = rows.filter((r) => !r.ok);
-  if (missing.length) return nodata(`No data: ${missing.map((r) => `${cap(r.name)} (${r.why})`).join(', ')}.`);
+  if (missing.length) return nodata(`No data: ${missing.map((r) => `${cap(r.name)} (${r.why})`).join(', ')}.`, missing.map((r) => r.name));
   const total = rows.reduce((s, r) => s + r.weight, 0);
   const used = rows.reduce((s, r) => s + r.weight * r.used!, 0) / total;
   const expected = rows.reduce((s, r) => s + r.weight * r.expected!, 0) / total;
   const ratio = expected < MIN_EXPECTED ? null : used / expected;
   const pts = ratio === null ? null : Math.round(ratio * 100);
-  const warn = forecast?.warn === true;
   const verdict = ratio === null ? 'ok' : ratio < 1 - PACE_BAND ? 'ramp' : ratio > 1 + PACE_BAND ? 'ease' : 'ok';
   const label = verdict === 'ramp' ? 'Ramp up' : verdict === 'ease' ? 'Ease off' : 'On pace';
   const detail = pts === null ? 'too early to tell' : `${pts}% of pace`;
   const maxW = Math.max(...rows.map((r) => r.weight));
   for (const r of rows) r.width = r.weight / maxW;
   const status = goingTo(routing, rows, now);
-  return { verdict, label, detail, status, line: [`${label}: ${detail}`, status].filter(Boolean).join('. '), estimated: al.estimated, pace_pct: pts, used_pts: pct(used), expected_pts: pct(expected), forecast_warn: warn, forecast_text: warn ? forecast?.text ?? null : null, accounts: rows };
+  return { verdict, label, detail, status, line: [`${label}: ${detail}`, status].filter(Boolean).join('. '), estimated: al.estimated, pace_pct: pts, used_pts: pct(used), expected_pts: pct(expected), ...capacity(), accounts: rows };
 }

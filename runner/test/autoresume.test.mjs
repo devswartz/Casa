@@ -196,6 +196,8 @@ test('runner: a phone session that hits the limit resumes itself after the reset
   assert.ok(h.prompts().at(-1).includes('[auto-resume]'));
   assert.equal(h.events('user').at(-1).text, CONTINUE_TEXT);
   assert.equal(h.events('autoresume').at(-1).state, 'resumed');
+  // The cut-off turn says so (casa does not push it as finished); the one after does not.
+  assert.deepEqual(h.events('turn').map((e) => e.limited === true), [true, false]);
   h.r.live(SID)?.close();
 });
 

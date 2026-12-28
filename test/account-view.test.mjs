@@ -140,7 +140,9 @@ test('pace factor comes from the SAME 7-day reading the card shows, not a runner
   assert.equal(paceOfWeek({ util: 0.5, resets: (NOW + 3.5 * 86_400_000) / 1000 }, NOW).word, 'on pace');
   assert.equal(routingOf(null, ['work']), null);
   assert.equal(routingOf({ level: 'heavy' }, ['work']), null);
-  assert.deepEqual(routingOf({ level: 'loud', accounts: [{ name: 'work', pace: 'x', word: 'ahead' }] }, ['work']), { level: null, accounts: [] });
+  assert.deepEqual(routingOf({ level: 'loud', accounts: [{ name: 'work', pace: 'x', word: 'ahead' }] }, ['work']), { level: null, next: null, accounts: [] });
+  assert.equal(routingOf({ next: 'work', accounts: [] }, ['work']).next, 'work');
+  assert.equal(routingOf({ next: 'stranger', accounts: [] }, ['work']).next, null);
 });
 
 test('NO 5-HOUR WINDOW (personal on Ultra since 2026-12-07): absent, not stale, not a problem; older 5h readings ignored', () => {

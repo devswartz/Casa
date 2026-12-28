@@ -23,21 +23,21 @@ export interface Reading { windows: Record<string, Win>; at: number }
 export interface RunnerLike {
   id: string; machine: string | null; online: boolean;
   fault: { code: string; detail: string } | null;
-  features?: string[]; worker_account?: string; routing?: Routing | null; forecast?: { warn: boolean; text: string | null } | null;
-  accounts: { name: string; token: string | null; token_state?: 'ok' | 'missing' | 'bad' | null; checked: boolean | null; fault: { code: string; detail: string; at: number } | null; usage: Reading | null }[];
+  features?: string[]; worker_account?: string; routing?: Routing | null;
+  accounts: { name: string; token: string | null; token_state?: 'ok' | 'missing' | 'bad' | null; checked: boolean | null; fault: { code: string; detail: string; at: number } | null; limit?: { window: string; until: number } | null; usage: Reading | null }[];
 }
 
 export type SnapWithRunner = SnapRow & { runner?: string | null };
 
 /**
- * What a runner's router sees now (runner/src/accounts.mjs AccountBook.routing,
- * the `balanced` policy): the demand level and each account's pace in plain
- * words. Read-only numbers for the Usage and Machines cards; no warnings. An
+ * What a runner's router sees now (runner/src/accounts.mjs AccountBook.routing): the account a new session would start on and each account's pace in plain
+ * words (and the demand level, from an older runner). Read-only numbers for the Usage and Machines cards; no warnings. An
  * older runner sends none: null, and nothing is shown.
  */
 export type PaceWord = 'on pace' | 'ahead' | 'behind';
 export type DemandLevel = 'light' | 'medium' | 'heavy';
-export interface Routing { level: DemandLevel | null; accounts: { name: string; pace: number; word: PaceWord; busy: number }[] }
+/** `next`: the account a new session would start on there now; null when none can, or an older runner. */
+export interface Routing { level: DemandLevel | null; next: string | null; accounts: { name: string; pace: number; word: PaceWord; busy: number }[] }
 
 const PACE_WORDS: readonly string[] = ['on pace', 'ahead', 'behind'];
 const LEVELS: readonly string[] = ['light', 'medium', 'heavy'];
@@ -48,7 +48,7 @@ export function routingOf(x: any, names: readonly string[]): Routing | null {
   const accounts = x.accounts
     .filter((a: any) => a && names.includes(String(a.name)) && PACE_WORDS.includes(a.word) && Number.isFinite(a.pace))
     .map((a: any) => ({ name: String(a.name), pace: Math.round(Number(a.pace) * 100) / 100, word: a.word as PaceWord, busy: Number.isFinite(a.busy) ? Math.max(0, Math.round(a.busy)) : 0 }));
-  return { level, accounts };
+  return { level, next: names.includes(x.next) ? String(x.next) : null, accounts };
 }
 
 const WEEK_MS = 7 * 86_400_000;
@@ -91,7 +91,7 @@ export function accountsView(runners: RunnerLike[], snaps: (account: string) => 
       const a = r.accounts.find((x) => x.name === name)!;
       return {
         runner: r.id, machine: r.machine ?? r.id, online: r.online,
-        token: a.token, token_state: a.token_state ?? null, checked: a.checked, fault: a.fault, runner_fault: r.fault,
+        token: a.token, token_state: a.token_state ?? null, checked: a.checked, fault: a.fault, limit: a.limit ?? null, runner_fault: r.fault,
         // Where this machine sends NEW sessions (auto = by availability, or Devon's pin); only meaningful with several accounts.
         multi: r.accounts.length > 1, worker_account: r.worker_account ?? 'auto',
       };

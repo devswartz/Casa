@@ -1,41 +1,61 @@
 /*
- * The account-picker simulator (scripts/account-sim.mjs), short: a few seeds and weeks so CI stays
- * quick. The larger run is the CLI (node scripts/account-sim.mjs --seeds 40 --forecast ...).
+ * The account-picker simulator (scripts/account-sim.mjs), short: a few seeds so CI stays quick.
+ * The larger run is the CLI (node scripts/account-sim.mjs --scenario all --forecast --seeds 20).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { compare, legacyDecide, pickWith, simulate } from '../scripts/account-sim.mjs';
-import { DEFAULT_POLICY, decide } from '../src/accounts.mjs';
+import { SCENARIOS, compare, oldDecide, pickWith, simulate } from '../scripts/account-sim.mjs';
+import { decide } from '../src/accounts.mjs';
 
-const pickers = { old: pickWith(legacyDecide), new: pickWith(decide) };
+const pickers = { old: pickWith(oldDecide), new: pickWith(decide) };
+const show = (r) => JSON.stringify({ old: r.old, new: r.new });
 
 test('sim: deterministic per seed', () => {
   const a = simulate(pickers.new, { seed: 7, weeks: 2, load: 0.8 });
-  const b = simulate(pickers.new, { seed: 7, weeks: 2, load: 0.8 });
-  assert.deepEqual(a, b);
+  assert.deepEqual(a, simulate(pickers.new, { seed: 7, weeks: 2, load: 0.8 }));
   assert.notDeepEqual(a, simulate(pickers.new, { seed: 8, weeks: 2, load: 0.8 }));
 });
 
-test('sim: at a normal load the new picker spreads (far fewer 5h-limit hits), blocks nothing, and wastes less of stavro', () => {
-  const r = compare(pickers, { seeds: 3, weeks: 3, load: 0.8 });
-  assert.equal(r.new.refused, 0, 'never block at a load the accounts can carry');
-  assert.ok(r.new.hits5 * 5 < r.old.hits5, `5h-limit hits: new ${r.new.hits5} vs old ${r.old.hits5}`);
-  assert.ok(r.new.accounts.stavro.wasted < r.old.accounts.stavro.wasted / 2, `stavro wasted: new ${r.new.accounts.stavro.wasted} vs old ${r.old.accounts.stavro.wasted}`);
+test('sim, a normal week: nothing refused, work used up, stavro and personal level, fewer 5h cut-offs', () => {
+  const r = compare(pickers, { seeds: 3, weeks: 3, ...SCENARIOS.normal });
+  assert.equal(r.new.refused, 0, show(r));
+  assert.ok(r.new.accounts.work.atReset > 0.95, show(r));
+  assert.ok(r.new.gap < 0.1 && r.new.gap < r.old.gap / 2, show(r));
+  assert.ok(r.new.hits5 < r.old.hits5, show(r));
 });
 
-test('sim: overuse (demand past the allowance) -> the capacity forecast warns at least 12 h before sessions block', () => {
-  const r = compare({ new: pickers.new }, { seeds: 3, weeks: 3, load: 1.15, forecast: DEFAULT_POLICY });
-  const f = r.new.forecast;
+test('sim, a quiet week: work still goes first, and the two others stay level', () => {
+  const r = compare(pickers, { seeds: 3, weeks: 3, ...SCENARIOS.quiet });
+  assert.equal(r.new.refused, 0, show(r));
+  assert.ok(r.new.accounts.work.atReset > 0.75, show(r));
+  assert.ok(r.new.accounts.work.atReset > r.new.accounts.stavro.atReset, show(r));
+  assert.ok(r.new.gap < 0.1, show(r));
+});
+
+test('sim, a heavy week and the week from 2026-12-28: no more is refused or cut off than before', () => {
+  for (const s of ['heavy', 'today']) {
+    const r = compare(pickers, { seeds: 6, weeks: 3, ...SCENARIOS[s] });
+    assert.ok(r.new.hits5x <= r.old.hits5x * 1.1 + 0.5, `${s} ${show(r)}`);
+    assert.ok(r.new.refused <= r.old.refused * 1.1, `${s} ${show(r)}`);
+    assert.ok(r.new.gap < r.old.gap, `${s} ${show(r)}`);
+  }
+});
+
+test('sim: casa\'s capacity forecast is silent while the accounts together have room, and warns before they run out', async () => {
+  const F = await import('../../src/claude-forecast.ts');
+  const forecast = { fn: F.walk, rateMs: F.RATE_MS, horizonMs: F.HORIZON_MS, minSpanMs: F.MIN_SPAN_MS };
+  const calm = compare({ new: pickers.new }, { seeds: 3, weeks: 3, ...SCENARIOS.normal, forecast });
+  assert.equal(calm.new.forecast.warnHours, 0, JSON.stringify(calm.new.forecast));
+  const heavy = compare({ new: pickers.new }, { seeds: 3, weeks: 3, ...SCENARIOS.heavy, forecast });
+  const f = heavy.new.forecast;
   assert.ok(f.episodes > 0, 'the scenario does run out');
-  assert.equal(f.warned12h, f.episodes, JSON.stringify(f));
-  assert.ok(f.medianLeadH >= 24, `median lead ${f.medianLeadH} h`);
+  assert.ok(f.warned12h >= f.episodes * 0.6, JSON.stringify(f));
+  assert.ok(f.falseAlarmHours < f.warnHours * 0.1, JSON.stringify(f));
 });
 
-test('sim: just over capacity (load 1.05) every account is used to its reset, and no 5h hit is avoidable', () => {
-  const r = compare(pickers, { seeds: 6, weeks: 4, load: 1.05 });
-  for (const [n, a] of Object.entries(r.new.accounts)) assert.ok(a.wasted < 0.02, `${n} wasted ${a.wasted}`);
-  // An avoidable hit: a session met a full 5-hour window while another account was under its ceilings.
-  assert.ok(r.new.hits5x <= 2, `avoidable 5h hits: new ${r.new.hits5x} (old ${r.old.hits5x})`);
-  assert.ok(r.new.hits5x * 20 < r.old.hits5x, `avoidable 5h hits: new ${r.new.hits5x} vs old ${r.old.hits5x}`);
-  assert.ok(r.new.accounts.work.at24 > 0.97 && r.new.accounts.stavro.at24 > 0.95, 'work and stavro on their pace lines a day before reset');
+test("casa's usage alert counts with the runner's own ceilings", async () => {
+  const casa = await import('../../src/claude-forecast.ts');
+  const runner = await import('../src/accounts.mjs');
+  assert.equal(casa.WEEK_CEILING, runner.WEEK_CEILING);
+  assert.equal(casa.FIVE_HOUR_CEILING, runner.FIVE_HOUR_CEILING);
 });

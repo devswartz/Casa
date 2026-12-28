@@ -50,7 +50,7 @@ import { UsageService, UsageStore, type SessionMarks } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
 import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
-import { forecastOf, forecastPush, type Forecast } from './claude-forecast.js';
+import { capacityForecast, HOLD_MS, PUSH_GAP_MS, RATE_MS, type Forecast } from './claude-forecast.js';
 import { paceSummary, allowancesOf } from './pace-summary.js';
 import { accountsView, routingOf, ACCOUNT_STALE_MS, type Routing } from './account-view.js';
 import { needsView } from './claude-needs.js';
@@ -805,11 +805,11 @@ export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', '
 export type TokenState = 'ok' | 'missing' | 'bad';
 export interface AccountsSummary {
   mode: string;
-  /** The router's view (balanced policy): demand level, pace per account. Absent from an older runner. */
+  /** The router's view: where a new session would go, pace per account. Absent from an older runner. */
   routing?: Routing | null;
-  /** The runner's capacity forecast (claude-forecast.ts); absent from an older runner or with under 2 accounts. */
-  forecast?: Forecast | null;
-  accounts: { name: string; token: string; token_state: TokenState; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null }[];
+  /** The runner's measured weekly allowances (read by allowancesOf, src/pace-summary.ts); absent from an older runner. */
+  allowances?: unknown;
+  accounts: { name: string; token: string; token_state: TokenState; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null; limit?: { window: string; until: number } | null }[];
 }
 
 /** 'ok' / 'missing' / 'bad' from a runner's summary entry; an older runner sends only the words. */
@@ -1316,6 +1316,10 @@ export class ClaudeHub {
    */
   private readonly accountUnknown = new Set<string>();
 
+  /** capacity()'s last answer (kept a minute), and since when it has warned without a break. */
+  private capacityAt: { at: number; f: Forecast } | null = null;
+  private shortSince: number | null = null;
+
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
@@ -1538,7 +1542,6 @@ export class ClaudeHub {
         conn.hello.accounts = a.summary;
         const last = this.lastHello.get(conn.entry.id);
         if (last) last.accounts = a.summary;
-        void this.forecastPush(conn.entry.id, a.summary.forecast);
         return this.broadcastOverview();
       }
       case 'projects': {
@@ -1719,10 +1722,12 @@ export class ClaudeHub {
       summary: {
         mode: a.mode === 'auto' || names.includes(a.mode) ? String(a.mode) : 'auto',
         routing: routingOf(a.routing, names),
-        forecast: forecastOf(a.forecast),
+        allowances: a.allowances && typeof a.allowances === 'object' ? a.allowances : null,
         accounts: a.accounts.map((x: any) => ({
           name: String(x.name), token: String(x.token ?? '').slice(0, 200), token_state: tokenStateOf(x) ?? 'bad', usage: u(x.usage), checked: !!x.checked,
           fault: x.fault ? { code: String(x.fault.code).slice(0, 40), detail: String(x.fault.detail).slice(0, 300), at: Number(x.fault.at) || 0 } : null,
+          // A window that refused a turn there, until its reset (ms); absent from an older runner.
+          limit: x.limit && Number.isFinite(x.limit.until) ? { window: String(x.limit.window).slice(0, 20), until: Number(x.limit.until) } : null,
         })),
       },
     };
@@ -1841,7 +1846,7 @@ export class ClaudeHub {
       conn.ws.close(4003, 'rejected');
       return;
     }
-    if (acc?.ok) { h.accounts = acc.summary; void this.forecastPush(conn.entry.id, acc.summary.forecast); }
+    if (acc?.ok) h.accounts = acc.summary;
     conn.hello = h;
     void this.diskPush(conn.entry.id, checkDisk(h.disk));
     void this.memPush(conn.entry.id, checkLoad(h.load)?.memory ?? null);
@@ -2449,7 +2454,7 @@ export class ClaudeHub {
     if (k === 'status') {
       patch.status = String(e.status) as Status;
       patch.detail = (e.detail as string) ?? null;
-      if (e.status === 'error' || e.status === 'lost') notify = 'error';
+      if ((e.status === 'error' && !row.resume_state) || e.status === 'lost') notify = 'error';   // a pending resume: `autoresume` spoke
       if (e.status === 'error' && row.status !== 'error') attention = true;
       // A worker whose session is gone is not "working": its team state follows (finished states are left alone).
       if (row.parent_id) {
@@ -2506,6 +2511,7 @@ export class ClaudeHub {
       const pending = st === 'scheduled' || st === 'unknown' || st === 'capped';
       patch.resume_state = pending ? st as SessionRow['resume_state'] : null;
       patch.resume_at = st === 'scheduled' && Number.isFinite(e.due) ? Number(e.due) : null;
+      if (st === 'unknown' || st === 'capped') notify = 'error';
       patch.resume_note = pending && typeof e.why === 'string' ? e.why.slice(0, 300) : null;
     } else if (k === 'turn') {
       const u = (e.usage ?? {}) as Record<string, number>;
@@ -2513,6 +2519,8 @@ export class ClaudeHub {
       patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
       patch.tokens_out = row.tokens_out + (u.output ?? 0);
       if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
+      // Ended on a usage limit: it carries on by itself (another account, or the reset); `autoresume` says when it will not.
+      if (e.limited) notify = null;
       const o = this.owed.get(row.id);
       if (o) o.armed = true; // a turn ended: whatever comes next was written after reading him
       // The Hand off procedure's own turns, and the writer's, are not "Claude finished".
@@ -2689,12 +2697,11 @@ export class ClaudeHub {
         worker_account: h?.accounts?.mode ?? 'auto',
         // The router's demand level and pace words, only while it is online (an offline runner's would be stale).
         routing: c?.hello ? (h?.accounts?.routing ?? null) : null,
-        forecast: c?.hello ? (h?.accounts?.forecast ?? null) : null,
         // The runner's measured allowances (work = 1), read by src/pace-summary.ts; absent from an older runner.
-        allowances: c?.hello ? ((h?.accounts as any)?.allowances ?? null) : null,
+        allowances: c?.hello ? (h?.accounts?.allowances ?? null) : null,
         accounts: en.accounts.map((name) => {
           const s = h?.accounts?.accounts.find((x) => x.name === name);
-          return { name, token: s?.token ?? null, token_state: tokenStateOf(s), checked: s?.checked ?? null, fault: s?.fault ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
+          return { name, token: s?.token ?? null, token_state: tokenStateOf(s), checked: s?.checked ?? null, fault: s?.fault ?? null, limit: s?.limit ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
         }),
       };
     });
@@ -2716,7 +2723,7 @@ export class ClaudeHub {
         accounts: r.accounts.map((a) => ({ ...a, limits: limitsOf(a.name) })),
       })),
       accounts,
-      pace: paceSummary(accounts, runners.map((r) => r.forecast).find((f) => f && typeof f === 'object' && 'warn' in f && (f as any).warn) ?? runners.find((r) => r.forecast)?.forecast ?? null, now, allowancesOf(runners.map((r: any) => r.allowances)), runners.map((r: any) => r.routing).find((x: any) => x?.accounts?.length > 1) ?? null),
+      pace: paceSummary(accounts, this.capacity(now), now, allowancesOf(runners.map((r) => r.allowances)), runners.map((r) => r.routing).find((x) => x?.next) ?? null),
       needs: needsView(this.store.db, now),
       account_stale_ms: ACCOUNT_STALE_MS,
       ...(() => { const l = this.store.listTrunc(); return { sessions: l.rows, sessions_truncated: l.truncated }; })(),
@@ -2769,7 +2776,7 @@ export class ClaudeHub {
         : `wants to use ${e.tool}${typeof input.command === 'string' ? `: ${String(input.command).slice(0, 80)}` : typeof input.file_path === 'string' ? ` on ${String(input.file_path).split(/[\\/]/).pop()}` : ''}`;
       body = `${row.title} — ${what}`;
     } else if (why === 'fault' || why === 'error') {
-      body = `${row.title} — ${String(row.fault ?? row.detail ?? 'see the session').slice(0, 120)}`;
+      body = `${row.title} — ${String(row.fault ?? (e.k === 'autoresume' ? e.why : null) ?? row.detail ?? 'see the session').slice(0, 120)}`;
     }
     await this.pushAll(row, title, body, why === 'waiting' ? 'ask' : why === 'done' ? 'done' : why);
   }
@@ -2791,28 +2798,38 @@ export class ClaudeHub {
     return false;
   }
 
+  /** All accounts' room together (src/claude-forecast.ts): the pace card's warning and the one usage push. */
+  capacity(now = Date.now()): Forecast {
+    if (this.capacityAt && now - this.capacityAt.at < 60_000 && now >= this.capacityAt.at) return this.capacityAt.f;
+    const runners = this.runnerList();
+    const accounts = accountsView(runners, (name) => this.store.rateLimitSnaps(name, now - 8 * 86_400_000), now, this.useStore.settings());
+    const f = capacityForecast(accounts, (name) => this.store.rateLimitSnaps(name, now - RATE_MS), allowancesOf(runners.map((r) => r.allowances)).weights, now);
+    this.capacityAt = { at: now, f };
+    return f;
+  }
+
   /**
-   * A NEW `forecast.alert.id` from a runner is one push to Devon's phone. The id is remembered
-   * (claude_notes) before sending, so a restart or a repeated frame never re-fires; a failed send
-   * stays visible in the log and `pushStats` (never silently retried: the runner re-alerts in 12 h).
+   * The one usage push, on the queue tick: only while `capacity()` has warned for HOLD_MS without a break
+   * (a runner restarting is not a shortage), at most one per PUSH_GAP_MS over ALL runners. The time is
+   * remembered (claude_notes) before sending, so a restart never re-fires; a failed send stays visible in
+   * the log and `pushStats`.
    */
-  async forecastPush(runner: string, f: Forecast | null | undefined): Promise<void> {
-    const id = f?.alert?.id;
-    if (!f || !id) return;
-    const key = `forecast_alert:${runner}`;
-    if (this.store.note(key) === id) return;
-    this.store.setNote(key, id);
+  async capacityPush(now = Date.now()): Promise<void> {
+    const f = this.capacity(now);
+    if (!f.warn) { this.shortSince = null; return; }
+    this.shortSince ??= now;
+    if (now - this.shortSince < HOLD_MS || now - Number(this.store.note('forecast_alert') ?? 0) < PUSH_GAP_MS) return;
+    this.store.setNote('forecast_alert', String(now));
     const push = this.deps.push;
-    if (!push?.configured()) { this.deps.log(`claude: forecast alert ${id} from ${runner} not pushed: APNs is not configured`); return; }
-    const m = forecastPush(f, Date.now());
+    if (!push?.configured()) { this.deps.log('claude: usage warning not pushed: APNs is not configured'); return; }
     const to = process.env.CASA_CLAUDE_FORECAST_PUSH_TO?.trim() || 'devon';
     try {
-      const r = await push.sendToUser(to, { aps: { alert: m, sound: 'default', 'thread-id': 'claude-forecast' }, casa_url: 'casa://claude' });
+      const r = await push.sendToUser(to, { aps: { alert: { title: 'Claude usage: all accounts', body: f.text! }, sound: 'default', 'thread-id': 'claude-forecast' }, casa_url: 'casa://claude' });
       this.pushStats.sent += r.sent; this.pushStats.failed += r.failed; this.pushStats.pruned += r.pruned;
-      if (r.failed) { this.pushStats.last_error = r.errors[0] ?? 'forecast push failed'; this.deps.log(`claude: forecast push for ${runner} failed: ${this.pushStats.last_error}`); }
+      if (r.failed) { this.pushStats.last_error = r.errors[0] ?? 'usage push failed'; this.deps.log(`claude: usage push failed: ${this.pushStats.last_error}`); }
     } catch (err) {
       this.pushStats.failed += 1; this.pushStats.last_error = (err as Error).message.slice(0, 160);
-      this.deps.log(`claude: forecast push for ${runner} failed: ${this.pushStats.last_error}`);
+      this.deps.log(`claude: usage push failed: ${this.pushStats.last_error}`);
     }
   }
 
@@ -3410,6 +3427,7 @@ export class ClaudeHub {
       this.expireQueue();
       for (const r of new Set(this.store.queued().map((q) => q.runner))) if (this.online(r)) this.kickQueue(r);
     } catch (e) { this.deps.log(`claude: queue tick: ${(e as Error).message}`); }
+    this.capacityPush().catch((e) => this.deps.log(`claude: usage check: ${(e as Error).message}`));
     try { this.sweepAgentJobs(); } catch (e) { this.deps.log(`claude: agent-job sweep: ${(e as Error).message}`); }
   }
 

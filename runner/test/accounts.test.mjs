@@ -1,6 +1,6 @@
 /*
  * Several accounts on one machine (src/accounts.mjs): the pure decision
- * (the use-it-or-lose-it policy: the account whose unused week must be burned fastest by its own reset; use-it-or-lose-it.test.mjs), the book's staleness/probe/identity rules, the config's
+ * (the rule itself: account-rule.test.mjs), the book's staleness/probe/identity rules, the config's
  * back-compat, and the runner end to end (a worker runs on the chosen
  * account's token; a reading carrying another account's fingerprint faults).
  */
@@ -11,7 +11,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  AUTO, AccountBook, FIVE_HOUR_MAX, NEAR_RESET_MS, PROBE_CAP, STALE_MS, WEEK_MAX, WEEK_S, decide, sameReset,
+  AUTO, AccountBook, FIVE_HOUR_MAX, PROBE_CAP, STALE_MS, WEEK_S, decide, sameReset,
 } from '../src/accounts.mjs';
 import { parseConfig } from '../src/config.mjs';
 import { Runner } from '../src/runner.mjs';
@@ -55,12 +55,6 @@ test('sameReset: same instant modulo whole weeks, within five minutes', () => {
 const ev = (name, u7, resets) => ({ name, hard: false, fresh: true, u7, resets, why: `is at ${Math.round(u7 * 100)}% of its week` });
 const hard5 = (name, u5 = 0.99) => ({ name, hard: true, why: `is at ${Math.round(u5 * 100)}% of its 5-hour window` });
 
-test('constants: 6-hour use-it-or-lose-it window, 97.5% week and 5-hour ceilings', () => {
-  assert.equal(NEAR_RESET_MS, 6 * H);
-  assert.equal(WEEK_MAX, 0.975);
-  assert.equal(FIVE_HOUR_MAX, 0.975);
-});
-
 test('decide: the same accounts through the book — a burst of readings is not extrapolated', async () => {
   const now = Date.UTC(2026, 11, 2, 16, 10);
   const rWork = (now + 3.5 * D) / 1000;   // half its week gone: its line is at 49%
@@ -78,20 +72,8 @@ test('decide: personal at 96% of its week, work over its 5-hour window -> person
   const now = T0;
   const r = decide([ev('personal', 0.96, now + 2 * D), hard5('work')], { now });
   assert.equal(r.account, 'personal');
-  assert.equal(r.reason, 'personal: work is at 99% of its 5-hour window, so personal (its week resets in 2 d with 4% unused)');
+  assert.equal(r.reason, 'personal: 4% of its week unused, resets in 2 d (work is at 99% of its 5-hour window)');
   assert.throws(() => decide([ev('personal', 0.98, now + 2 * D), hard5('work')], { now }), /no account can take a session: personal's week is nearly used \(98%, ceiling 97%\); work is at 99%/);
-});
-
-test('decide: without a fill account (no "work" here) the highest URGENCY wins (use it or lose it), not the most room', () => {
-  const now = T0;
-  // personal: 60% used with 6/7 of its week gone (pace 0.7); spare: 30% used, 1/7 gone (pace 2.1).
-  const r = decide([ev('personal', 0.6, now + D), ev('spare', 0.3, now + 6 * D)], { now });
-  assert.equal(r.account, 'personal');
-  assert.equal(r.reason, 'personal: its week resets in 24 h with 40% unused (spare conserved: 70% unused, resets in 6 d; urgency 9.60 vs 0.14)');
-  // A hard exclusion is listed with its reason.
-  const x = decide([ev('personal', 0.89, now + D), hard5('work')], { now });
-  assert.equal(x.account, 'personal');
-  assert.match(x.reason, /work is at 99% of its 5-hour window/);
 });
 
 test('decide: a pin is honoured at 99% of the week (Devon chose it); hard exclusions still refuse it', () => {
@@ -125,7 +107,7 @@ test('decide: no default — with no known room, an unknown account is taken by 
   // Excluded accounts are never taken; with nothing else it is refused with every reason.
   assert.equal(decide([hard5('alpha', 0.99), stale], { now }).account, 'work');
   assert.throws(() => decide([hard5('personal', 0.99), { name: 'work', hard: true, why: 'has no token on this PC' }], { now }), /^Error: no account can take a session: personal is at 99% of its 5-hour window; work has no token on this PC$/);
-  // One account: nothing chosen, nothing to explain (no choice to make, so WEEK_MAX does not apply).
+  // One account: nothing chosen, nothing to explain (no choice to make, so no ceiling applies).
   assert.deepEqual(decide([unk('personal', 'x')], {}), { account: 'personal', reason: null });
   assert.deepEqual(decide([ev('personal', 0.95, now + 3 * D)], { now }), { account: 'personal', reason: null });
 });
@@ -134,10 +116,9 @@ test('book: unknown usage is probed first, then the fresh numbers pick; still un
   const p = book({ accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }], probe: (n) => (n === 'work' ? win(0.9, R_WORK) : win(0.2, R_PERSONAL)) });
   const r = await p.b.choose();
   assert.deepEqual(p.probes.sort(), ['personal', 'work']);
-  // Work (10% unused, 18 h left) is already inside its target day: its last tenth goes first; personal
-  // (80% unused, 2.7 days left, no 5-hour limit) burns hard later.
-  assert.equal(r.account, 'work', 'work, past its target, before personal with 2.7 days left');
-  assert.match(r.reason, /^work: its week resets in 18 h with 10% unused/);
+  // Work's last tenth would be lost in 18 h; personal (80% unused) has 2.7 days.
+  assert.equal(r.account, 'work', 'work, about to reset, before personal with 2.7 days left');
+  assert.match(r.reason, /^work: 10% of its week unused, resets in 18 h, lost otherwise/);
   // Probes failing to give numbers (capped): neutral rule, and it rotates as sessions start.
   const q = book({ accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }], probe: () => win(0.1, R_WORK) });
   for (const n of ['work', 'personal']) for (let i = 0; i < PROBE_CAP; i += 1) q.probes.push(n), q.b.probes.set(n, [...(q.b.probes.get(n) ?? []), q.clock.t]);
@@ -155,13 +136,13 @@ test('book: an account with no token on this PC is unavailable, not an error; th
   b.o.readToken = (n) => { if (n === 'personal') throw enoent(n); return TOKENS[n]; };
   const r = await b.choose();
   assert.equal(r.account, 'work');
-  assert.match(r.reason, /^work: personal has no token on this PC, so work \(its week resets in 18 h with 50% unused, 50% behind its pace\)$/);
+  assert.match(r.reason, /^work: 50% of its week unused, resets in 18 h, lost otherwise \(personal has no token on this PC\)$/);
   assert.deepEqual(probes, ['work'], 'no probe without a token');
   // Nearly used too: still work while under its ceiling, saying why (personal cannot take it here).
   b.note('work', win(0.95, R_WORK));
   const a = b.pickNow();
   assert.equal(a.account, 'work');
-  assert.match(a.reason, /^work: personal has no token on this PC, so work \(its week resets in 18 h with 5% unused, 5% behind its pace\)$/);
+  assert.match(a.reason, /^work: 5% of its week unused, resets in 18 h, lost otherwise \(personal has no token on this PC\)$/);
   const s = b.summary().accounts.find((a) => a.name === 'personal');
   assert.equal(s.token_state, 'missing');
   assert.equal(s.token, 'has no token on this PC');
@@ -392,15 +373,15 @@ test('runner: no default — the manager and a worker each run on work while its
   await h.startManager();
   // The config's old "account": "personal" is ignored: work's week resets first with more unused (probed before the pick).
   assert.equal(h.optsOf(MGR).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.work);
-  const note = h.link.durable.find((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'note' && /^Running on the work account: work: its week resets in 18 h with 70% unused, \d+% behind its pace \(personal conserved/.test(f.e.text));
+  const note = h.link.durable.find((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'note' && /^Running on the work account: work: 70% of its week unused, resets in 18 h, lost otherwise \(personal /.test(f.e.text));
   assert.ok(note, 'the pick and its reason are said on the session');
   const acctEv = h.link.durable.find((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'account');
   assert.equal(acctEv.e.name, 'work');
-  assert.match(acctEv.e.reason, /^work: its week resets in 18 h with 70% unused/);
+  assert.match(acctEv.e.reason, /^work: 70% of its week unused, resets in 18 h/);
   const w = await h.call(MGR, 'start_worker', { task: 'do x', scope: { paths: ['a.txt'] }, model: 'haiku' });
   assert.equal(w.error, null, w.error);
   assert.equal(w.data.account, 'work');
-  assert.match(w.data.account_reason, /^work: its week resets in 18 h with 69% unused, \d+% behind its pace \(personal conserved: 15% unused, resets in 2 d 16 h; urgency [\d.]+ vs [\d.]+\)$/);
+  assert.match(w.data.account_reason, /^work: 69% of its week unused, resets in 18 h, lost otherwise \(personal is \d+% ahead of its week's pace \(15% of its week unused, resets in 2 d 16 h\)\)$/);
   assert.equal(h.optsOf(w.data.sid).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.work, 'the worker carries the WORK token');
   const spawn = h.link.durable.find((f) => f.type === 'spawn' && f.sid === w.data.sid);
   assert.equal(spawn.account, 'work');

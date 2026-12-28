@@ -20,7 +20,7 @@ const SID = '55555555-5555-4555-8555-555555555555';
 const T0 = Date.UTC(2026, 11, 4, 12, 0, 0);
 const tok = (c) => 'sk-ant-oat01-' + c.repeat(40);
 const TOKENS = { personal: tok('P'), work: tok('W') };
-const R_PERSONAL = T0 / 1000 + 3 * 86_400;   // both weeks reset days away (no use-it-or-lose-it)
+const R_PERSONAL = T0 / 1000 + 3 * 86_400;   // both weeks reset days away (neither about to be lost)
 const R_WORK = T0 / 1000 + 4 * 86_400 + 3600;
 const R5 = T0 / 1000 + 2 * 3600;             // the 5-hour window resets in two hours
 const win = (u7, r7, u5 = 0.1) => ({ five_hour: { utilization: u5, resetsAt: R5, status: 'allowed' }, seven_day: { utilization: u7, resetsAt: r7, status: 'allowed' } });
@@ -165,7 +165,7 @@ test('book: a refusal stays a limit when the reading goes stale; pickNow skips t
     accounts: [{ name: 'personal', tokenFile: '/p' }, { name: 'work', tokenFile: '/w' }], def: 'personal',
     readToken: (n) => TOKENS[n], now: () => t,
   });
-  b.note('personal', win(0.20, R_PERSONAL));
+  b.note('personal', { seven_day: win(0.20, R_PERSONAL).seven_day });   // no 5-hour window
   b.note('work', win(0.10, R_WORK));
   assert.equal(b.pickNow().account, 'work');
   b.noteLimit('work', { resetsAt: R5, type: 'five_hour' });

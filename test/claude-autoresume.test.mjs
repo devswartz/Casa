@@ -31,11 +31,11 @@ const F2 = '66666666-aaaa-4aaa-8aaa-666666666666';
 const closers = [];
 after(() => { for (const c of closers) c(); });
 
-async function setup() {
+async function setup({ push = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'casa-autoresume-'));
   const store = new ClaudeStore(dir);
   const { entries } = parseRunners(ENTRY);
-  const hub = new ClaudeHub(store, entries, { push: null, audit: { log: () => {} }, log: () => {}, signingSecret: 's3cret' });
+  const hub = new ClaudeHub(store, entries, { push, audit: { log: () => {} }, log: () => {}, signingSecret: 's3cret' });
   const wss = new WebSocketServer({ port: 0 });
   wss.on('connection', (ws, req) => {
     const a = authenticateRunner(req.headers.authorization, entries);
@@ -92,6 +92,29 @@ test('autoresume events set and clear the row; the overview carries them', async
   await r.ev(s.id, { k: 'autoresume', state: 'resumed', count: 1, cap: 3 });
   row = h.store.get(s.id);
   assert.deepEqual([row.resume_state, row.resume_at, row.resume_note], [null, null, null]);
+  h.close();
+});
+
+test('push: a session stopped by a limit that resumes itself says nothing; one that will not does', async () => {
+  const sent = [];
+  const push = { configured: () => true, chatDonePref: () => true, devicesFor: () => ['t'], forget: () => true, send: async (_t, p) => { sent.push(p.aps.alert); return { status: 200, body: '' }; } };
+  const h = await setup({ push });
+  const r = await fakeRunner(h.url, { features: ['team1', 'resume1'] });
+  const hit = async (e) => {
+    const s = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'hi', owner: 'devon' });
+    sent.length = 0;
+    await r.ev(s.id, { k: 'autoresume', count: 0, cap: 3, ...e });
+    await r.ev(s.id, { k: 'turn', limited: true, subtype: 'error', error: true, cost: 0, usage: {} });
+    await r.ev(s.id, { k: 'status', status: 'error', detail: 'limit' });
+    await new Promise((x) => setTimeout(x, 30));
+    return sent.map((a) => a.body);
+  };
+  assert.deepEqual(await hit({ state: 'scheduled', at: DUE, due: DUE }), []);
+  for (const [state, why] of [['unknown', 'no reset time came with it'], ['capped', 'resumed 3 times already']]) {
+    const got = await hit({ state, at: null, due: null, why });
+    assert.equal(got.length, 1, `${state}: ${JSON.stringify(got)}`);
+    assert.ok(got[0].includes(why));
+  }
   h.close();
 });
 
