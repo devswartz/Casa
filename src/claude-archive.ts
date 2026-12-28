@@ -17,6 +17,7 @@
  * What delete does, table by table (every table keyed by a session id):
  *   claude_sessions        rows deleted.
  *   claude_events          rows deleted (casa's copy of the log).
+ *   claude_event_purges    rows deleted (src/claude-retention.ts: what was deleted for its age).
  *   claude_pending         rows deleted.
  *   claude_files           rows deleted, and casa's stored copies of those
  *                          attachments under <data>/claude-files.
@@ -109,6 +110,7 @@ export function deleteTree(db: Database.Database, filesDir: string, row: Session
     const tomb = db.prepare('INSERT OR REPLACE INTO claude_deleted (id, runner, title, deleted_at, deleted_by) VALUES (?, ?, ?, ?, ?)');
     const now = Date.now();
     for (const s of tree) tomb.run(s.id, s.runner, s.title, now, by);
+    db.prepare(`DELETE FROM claude_event_purges WHERE session_id IN (${q})`).run(...ids);
     return {
       sessions: db.prepare(`DELETE FROM claude_sessions WHERE id IN (${q})`).run(...ids).changes,
       events: db.prepare(`DELETE FROM claude_events WHERE session_id IN (${q})`).run(...ids).changes,

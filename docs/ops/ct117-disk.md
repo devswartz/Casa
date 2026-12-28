@@ -39,7 +39,9 @@ none, or only `-damgr`, and gzipping it. Convention going forward: put pre-chang
 `maint-*.db.gz`), by mtime via `ls -1t | tail -n +15 | xargs rm`. So it is bounded: 14 daily files each.
 Currently 12 `casa-*.db.gz` (the 11-29 triple came from manual runs) and 8 config tgz. No failures in the log.
 
-Findings:
+Superseded (see 7): `casa-*.db.gz` has kept 7 daily copies since commit 4326d25 (2026-12-22), and `maint.db` is backed up.
+
+Findings (as of 12-04):
 
 1. **The installed script is stale.** `/usr/local/bin/casa_backup.sh` (2.3 KB, installed 11-29 04:17) differs from
    `scripts/casa_backup.sh` in the repo: the installed copy lacks the whole `maint.db` backup block. `deploy.sh`
@@ -78,7 +80,7 @@ body text** (19-29k rows/day). By kind: `result` 48 MB, `tool` 25 MB, `commands`
 nothing changes: ~1 GB/month in the live DB plus 14 gzipped copies of it. Readers (`src/claude.ts`): the chat
 transcript view (`seq > N` paging and "load earlier"), `maxSeq`, the last event of a given kind, `hasEvent(eid)`
 dedupe, and a one-off `attention_at` migration seed. Delete path exists only for explicitly deleted sessions
-(`src/claude-archive.ts:114`); **nothing purges by age.** The runner holds the real transcripts (casa's copy is
+(`src/claude-archive.ts:114`); nothing purged by age until the rule below. The runner holds the real transcripts (casa's copy is
 for display), per the archive docs.
 
 **claude_usage**: 144,341 rows, 2026-06-12 to now (back-filled from transcripts by the scanner; 3.5-8.7k rows/day,
@@ -91,40 +93,64 @@ and it is the smaller one (~1 GB/yr extrapolated). **Recommendation: leave claud
 
 Also related: `claude_turns` 2,529 rows (tiny, keep).
 
-### Proposed retention (not applied)
+### The retention rule (Devon approved 2026-12-28; `src/claude-retention.ts`)
 
-A. `claude_events`: purge events older than **60 days** for sessions that are not live, keeping every session's most
-recent `turn`/`fault` (so `attention_at` and "last event of kind" lookups still work), and trim only `body` of
-bulky kinds first if wanted (cheaper, keeps seq order).
+A. `claude_events`: casa deletes messages older than **30 days** from **finished** chats.
 
-```ts
-// src/claude.ts, ClaudeStore: add
-pruneEvents(olderThanMs = 60 * 86_400_000, now = Date.now()): number {
-  const cut = now - olderThanMs;
-  const r = this.db.prepare(`
-    DELETE FROM claude_events
-     WHERE ts < ?
-       AND session_id IN (SELECT id FROM claude_sessions WHERE status NOT IN ('starting','running','waiting','idle'))
-       AND seq < (SELECT MAX(seq) FROM claude_events e2 WHERE e2.session_id = claude_events.session_id)`).run(cut);
-  return r.changes;
-}
-```
-Wire it into the existing daily/startup housekeeping (or a `setInterval` of 24 h in the same place `queueTimer`
-is set, `src/claude.ts:915`), log the count, and follow with `PRAGMA wal_checkpoint(TRUNCATE)`. SQLite does not
-shrink the file on DELETE: the freed pages are reused, so the file stops growing; to actually shrink once, run
-`VACUUM` during a quiet moment (it needs ~DB-size free space, fine now). A config knob
-`claude.eventRetentionDays` (default 60, 0 = keep forever) keeps it Devon-adjustable. Check the chat view's seq
-paging copes with a gap at the start (it pages `seq > N`/`seq < N`, so it should; add a test with a purged head).
+**Setting**: `CASA_CLAUDE_EVENT_KEEP_DAYS` in casa's `.env`, default 30, `0` = keep forever. A negative value deletes
+nothing and logs an error; a value that is not a number warns and uses 30.
+
+**Finished** means all of these, asked again in the same transaction as every batch of deletes:
+
+1. No process is open: status is not starting, running, waiting or idle.
+2. The chat is over, not merely closed: it is archived, or it was handed off or rotated to a successor, or it is a
+   worker whose state is done, failed, stopped or merged. A chat or a project's manager still in the list is not
+   finished, however long it has been quiet. Nor is a worker that is lost, blocked, working, asking or waiting.
+3. Nothing waits on it: no open question or approval, no held message, no worker it waits for, no pending
+   auto-resume, no hand off in progress.
+4. Every session under it (its workers, and theirs) is finished too.
+
+A finished worker of a manager that is still standing does count as finished. Workers hold most of the volume, so the
+table would never level off otherwise.
+
+**Kept in a finished chat, whatever its age**: the newest event of every kind (so the newest of all, which carries the
+highest sequence number: numbers are never used twice), every compaction note, and the last message sent. The
+session row with its report, `claude_turns`, `claude_usage`, rate limits, files, hand offs and the transcripts on the
+runners are not touched.
+
+**No way back in**: `claude_event_purges` holds one row per purged chat with the newest runner time among its deleted
+events. A runner frame for that chat no newer than that is acked and not stored.
+
+**In the chat**: where the deleted messages were, a line says "Older messages were deleted after 30 days." "Earlier"
+ends there.
+
+**Running**: first 10 minutes after casa starts, then every 24 hours. Batches of 200 rows, each its own transaction,
+25 ms apart. The log has one line per run with the count (`claude: deleted N message event(s) ...`), or
+`deleting old chat history FAILED` with the reason; a failure ends that run only. Freed pages are reused; the file
+does not shrink, and no `VACUUM` is needed.
+
+**Read-only dry run, 2026-12-28** (1,226,573 events, 2.42 GB; 5,475 sessions, 5,375 finished; events begin 12-01).
+Counted on the data of that day:
+
+| Run on | Rows | MB | Sessions |
+|---|---|---|---|
+| 2026-12-28 | 0 | 0 | 0 |
+| 2027-01-01 | 10,125 | 17 | 84 |
+| 2027-01-07 | 122,033 | 208 | 955 |
+
+**Where it levels off**: about 30 days of new events. That is ~2.6 GB at December's average (88 MB/day) and ~4.5 GB
+at the pace of 12-21 to 12-27 (~150 MB/day). On top, the kept rows add ~4 MB/day that never expires (~1.5 GB a year);
+more than half of it is the slash-command list, one per session.
+
+**Attachments** (`data/claude-files`, 11,798 files, 3.2 GB; 2.8 GB belongs to finished chats): each file belongs to a
+session (`claude_files.session_id`), and the chat shows it through an event that names its id. The rule does **not**
+delete files, so once its event is gone a file stays on disk with nothing in the chat pointing to it. Only deleting
+the chat removes it. This folder keeps growing without a limit.
 
 B. `claude_usage`: no change now. If it is ever needed: add `claude_usage_daily(day, runner, account, model, input,
 output, cache_read, cache_write, n)` rollups, roll up rows older than 90 days, delete detail, and make the scanner
 skip `ts < cutoff`. The cap replay uses 7 days only, so only the Usage-view totals and per-session cost need
 the rollup. Effort ≈ 1-1.5 days with tests; not worth it at 2-3 MB/day.
-
-Effort for A: ~2-3 hours incl. tests (store method, timer, config, test for live-session protection and
-last-event retention) and one deploy. Expected effect: DB plateaus near 60 days × ~35 MB ≈ 2 GB of events, which
-is itself large. If Devon wants smaller: 30 days (~1 GB), or trim bodies of `tool`/`result`/`commands` to 2 KB
-after 14 days (these are ~97% of the volume). Pick a number; the backups then plateau too.
 
 ## 5. Docker build cache will refill
 
@@ -139,8 +165,8 @@ Applied in `deploy.sh`, without the age filter.
 |---|---|---|---|
 | 1 | Done: builder prune, 6.6 GB | worker | none |
 | 2 | Remove the 3 `.bak-*` (or keep newest, gzipped) | Devon | low |
-| 3 | Backup cron should run the repo script (maint.db is unbacked-up) | manager/Devon on box | low |
-| 4 | Event retention (A), 60 days | manager, ~3 h | medium: deletes history shown in the chat view |
+| 3 | Backup cron should run the repo script (maint.db is backed up since; the copy is still installed by hand, see 7) | manager/Devon on box | low |
+| 4 | Built 2026-12-28: event retention (A), 30 days, finished chats only | worker | medium: deletes history shown in the chat view |
 | 5 | Done: `scripts/deploy.sh` runs `docker builder prune -f` (no age filter) after a healthy deploy and warns below 6 GB free | worker | none |
 | 6 | Integrity-check fix in the backup script | manager | low |
 

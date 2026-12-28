@@ -9,16 +9,16 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=138';
-import { esc } from './parts.js?v=138';
-import { paceCardHtml } from './pace-view.js?v=138';
-import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=138';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=138';
-import { agoShort, needsHtml } from './needs-view.js?v=138';
-import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=138';
-import { terminalsModel } from './terminals-view.js?v=138';
-import { handoffCardHtml } from './handoff-view.js?v=138';
-import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=138';
+import { svg } from './icons.js?v=139';
+import { esc } from './parts.js?v=139';
+import { paceCardHtml } from './pace-view.js?v=139';
+import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=139';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=139';
+import { agoShort, needsHtml } from './needs-view.js?v=139';
+import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=139';
+import { terminalsModel } from './terminals-view.js?v=139';
+import { handoffCardHtml } from './handoff-view.js?v=139';
+import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=139';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -343,7 +343,8 @@ export function limitNote(events, now = Date.now()) {
 // row. Messages, replies, shown media, faults, handoff cards and anything
 // waiting on the user stay in the open.
 const FOLDED = new Set(['thinking', 'tool', 'note', 'limit', 'answered', 'init', 'turn', 'team', 'wask', 'wanswer']);
-const isFolded = (ev, log) => FOLDED.has(ev.e.k) && !(ev.e.k === 'tool' && typeof log.asked.get(ev.e.id) === 'string' && !log.results.has(ev.e.id));
+// The line about deleted old messages (a note with `purged`, src/claude-retention.ts) stays in the open too.
+const isFolded = (ev, log) => FOLDED.has(ev.e.k) && !ev.e.purged && !(ev.e.k === 'tool' && typeof log.asked.get(ev.e.id) === 'string' && !log.results.has(ev.e.id));
 const shortTool = (n) => String(n || 'tool').replace(/^mcp__/, '').split('__').pop();
 
 function stepsHtml(run, log, now) {

@@ -49,6 +49,7 @@ import { signedPath } from './sign.js';
 import { UsageService, UsageStore, type SessionMarks } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
+import { migrateRetention, purgeLine, purgedReplay, startEventPurge } from './claude-retention.js';
 import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
 import { capacityForecast, HOLD_MS, PUSH_GAP_MS, RATE_MS, type Forecast } from './claude-forecast.js';
 import { paceSummary } from './pace-summary.js';
@@ -373,6 +374,7 @@ export class ClaudeStore {
     migrateArchive(this.db);
     // Migration: project leads and per-user view prefs (src/claude-groups.ts).
     migrateGroups(this.db);
+    migrateRetention(this.db);
     // Migration: when Devon last looked at a session (the Needs-you cards).
     if (!new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name)).has('seen_at')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN seen_at INTEGER');
     // Migration: a manager's notify_devon card (claude-needs.ts).
@@ -582,6 +584,9 @@ export class ClaudeStore {
    * opened on its first 2000 and never showed the latest turns, until a new
    * event's seq jumped and the page re-read the next page (Devon: "shows very
    * old messages; sending a message makes it refresh").
+   *
+   * Where old messages were deleted (src/claude-retention.ts) a line says so,
+   * at the first freed seq; it is made here, not stored.
    */
   page(sid: string, o: { after?: number; before?: number; limit?: number } = {}): { events: EventRow[]; gap: boolean; last: number } {
     const limit = Math.max(1, o.limit ?? EVENT_PAGE);
@@ -592,7 +597,13 @@ export class ClaudeStore {
     const gap = rows.length > limit;
     if (gap) rows.pop();
     rows.reverse();
-    return { events: rows.map((r) => ({ seq: r.seq, ts: r.ts, e: JSON.parse(r.body) })), gap, last: this.lastSeq(sid) };
+    const events: EventRow[] = rows.map((r) => ({ seq: r.seq, ts: r.ts, e: JSON.parse(r.body) }));
+    const line = purgeLine(this.db, sid);
+    if (line && line.seq > after && line.seq < before && (!gap || line.seq > events[0]!.seq)) {
+      const at = events.findIndex((x) => x.seq > line.seq);
+      events.splice(at < 0 ? events.length : at, 0, line);
+    }
+    return { events, gap, last: this.lastSeq(sid) };
   }
 
   /** The newest seq stored for a session; 0 when it has none. */
@@ -1332,7 +1343,9 @@ export class ClaudeHub {
       /** casa's own TCP probe of a machine (src/wol.ts probeDirect), the fallback when no relay can probe. */
       probeDirect?: ((ip: string) => Promise<{ up: boolean; open: number[]; refused: number[] }>) | null; queueTtlMs?: number; queueTickMs?: number;
       /** start_worker {machine}: the wait for a woken runner (REMOTE_WAKE_WAIT_MS) and its poll. */
-      remoteWaitMs?: number; remotePollMs?: number; remoteStartWaitMs?: number },
+      remoteWaitMs?: number; remotePollMs?: number; remoteStartWaitMs?: number;
+      /** Days a finished chat keeps its messages (src/claude-retention.ts); absent = no purge runs (tests), 0 = forever. */
+      eventKeepDays?: number; logError?: (m: string) => void },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -1346,6 +1359,7 @@ export class ClaudeHub {
     this.queueTimer = setInterval(() => this.tickQueue(), deps.queueTickMs ?? QUEUE_TICK_MS);
     this.queueTimer.unref?.();
     this.backfillLostWorkers();
+    if (deps.eventKeepDays != null) startEventPurge(store.db, deps.eventKeepDays, { info: deps.log, error: deps.logError ?? deps.log });
   }
 
   /**
@@ -1507,6 +1521,7 @@ export class ClaudeHub {
         if (typeof f.id === 'string' && this.store.hasEvent(f.id)) return this.ack(conn, f.id);
         const row = this.store.get(String(f.sid));
         if (!row || row.runner !== conn.entry.id) { this.deps.log(`claude: event for a session ${conn.entry.id} does not own`); return this.ack(conn, f.id); }
+        if (typeof f.id === 'string' && purgedReplay(this.store.db, row.id, Number(f.ts))) { this.deps.log(`claude: ${conn.entry.id} replayed an event of ${row.id} that was deleted for its age; not stored again`); return this.ack(conn, f.id); }
         this.ingest(row, f.id ?? null, Number(f.ts) || Date.now(), f.e ?? {});
         return this.ack(conn, f.id);
       }

@@ -271,6 +271,8 @@ export const env = {
    * it for that machine; the per-session picker still chooses Ask or Plan.
    */
   claudeDefaultMode: process.env.CASA_CLAUDE_DEFAULT_MODE ?? 'bypassPermissions',
+  /** Days a FINISHED chat keeps its messages; 0 = forever (src/claude-retention.ts says what finished means). */
+  claudeEventKeepDays: num(process.env.CASA_CLAUDE_EVENT_KEEP_DAYS, 30),
 
   // Assistant
   anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',
