@@ -24,9 +24,6 @@ COPY runner/src/comfy.mjs ./runner/src/
 # test/harness.test.mjs drives the runner's harness op and harness_* tools
 # against the real routes (docs/image-3d-harness.md §10). Build stage only.
 COPY runner/src/harness.mjs ./runner/src/
-# test/usage.test.mjs checks the casa and runner weight tables are identical
-# (runner/src/allowance.mjs). Build stage only.
-COPY runner/src/allowance.mjs ./runner/src/
 # test/machine-lock.test.mjs drives scripts/casa-lock through the runner's relay
 # (vault.mjs, machine-lock.mjs) against the real routes. Build stage only.
 COPY runner/src/vault.mjs runner/src/machine-lock.mjs ./runner/src/

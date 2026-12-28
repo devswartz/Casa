@@ -226,9 +226,8 @@ test('policy from the env: share or percent; bad and retired values are said, ne
   assert.deepEqual({ ...policyFromEnv({ CASA_ACCOUNT_BURN_H: 'personal=24', CASA_ACCOUNT_FILL_BONUS: '2' }, log) }, { ...DEFAULT_POLICY });
   assert.match(logs.slice(1).join('\n'), /CASA_ACCOUNT_BURN_H/);
   assert.match(logs.slice(1).join('\n'), /CASA_ACCOUNT_FILL_BONUS/);
-  const a = policyFromEnv({ CASA_ACCOUNT_ALLOWANCE: 'work=1,stavro=2.5,big=0' }, () => {});
-  assert.deepEqual({ ...a.allowance }, { work: 1, stavro: 2.5, personal: 2 });
-  assert.deepEqual([...a.allowanceSet], ['work', 'stavro']);
+  assert.deepEqual({ ...policyFromEnv({ CASA_ACCOUNT_ALLOWANCE: 'work=1,stavro=2.5' }, log) }, { ...DEFAULT_POLICY }, 'measured and set in casa since 2026-12-28');
+  assert.match(logs.at(-1), /CASA_ACCOUNT_ALLOWANCE does nothing/);
 });
 
 test('pace: utilization over the elapsed share of the account\'s OWN week, floored at 6 h; plain words', () => {

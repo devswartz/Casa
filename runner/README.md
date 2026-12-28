@@ -1928,23 +1928,9 @@ The routing rule for a new session:
   (`src/claude-forecast.ts`). The runner only says, per account, `limit:
   {window, until}` while a refused window lasts, `routing.next` (where a new
   session would go now), and `limited: true` on a turn cut off by a limit.
-- **Weekly allowances, measured** (`accounts.allowances` on the hello/accounts
-  frame; `src/allowance.mjs`, 2026-12-16): how large each account's week is
-  relative to work's. The runner counts the weighted usage units (tokens x
-  casa's model weights, `unitsOfUsage`) every session spends on each account
-  (`AccountBook.spend`, persisted) and, between readings where the weekly use
-  rose by 5 points or more within a day with no reset, takes units / rise; the
-  median over those intervals (`allowanceOf`, at least 4) is the account's
-  week in units, divided by work's. Shape: `{ref: 'work', accounts: [{name,
-  allowance, source: 'set'|'measured'|'default', measured, samples, wu,
-  spread: [q25, q75], measuredAllowance?}]}`. Order of precedence:
-  `CASA_ACCOUNT_ALLOWANCE` or `allowance` on the account in the config
-  (`set`), then a measurement (`measured`), then the default work 1, stavro 2,
-  personal 2 (`default`; measured from casa.db for Dec 1-16 as 1 : 1.89 : 2.01,
-  confirmed by Devon). casa's pace card and usage alert, and the simulator, use it. Caveat: a runner
-  counts only its own sessions, so use of the same account on another machine
-  in an interval inflates the rise and lowers that interval's ratio; the
-  median absorbs the odd one.
+- **Weekly allowances** (how large each account's week is) are not known here:
+  casa measures them from every machine's use (`src/allowance.ts`, since
+  2026-12-28). A runner sees only its own sessions, so what it measured was wrong.
 - **Simulator**: `node scripts/account-sim.mjs --scenario all --forecast --seeds 20`
   runs the 2026-12-16 rule and the current one over a normal, a heavy and a
   quiet week and from 2026-12-28's numbers, and prints use, cut-offs, waiting,

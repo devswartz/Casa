@@ -93,7 +93,6 @@
  */
 import { createHash } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { allowanceOf, relativeAllowances } from './allowance.mjs';
 
 export const STALE_MS = 30 * 60_000;
 export const PROBE_CAP = 2;
@@ -193,29 +192,19 @@ export const WORKER_FIVE_HOUR_CEILING = 0.85;
  */
 export const SPREAD_FIVE_HOUR = 0.9;
 export const SPREAD_HORIZON_MS = 5 * 3_600_000;
-/**
- * ALLOWANCE (Devon, 2026-12-16): each account's weekly allowance relative to work's (work the light
- * one; stavro and personal the same, about twice as large: MEASURED 1 : 1.89 : 2.01 from casa.db,
- * Dec 1-16, confirmed by Devon). The fallback only: AccountBook.allowances() measures each account
- * live (weighted units per point of weekly rise) and a measured value wins; CASA_ACCOUNT_ALLOWANCE or
- * `allowance` on an account in the runner config wins over both. Used by casa's combined pace and
- * capacity forecast, which add weeks up across accounts; the picker never uses it.
- */
-export const ALLOWANCE = Object.freeze({ work: 1, stavro: 2, personal: 2 });
-/** The account whose week is the unit of the allowances (when a machine has it; else its first account). */
-export const ALLOWANCE_REF = 'work';
 export const DEFAULT_POLICY = Object.freeze({
   fiveHourCeiling: FIVE_HOUR_CEILING, workerFiveHourCeiling: WORKER_FIVE_HOUR_CEILING, weekCeiling: WEEK_CEILING,
   nearResetMs: NEAR_RESET_CEILING_MS, weekCeilingNearReset: WEEK_CEILING_NEAR_RESET,
   reservePerSession: RESERVE_PER_SESSION, reserveMs: RESERVE_MS,
   windowedAhead: WINDOWED_AHEAD, sessionWeekShare: SESSION_WEEK_SHARE, targetLeadMs: TARGET_LEAD_MS,
   wasteWindowMs: WASTE_WINDOW_MS, wasteMinUnused: WASTE_MIN_UNUSED,
-  spreadFiveHour: SPREAD_FIVE_HOUR, spreadHorizonMs: SPREAD_HORIZON_MS, allowance: ALLOWANCE,
+  spreadFiveHour: SPREAD_FIVE_HOUR, spreadHorizonMs: SPREAD_HORIZON_MS,
 });
 
 /** Settings of earlier rules: they do nothing now, and a machine that still sets one is told so. */
 const RETIRED = ['CASA_ACCOUNT_FILL', 'CASA_ACCOUNT_5H_FLOOR', 'CASA_ACCOUNT_FILL_BONUS', 'CASA_ACCOUNT_PACE_SLACK', 'CASA_ACCOUNT_PACE_WEIGHT',
-  'CASA_ACCOUNT_BURN_H', 'CASA_ACCOUNT_BURN_H_5H', 'CASA_ACCOUNT_BURN_H_NO5H', 'CASA_ACCOUNT_FORECAST_H', 'CASA_ACCOUNT_FORECAST_RATE_H'];
+  'CASA_ACCOUNT_BURN_H', 'CASA_ACCOUNT_BURN_H_5H', 'CASA_ACCOUNT_BURN_H_NO5H', 'CASA_ACCOUNT_FORECAST_H', 'CASA_ACCOUNT_FORECAST_RATE_H',
+  'CASA_ACCOUNT_ALLOWANCE'];
 
 /**
  * The policy from the runner's environment, each value optional:
@@ -233,7 +222,6 @@ const RETIRED = ['CASA_ACCOUNT_FILL', 'CASA_ACCOUNT_5H_FLOOR', 'CASA_ACCOUNT_FIL
  *   CASA_ACCOUNT_WASTE_MIN_UNUSED   ...with more than this unused goes first (0.02 or 2)
  *   CASA_ACCOUNT_SPREAD_5H       a 5h account whose 5-hour use would reach this (0.9; 1 or 100 = its cap)...
  *   CASA_ACCOUNT_SPREAD_H        ...within this many hours at its load plus one session ranks last (5: until its window ends)
- *   CASA_ACCOUNT_ALLOWANCE       weekly allowances relative to work: "work=1,stavro=2,personal=2" (over the live measurement)
  * A value that does not parse is ignored with a log line (never a silent 0).
  */
 export function policyFromEnv(env = process.env, log = () => {}) {
@@ -256,23 +244,6 @@ export function policyFromEnv(env = process.env, log = () => {}) {
   share('CASA_ACCOUNT_SESSION_WEEK', 'sessionWeekShare', 0.2);
   share('CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET', 'weekCeilingNearReset');
   share('CASA_ACCOUNT_SPREAD_5H', 'spreadFiveHour');
-  const perAccount = (k, key, lo, hi) => {
-    const raw = env[k];
-    if (raw == null || raw === '') return;
-    const m = { ...p[key] };
-    const set = [];
-    for (const part of String(raw).split(',').map((x) => x.trim()).filter(Boolean)) {
-      const [n, v] = part.split('=').map((x) => x.trim());
-      const h = Number(v);
-      if (ACCOUNT_NAME.test(n ?? '') && Number.isFinite(h) && h >= lo && h <= hi) { m[n] = h; set.push(n); }
-      else log(`accounts: ${k} part "${part}" ignored (want name=value, ${lo}-${hi})`);
-    }
-    p[key] = Object.freeze(m);
-    return set;
-  };
-  // An allowance set here is Devon's override: it wins over the measured one (allowanceSet).
-  const al = perAccount('CASA_ACCOUNT_ALLOWANCE', 'allowance', 0.01, 100);
-  if (al?.length) p.allowanceSet = Object.freeze([...new Set(al)]);
   const hours = (k, key) => {
     const raw = env[k];
     if (raw == null || raw === '') return;
@@ -312,7 +283,7 @@ export function spareOf(e, now, policy = DEFAULT_POLICY) {
 /**
  * The readings an account keeps (2026-12-16): every one from the last SNAP_FULL_MS (costOf and burnOf
  * look there), older ones thinned to one per SNAP_THIN_MS, so a busy afternoon (a reading a minute)
- * does not push out the days the allowances are measured from. At most SNAP_MAX.
+ * does not push out the days before it. At most SNAP_MAX.
  */
 export const SNAP_FULL_MS = 6 * 3_600_000;
 export const SNAP_THIN_MS = 25 * 60_000;
@@ -464,13 +435,6 @@ export class AccountBook {
     this.lastUsed = new Map();   // name -> when a session last started on it (the neutral tiebreak)
     this.tokenSeen = new Map();  // name -> the token hash last looked at (null: none), for tokenChanges()
     this.policy = { ...DEFAULT_POLICY, ...(o.policy ?? policyFromEnv(process.env, this.log)) };
-    // `allowance` on an account in the runner config (relative to work's week) wins over the env.
-    const al = Object.fromEntries(o.accounts.filter((a) => Number.isFinite(a.allowance) && a.allowance > 0 && a.allowance <= 100).map((a) => [a.name, a.allowance]));
-    if (Object.keys(al).length) {
-      this.policy.allowance = Object.freeze({ ...this.policy.allowance, ...al });
-      this.policy.allowanceSet = Object.freeze([...new Set([...(this.policy.allowanceSet ?? []), ...Object.keys(al)])]);
-    }
-    this.spent = new Map();      // name -> weighted units (wu) its sessions on THIS runner spent, cumulative (persisted): the measured allowance
     this.starts = new Map();     // name -> [ms] new sessions started on it lately: the reservation (in memory only)
     this.refused5 = new Map();   // name -> ms: a 5-hour refusal on an account whose readings show no 5-hour window, until its reset (persisted)
     this.load();
@@ -487,7 +451,6 @@ export class AccountBook {
       if (Array.isArray(j.snaps?.[n])) this.snaps.set(n, j.snaps[n]);
       if (j.usage?.[n]) this.usage.set(n, { ...j.usage[n], windows: this.strip5(n, j.usage[n].windows) });
       if (j.faults?.[n]) this.faults.set(n, j.faults[n]);
-      if (Number.isFinite(j.spent?.[n])) this.spent.set(n, j.spent[n]);
       if (Number.isFinite(j.refused5?.[n])) this.refused5.set(n, j.refused5[n]);
     }
     for (const [sid, n] of Object.entries(j.sessions ?? {})) if (this.names.includes(n)) this.sessions.set(sid, n);
@@ -497,7 +460,7 @@ export class AccountBook {
   save() {
     if (!this.o.statePath) return;
     const obj = (m) => Object.fromEntries([...m].filter(([k]) => this.names.includes(k)));
-    const j = { mode: this.mode, fp: obj(this.fp), snaps: obj(this.snaps), usage: obj(this.usage), faults: obj(this.faults), sessions: Object.fromEntries(this.sessions), lastUsed: obj(this.lastUsed), spent: obj(this.spent), refused5: obj(this.refused5) };
+    const j = { mode: this.mode, fp: obj(this.fp), snaps: obj(this.snaps), usage: obj(this.usage), faults: obj(this.faults), sessions: Object.fromEntries(this.sessions), lastUsed: obj(this.lastUsed), refused5: obj(this.refused5) };
     try {
       const tmp = `${this.o.statePath}.tmp`;
       writeFileSync(tmp, JSON.stringify(j), { mode: 0o600 });
@@ -631,44 +594,10 @@ export class AccountBook {
     }
     this.usage.set(name, { windows, at: now });
     const s = (this.snaps.get(name) ?? []).filter((x) => x.ts >= now - 8 * 86_400_000);
-    s.push({ ts: now, u7: windows.seven_day?.utilization ?? null, r7: r7 ?? null, u5: windows.five_hour?.utilization ?? null, r5: windows.five_hour?.resetsAt ?? null, busy: this.busyOn(name), un: Math.round((this.spent.get(name) ?? 0) * 1000) / 1000 });
+    s.push({ ts: now, u7: windows.seven_day?.utilization ?? null, r7: r7 ?? null, u5: windows.five_hour?.utilization ?? null, r5: windows.five_hour?.resetsAt ?? null, busy: this.busyOn(name) });
     this.snaps.set(name, thinSnaps(s, now));
     this.save();
     return {};
-  }
-
-  /**
-   * Weighted units (src/allowance.mjs unitsOfUsage) a session on `name` just spent: the counter each
-   * reading records (`un`), which the measured allowance divides by the week's rise. Saved with the next reading.
-   */
-  spend(name, wu) {
-    if (!this.names.includes(name) || !Number.isFinite(wu) || wu <= 0) return;
-    this.spent.set(name, (this.spent.get(name) ?? 0) + wu);
-  }
-
-  /**
-   * MEASURED ALLOWANCES (Devon, 2026-12-16): each account's weekly allowance relative to the
-   * reference (work = 1), measured from its readings and the units its sessions here spent
-   * (allowanceOf: the median units per point of weekly rise). Per account, in order: Devon's override
-   * (CASA_ACCOUNT_ALLOWANCE or `allowance` in the runner config: source 'set'), else the measurement
-   * once it and the reference's have ALLOWANCE_MIN_SAMPLES intervals ('measured'), else the default
-   * (ALLOWANCE: 'default'). Only this runner's sessions are counted: use of the same account on
-   * another machine in an interval reads as a smaller allowance there (the median absorbs the odd one).
-   * @returns {{ ref:string, accounts:{ name, allowance, source:'set'|'measured'|'default', measured:boolean, samples:number, wu:number|null, spread:[number,number]|null }[] }}
-   */
-  allowances() {
-    const P = this.policy;
-    const ref = this.names.includes(ALLOWANCE_REF) ? ALLOWANCE_REF : this.names[0];
-    const m = Object.fromEntries(this.names.map((n) => [n, allowanceOf((this.snaps.get(n) ?? []).filter((x) => Number.isFinite(x.un)))]));
-    const defaults = Object.fromEntries(this.names.map((n) => [n, P.allowance?.[n] ?? 1]));
-    const r = relativeAllowances(m, defaults, { ref });
-    const set = new Set(P.allowanceSet ?? []);
-    return {
-      ref,
-      accounts: r.accounts.filter((a) => this.names.includes(a.name)).map((a) => (set.has(a.name)
-        ? { ...a, allowance: P.allowance[a.name], measured: false, source: 'set', measuredAllowance: a.measured ? a.allowance : null }
-        : { ...a, source: a.measured ? 'measured' : 'default' })),
-    };
   }
 
   /** Sessions mid-turn on `name` now (0 without the runner's callback). */
@@ -971,7 +900,6 @@ export class AccountBook {
     return {
       mode: this.mode,
       routing: this.routing(),
-      allowances: this.names.length ? this.allowances() : null,
       accounts: this.names.map((name) => {
         const f = this.activeFault(name);
         const t = this.tokenState(name);
