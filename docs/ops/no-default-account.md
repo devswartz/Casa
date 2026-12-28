@@ -124,42 +124,36 @@ be doubled or contradict each other.
 - **New runner, older casa**: no usage push at all, since the runner no longer sends a
   forecast. So **deploy casa first**.
 
-## Weekly allowances, measured (2026-12-16)
+## Weekly allowances, measured by casa (2026-12-28)
 
-Devon: allowances should be measured, not guessed. The runner counts the
-weighted usage units each session spends on each account (tokens x casa's model
-weights from `src/usage.ts`, `unitsOfUsage` in `runner/src/allowance.mjs`;
-`AccountBook.spend`, persisted in the account state). Between two readings of the
-same week where the weekly use rose by **5 points** or more within **24 h**, units
-spent / rise is one estimate of the whole week in units; the **median** over
-those intervals (`allowanceOf`; at least **4** of them) is the account's week,
-and dividing by work's gives its allowance. The runner's summary carries it as
-`accounts.allowances`:
+How large each account's week is, relative to work's. Only casa's pace card and usage alert need it, because
+they add weeks up over accounts; the picker compares each account with its own week.
 
-```
-{ ref: 'work', accounts: [ { name, allowance, source: 'set'|'measured'|'default',
-  measured, samples, wu, spread: [q25, q75], measuredAllowance? } ] }
-```
+casa measures it once, from its own database (`src/allowance.ts`): all machines' use (`claude_usage`) against
+the weekly readings (`claude_ratelimits`) of the last **14 days**, again every hour.
 
-`set` = `CASA_ACCOUNT_ALLOWANCE` or `allowance` on the account in the runner
-config (wins; `measuredAllowance` shows what was measured beside it),
-`measured` = enough intervals, `default` = the fallback **work 1, stavro 2,
-personal 2**. Casa's pace card and usage alert read it; the picker
-compares each account against its own week and does not need it.
+- An **interval** is a stretch of one week, at most 24 h, in which the weekly use rose by 5 points or more. The
+  highest reading of any machine counts, so a machine that lags adds nothing.
+- In each, `rise x the account's week = sum over model generations of charge x weighted units`. The **charge** is
+  fitted with the weeks (robust least squares): 5.6 moves the weekly limit at about **0.55** of its list price,
+  5.5 as listed, Fable 5.2 slightly above. Without it, an account that runs more 5.6 looks like a bigger week.
+- Accounts **without a 5-hour window share one value** (Devon: stavro and personal are the same plan). Decided from
+  the readings, not by name.
+- **Fallback** 1 for an account with a 5-hour window, 2 without: when a week has fewer than 8 intervals, or the
+  intervals disagree (median misfit over 25 %). The pace then says "estimated".
+- **Override**: `CASA_CLAUDE_ALLOWANCE=work=1,stavro=2,personal=2` in casa's `.env` (any subset) wins.
 
-Measured from casa.db (Dec 1-16, every machine): work **1121** units a week (46
-intervals, IQR 967-1182), stavro **2116** (15, 1986-2133), personal **2255** (53,
-1168-2384): **1 : 1.89 : 2.01**, stable for minimum rises of 3, 5 and 10 points.
-Devon confirmed about 2x, so 1 : 2 : 2 is the default.
+Measured, work : stavro : personal, each on its own: Dec 1-16 **1 : 1.89 : 2.01**; Dec 14-28 **1 : 1.99 : 1.94**.
+Shared: **1.98**, and between 1.92 and 1.99 for every window of 7 to 28 days ending Dec 21 to 28. The ratio has not changed.
 
-Caveat: a runner counts only its own sessions. Use of the same account on
-another machine during an interval raises the weekly use without units here,
-which lowers that interval's estimate; the median absorbs the odd one, but an
-account used mostly elsewhere reads low on this runner.
+### Why not on the runners any more
 
-Readings are kept densely for 6 h and thinned to one per 25 min before that
-(`thinSnaps`, at most 900), so a busy afternoon no longer pushes older days
-out of the newest 300.
+From 2026-12-16 each runner measured from its own sessions and casa used the first runner's answer. But the weekly
+use rises from every machine's sessions, so each runner divided only its share of the spending by the whole
+rise. On 2026-12-28 they sent (work : stavro : personal) ct105 1 : 1.23 : 0.95, workpc 1 : 0.75 : 3.11, homepc
+1 : 2.80 : 1.31. With ct105's numbers casa warned "all accounts together run out in ~2 days"; with the right ones the
+same readings give no warning. casa ignores what older runners still send, whatever its source; `CASA_ACCOUNT_ALLOWANCE` and
+`allowance` in a runner's config do nothing any more.
 
 ## Simulator
 
@@ -207,12 +201,11 @@ node runner/scripts/account-sim.mjs --scenario all --forecast --seeds 20
 | `CASA_ACCOUNT_WINDOWED_AHEAD` | 0.05 | an account with a 5-hour window goes first until its week is this far ahead of its pace |
 | `CASA_ACCOUNT_SESSION_WEEK` | 0.01 | week share each running session counts as in the comparison |
 | `CASA_ACCOUNT_TARGET_LEAD_H` | 24 | plan each account dry this many hours before its reset (0-144) |
-| `CASA_ACCOUNT_ALLOWANCE` | measured, else `work=1,stavro=2,personal=2` | weekly allowances relative to work's, for casa's pace card and alert |
 
 Gone, and only logged if still set: `CASA_ACCOUNT_FILL`, `_5H_FLOOR`, `_FILL_BONUS`, `_PACE_SLACK`,
-`_PACE_WEIGHT`, `_BURN_H`, `_BURN_H_5H`, `_BURN_H_NO5H`, `_FORECAST_H`, `_FORECAST_RATE_H`. The live
+`_PACE_WEIGHT`, `_BURN_H`, `_BURN_H_5H`, `_BURN_H_NO5H`, `_FORECAST_H`, `_FORECAST_RATE_H`, `_ALLOWANCE`. The live
 values are in the runner's summary (`routing.policy`, `routing.accounts[].spare`). casa's push goes to
-`CASA_CLAUDE_FORECAST_PUSH_TO` (casa's environment, default `devon`).
+`CASA_CLAUDE_FORECAST_PUSH_TO` (casa's environment, default `devon`). The weekly allowances' override is casa's too: `CASA_CLAUDE_ALLOWANCE`.
 
 ## An account with no 5-hour window
 

@@ -180,7 +180,7 @@ test('a warning that comes and goes does not add up to the 10 minutes', async ()
   assert.equal(sent.length, 1);
 });
 
-test("several runners, old ones with their own forecast alert too: their alerts push nothing", async () => {
+test("several runners, old ones with their own forecast alert and allowances too: both are ignored", async () => {
   const { hub, sent, entries, store } = hubWith();
   const wss = new WebSocketServer({ port: 0 });
   wss.on('connection', (ws, req) => { const a = authenticateRunner(req.headers.authorization, entries); if (a.ok) hub.attachRunner(ws, a.entry, '127.0.0.1'); else ws.close(); });
@@ -192,7 +192,8 @@ test("several runners, old ones with their own forecast alert too: their alerts 
     const ws = new WebSocket(`ws://127.0.0.1:${wss.address().port}`, { headers: { Authorization: `Bearer casarun1.${runner}.${k}` } });
     const welcome = new Promise((r) => ws.on('message', (b) => { if (JSON.parse(String(b)).type === 'welcome') r(); }));
     await new Promise((r) => ws.on('open', r));
-    const accounts = { mode: 'auto', forecast: forecast(`${runner}-1`), accounts: ['personal', 'stavro', 'work'].map((name) => ({ name, token: 'ok', token_state: 'ok', checked: true, fault: null, usage: { at: now, windows: { seven_day: { utilization: name === 'work' ? 0.99 : 0.2, resetsAt: Math.round((now + 90 * H) / 1000), status: 'allowed' } } } })) };
+    const allowances = { ref: 'work', accounts: [['personal', 0.95], ['stavro', 1.23], ['work', 1]].map(([name, allowance]) => ({ name, allowance, source: 'measured', measured: true, samples: 9, wu: 300, spread: [1, 2] })) };
+    const accounts = { mode: 'auto', forecast: forecast(`${runner}-1`), allowances, accounts: ['personal', 'stavro', 'work'].map((name) => ({ name, token: 'ok', token_state: 'ok', checked: true, fault: null, usage: { at: now, windows: { seven_day: { utilization: name === 'work' ? 0.99 : 0.2, resetsAt: Math.round((now + 90 * H) / 1000), status: 'allowed' } } } })) };
     ws.send(JSON.stringify({ type: 'hello', v: 1, runner, account: 'personal', machine: runner, projects: [], models: [], commands: [], live: [], features: ['team1', 'accounts1'], accounts }));
     await welcome;
   }
@@ -200,7 +201,9 @@ test("several runners, old ones with their own forecast alert too: their alerts 
   for (const a of ['personal', 'stavro', 'work']) reading(store, a, a === 'work' ? 0.99 : 0.2, now, now + 90 * H);
   await hub.capacityPush(now + 1); await hub.capacityPush(now + 2 * HOLD_MS);
   assert.equal(sent.length, 0);
-  assert.equal(hub.overview().pace.forecast_warn, false);
+  const { pace } = hub.overview();
+  assert.equal(pace.forecast_warn, false);
+  assert.deepEqual([pace.estimated, pace.accounts.map((a) => a.width)], [true, [1, 1, 1]], 'the allowances they send are ignored: nothing measured yet, so the fallback');
 });
 
 test("a machine's card has no usage forecast of its own", () => {

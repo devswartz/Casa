@@ -8,7 +8,7 @@
  *    behind (ramp up). Early in a week (expected < MIN_EXPECTED) a ratio is meaningless:
  *    pace is null, shown as "–", and the word is "on pace";
  *  - combined pace = 100 * (weighted used) / (weighted expected), weights = allowances
- *    (work 1, stavro 2, personal 2, measured ~1:2:2; else these defaults, marked "estimated").
+ *    (measured by casa, src/allowance.ts, about 1:2:2; the fallback is marked "estimated").
  *    THE headline number. Verdict from it ONLY: > 100+PACE_BAND ease, < 100-PACE_BAND ramp, else on pace;
  *  - bar width is proportional to the account's allowance (weight / max weight), the fill is
  *    the used share of that account's own allowance.
@@ -25,46 +25,17 @@
  */
 import type { AccountView } from './account-view.js';
 import type { Forecast } from './claude-forecast.js';
+import type { Allowances } from './allowance.js';
 
 export const WEEK_MS = 7 * 86_400_000;
 export const TARGET_LEAD_MS = 24 * 3_600_000;
 export const PACE_BAND = 0.08;   // pace within 100% +- 8 points counts as on pace
 /** Below this expected share (early in a week) used/expected is noise: no ratio is shown. */
 export const MIN_EXPECTED = 0.05;
-/** Fallback allowances (work-weeks), measured ~1:2:2 (1:1.89:2.01). Used only when the runner sends none; then "estimated". */
-export const ALLOWANCE_DEFAULT: Record<string, number> = { work: 1, stavro: 2, personal: 2 };
 /** A weekly reading at/above this cannot fall before its reset, so it stays valid until then. */
 export const FULL_UTIL = 0.97;
 /** An old reading from the current week window still counts for the verdict while younger than this. */
 export const OLD_OK_MS = 12 * 3_600_000;
-
-export interface Allowances { weights: Record<string, number>; estimated: boolean }
-
-/**
- * The runner's measured `accounts.allowances` (relative, work = 1), read defensively: either
- * { name: number | { value|allowance|weight, default?, samples? } } or an array of { name, ... }.
- * Any account without a measured number, or flagged default, makes the card say "estimated".
- * The first runner sending a usable one wins; none: the defaults, estimated.
- */
-export function allowancesOf(xs: unknown[]): Allowances {
-  for (const sent of xs) {
-    // The runner's shape is { ref, accounts: [{ name, allowance, source }] }.
-    const x: any = Array.isArray((sent as any)?.accounts) ? (sent as any).accounts : sent;
-    if (!x || typeof x !== 'object') continue;
-    const entries: [string, any][] = Array.isArray(x) ? x.filter((e) => e && typeof e.name === 'string').map((e) => [e.name, e]) : Object.entries(x as object);
-    const weights: Record<string, number> = {};
-    let estimated = false;
-    for (const [name, v] of entries) {
-      const n = typeof v === 'number' ? v : v && typeof v === 'object' ? [v.value, v.allowance, v.weight, v.relative].find((y) => typeof y === 'number') : undefined;
-      if (typeof n === 'number' && Number.isFinite(n) && n > 0) {
-        weights[name] = n;
-        if (v && typeof v === 'object' && (v.default === true || v.is_default === true || v.estimated === true || v.source === 'default')) estimated = true;
-      }
-    }
-    if (Object.keys(weights).length) return { weights, estimated };
-  }
-  return { weights: ALLOWANCE_DEFAULT, estimated: true };
-}
 
 export interface PaceAccount {
   name: string; ok: boolean; why: string | null; weight: number;
@@ -88,7 +59,7 @@ const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const hoursLeft = (ms: number) => { const h = Math.max(0, ms / 3_600_000); return h < 36 ? `${Math.round(h)}h` : `${Math.round(h / 24)}d`; };
 
 /** One account against its own week and target. */
-export function paceAccount(a: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>, now: number, weights: Record<string, number> = ALLOWANCE_DEFAULT): PaceAccount {
+export function paceAccount(a: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>, now: number, weights: Record<string, number>): PaceAccount {
   const w = a.limits?.seven_day;
   const weight = weights[a.name] ?? 1;
   const bad = (why: string): PaceAccount => ({ name: a.name, ok: false, why, weight, used: null, expected: null, gap: null, pace_pct: null, width: 0, resets: null, resets_in_h: null, full: false, age_ms: null, dry_by: null, word: null });
@@ -119,7 +90,7 @@ export function goingTo(routing: unknown, rows: PaceAccount[], now: number): str
   return `New sessions going to ${cap(row.name)} (resets in ${hoursLeft(row.resets - now)})`;
 }
 
-export function paceSummary(accounts: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>[], forecast: Forecast | null | undefined, now = Date.now(), al: Allowances = { weights: ALLOWANCE_DEFAULT, estimated: true }, routing: unknown = null): PaceSummary {
+export function paceSummary(accounts: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>[], forecast: Forecast | null | undefined, now: number, al: Allowances, routing: unknown = null): PaceSummary {
   const rows = accounts.map((a) => paceAccount(a, now, al.weights));
   const warn = forecast?.warn === true;
   const capacity = (skip: string[] = []) => {

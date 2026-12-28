@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { paceSummary, paceAccount, allowancesOf, WEEK_MS } from '../dist/pace-summary.js';
+import { paceSummary, paceAccount, WEEK_MS } from '../dist/pace-summary.js';
 import { paceCardHtml, paceChipHtml } from '../web/assets/pace-view.js';
 
 const NOW = Date.UTC(2026, 11, 16, 12);
@@ -11,20 +11,20 @@ const al = { weights: { work: 1, stavro: 2, personal: 2 }, estimated: false };
 
 test('per account: expected is measured to its own target (reset - 24h)', () => {
   // 3.5 days into week, reset in 3.5d: target in 2.5d of 6 -> elapsed 3.5/6
-  const a = paceAccount(acct('work', 0.55, 84), NOW);
+  const a = paceAccount(acct('work', 0.55, 84), NOW, al.weights);
   assert.ok(Math.abs(a.expected - 3.5 / 6) < 1e-9);
   assert.equal(a.word, 'on pace');
-  assert.equal(paceAccount(acct('work', 0.8, 84), NOW).word, 'ahead');
-  assert.equal(paceAccount(acct('work', 0.2, 84), NOW).word, 'behind');
+  assert.equal(paceAccount(acct('work', 0.8, 84), NOW, al.weights).word, 'ahead');
+  assert.equal(paceAccount(acct('work', 0.2, 84), NOW, al.weights).word, 'behind');
 });
 
 test('pace = used / expected; 100% is exactly on pace; early week has no ratio', () => {
-  const a = paceAccount(acct('work', 0.7, 84), NOW);
+  const a = paceAccount(acct('work', 0.7, 84), NOW, al.weights);
   assert.equal(a.pace_pct, Math.round((0.7 / (3.5 / 6)) * 100)); // 120
   assert.equal(a.word, 'ahead');
-  assert.equal(paceAccount(acct('work', 3.5 / 6, 84), NOW).pace_pct, 100);
+  assert.equal(paceAccount(acct('work', 3.5 / 6, 84), NOW, al.weights).pace_pct, 100);
   // week just started: expected ~0 -> no huge number
-  const early = paceAccount(acct('work', 0.05, 167), NOW);
+  const early = paceAccount(acct('work', 0.05, 167), NOW, al.weights);
   assert.equal(early.pace_pct, null); assert.equal(early.word, 'on pace');
   const s = paceSummary([acct('work', 0.05, 167)], null, NOW, al);
   assert.equal(s.verdict, 'ok'); assert.equal(s.pace_pct, null); assert.match(s.detail, /too early/);
@@ -81,12 +81,6 @@ test('an account the forecast could not count is named with the reason, also whe
   assert.equal(nd.verdict, 'nodata'); assert.match(nd.line, /Stavro/); assert.equal(nd.uncounted, null);
 });
 
-test("allowances: the runner's own shape is read; a default among them is an estimate", () => {
-  const sent = (source) => ({ ref: 'work', accounts: [{ name: 'work', allowance: 1, source: 'measured' }, { name: 'stavro', allowance: 1.8, source }] });
-  assert.deepEqual(allowancesOf([null, sent('measured')]), { weights: { work: 1, stavro: 1.8 }, estimated: false });
-  assert.equal(allowancesOf([sent('default')]).estimated, true);
-});
-
 test('bar widths follow allowance (work 1 : stavro 2 : personal 2)', () => {
   const s = paceSummary([acct('personal', 0.5, 84), acct('stavro', 0.5, 84), acct('work', 0.5, 84)], null, NOW, al);
   assert.deepEqual(s.accounts.map((a) => a.width), [1, 1, 0.5]);
@@ -95,22 +89,13 @@ test('bar widths follow allowance (work 1 : stavro 2 : personal 2)', () => {
 });
 
 test('stale, missing or reset-passed data is a visible no data, never a guess', () => {
-  assert.equal(paceSummary([], null, NOW).verdict, 'nodata');
+  assert.equal(paceSummary([], null, NOW, al).verdict, 'nodata');
   const s = paceSummary([acct('work', 0.5, 84), acct('stavro', 0.5, 84, { stale: true, as_of: NOW - 20 * H })], null, NOW, al);
   assert.equal(s.verdict, 'nodata');
   assert.match(s.line, /^No data: Stavro \(reading is 20h old\)/);
-  assert.equal(paceSummary([acct('work', 0.5, -1)], null, NOW).verdict, 'nodata');
-  assert.equal(paceSummary([{ name: 'work', as_of: null, stale: true, limits: null }], null, NOW).verdict, 'nodata');
-  assert.equal(paceSummary([acct('work', null, 84)], null, NOW).verdict, 'nodata');
-});
-
-test('allowancesOf: absent -> defaults estimated; measured numbers and objects; default flag', () => {
-  assert.equal(allowancesOf([null, undefined]).estimated, true);
-  assert.deepEqual(allowancesOf([{ work: 1, stavro: 2.6 }]), { weights: { work: 1, stavro: 2.6 }, estimated: false });
-  const m = allowancesOf([[{ name: 'work', value: 1, samples: 9 }, { name: 'stavro', value: 2, default: true }]]);
-  assert.equal(m.estimated, true);
-  assert.equal(m.weights.stavro, 2);
-  assert.equal(allowancesOf([{ work: { allowance: 1 }, stavro: 'junk' }]).weights.stavro, undefined);
+  assert.equal(paceSummary([acct('work', 0.5, -1)], null, NOW, al).verdict, 'nodata');
+  assert.equal(paceSummary([{ name: 'work', as_of: null, stale: true, limits: null }], null, NOW, al).verdict, 'nodata');
+  assert.equal(paceSummary([acct('work', null, 84)], null, NOW, al).verdict, 'nodata');
 });
 
 test('card and chip render; no data is shown as a fault', () => {
@@ -127,23 +112,23 @@ test('card and chip render; no data is shown as a fault', () => {
 
 test('a full weekly reading stays valid until its own reset, however old', () => {
   const p = acct('personal', 1, 30, { stale: true, as_of: NOW - 40 * H });
-  const a = paceAccount(p, NOW);
+  const a = paceAccount(p, NOW, al.weights);
   assert.ok(a.ok && a.full && a.used === 1 && a.age_ms === null);
   const s = paceSummary([acct('work', 0.55, 84), p], null, NOW, al);
   assert.notEqual(s.verdict, 'nodata');
   const html = paceCardHtml({ pace: s }, NOW);
   assert.match(html, /Personal <small>100%<\/small>[\s\S]*30h/); assert.match(html, /--p:100%/);
   // after its reset the old reading is no longer valid
-  assert.equal(paceAccount(acct('personal', 1, -1, { stale: true, as_of: NOW - 40 * H }), NOW).ok, false);
+  assert.equal(paceAccount(acct('personal', 1, -1, { stale: true, as_of: NOW - 40 * H }), NOW, al.weights).ok, false);
 });
 
 test('an old reading from the current window is used under 12h, labelled; older is no data', () => {
-  const a = paceAccount(acct('work', 0.55, 84, { stale: true, as_of: NOW - 5 * H }), NOW);
+  const a = paceAccount(acct('work', 0.55, 84, { stale: true, as_of: NOW - 5 * H }), NOW, al.weights);
   assert.ok(a.ok); assert.equal(a.age_ms, 5 * H);
   assert.match(paceCardHtml({ pace: paceSummary([acct('work', 0.55, 84, { stale: true, as_of: NOW - 5 * H })], null, NOW, al) }, NOW), /\(5h old\)/);
-  assert.equal(paceAccount(acct('work', 0.55, 84, { stale: true, as_of: NOW - 13 * H }), NOW).ok, false);
+  assert.equal(paceAccount(acct('work', 0.55, 84, { stale: true, as_of: NOW - 13 * H }), NOW, al.weights).ok, false);
   // a fresh reading shows no age
-  assert.equal(paceAccount(acct('work', 0.55, 84), NOW).age_ms, null);
+  assert.equal(paceAccount(acct('work', 0.55, 84), NOW, al.weights).age_ms, null);
 });
 
 test('the pace card shows the same weekly % as the account cards: a 98% reading is "98%", not "100%"', () => {

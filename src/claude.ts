@@ -51,8 +51,9 @@ import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
 import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
 import { capacityForecast, HOLD_MS, PUSH_GAP_MS, RATE_MS, type Forecast } from './claude-forecast.js';
-import { paceSummary, allowancesOf } from './pace-summary.js';
-import { accountsView, routingOf, ACCOUNT_STALE_MS, type Routing } from './account-view.js';
+import { paceSummary } from './pace-summary.js';
+import { measureAllowances, allowanceOverride, MEASURE_MS, type Allowances } from './allowance.js';
+import { accountsView, routingOf, ACCOUNT_STALE_MS, type AccountView, type Routing } from './account-view.js';
 import { needsView } from './claude-needs.js';
 import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
 
@@ -61,6 +62,8 @@ import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
 /** `accounts`: every account this runner may run a session on, in any order (no default). */
 export interface RunnerEntry { id: string; accounts: string[]; hash: string }
 
+/** How often the weekly allowances are measured again: they move over days, and it reads two weeks of use. */
+const ALLOWANCE_EVERY_MS = 3_600_000;
 const ACCOUNT = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 const RUNNER_ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
@@ -807,8 +810,6 @@ export interface AccountsSummary {
   mode: string;
   /** The router's view: where a new session would go, pace per account. Absent from an older runner. */
   routing?: Routing | null;
-  /** The runner's measured weekly allowances (read by allowancesOf, src/pace-summary.ts); absent from an older runner. */
-  allowances?: unknown;
   accounts: { name: string; token: string; token_state: TokenState; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null; limit?: { window: string; until: number } | null }[];
 }
 
@@ -1319,6 +1320,8 @@ export class ClaudeHub {
   /** capacity()'s last answer (kept a minute), and since when it has warned without a break. */
   private capacityAt: { at: number; f: Forecast } | null = null;
   private shortSince: number | null = null;
+  /** allowances()'s last answer, and the accounts it was for. */
+  private allowanceAt: { at: number; key: string; al: Allowances } | null = null;
 
   constructor(
     readonly store: ClaudeStore,
@@ -1722,7 +1725,6 @@ export class ClaudeHub {
       summary: {
         mode: a.mode === 'auto' || names.includes(a.mode) ? String(a.mode) : 'auto',
         routing: routingOf(a.routing, names),
-        allowances: a.allowances && typeof a.allowances === 'object' ? a.allowances : null,
         accounts: a.accounts.map((x: any) => ({
           name: String(x.name), token: String(x.token ?? '').slice(0, 200), token_state: tokenStateOf(x) ?? 'bad', usage: u(x.usage), checked: !!x.checked,
           fault: x.fault ? { code: String(x.fault.code).slice(0, 40), detail: String(x.fault.detail).slice(0, 300), at: Number(x.fault.at) || 0 } : null,
@@ -2697,8 +2699,6 @@ export class ClaudeHub {
         worker_account: h?.accounts?.mode ?? 'auto',
         // The router's demand level and pace words, only while it is online (an offline runner's would be stale).
         routing: c?.hello ? (h?.accounts?.routing ?? null) : null,
-        // The runner's measured allowances (work = 1), read by src/pace-summary.ts; absent from an older runner.
-        allowances: c?.hello ? (h?.accounts?.allowances ?? null) : null,
         accounts: en.accounts.map((name) => {
           const s = h?.accounts?.accounts.find((x) => x.name === name);
           return { name, token: s?.token ?? null, token_state: tokenStateOf(s), checked: s?.checked ?? null, fault: s?.fault ?? null, limit: s?.limit ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
@@ -2723,7 +2723,7 @@ export class ClaudeHub {
         accounts: r.accounts.map((a) => ({ ...a, limits: limitsOf(a.name) })),
       })),
       accounts,
-      pace: paceSummary(accounts, this.capacity(now), now, allowancesOf(runners.map((r) => r.allowances)), runners.map((r) => r.routing).find((x) => x?.next) ?? null),
+      pace: paceSummary(accounts, this.capacity(now), now, this.allowances(accounts, now), runners.map((r) => r.routing).find((x) => x?.next) ?? null),
       needs: needsView(this.store.db, now),
       account_stale_ms: ACCOUNT_STALE_MS,
       ...(() => { const l = this.store.listTrunc(); return { sessions: l.rows, sessions_truncated: l.truncated }; })(),
@@ -2798,12 +2798,25 @@ export class ClaudeHub {
     return false;
   }
 
+  /** Every account's weekly allowance (src/allowance.ts), measured from the database every ALLOWANCE_EVERY_MS. */
+  allowances(accounts: AccountView[], now = Date.now()): Allowances {
+    const list = accounts.map((a) => ({ name: a.name, windowless: a.limits.five_hour.absent === true }));
+    const key = JSON.stringify(list);
+    const had = this.allowanceAt;
+    if (had && had.key === key && now >= had.at && now - had.at < ALLOWANCE_EVERY_MS) return had.al;
+    const since = now - MEASURE_MS;
+    const al = measureAllowances(list, (n) => this.store.rateLimitSnaps(n, since), (n) => this.useStore.spentByMinute(n, since),
+      this.useStore.weights(), allowanceOverride(process.env.CASA_CLAUDE_ALLOWANCE, this.deps.log));
+    this.allowanceAt = { at: now, key, al };
+    return al;
+  }
+
   /** All accounts' room together (src/claude-forecast.ts): the pace card's warning and the one usage push. */
   capacity(now = Date.now()): Forecast {
     if (this.capacityAt && now - this.capacityAt.at < 60_000 && now >= this.capacityAt.at) return this.capacityAt.f;
     const runners = this.runnerList();
     const accounts = accountsView(runners, (name) => this.store.rateLimitSnaps(name, now - 8 * 86_400_000), now, this.useStore.settings());
-    const f = capacityForecast(accounts, (name) => this.store.rateLimitSnaps(name, now - RATE_MS), allowancesOf(runners.map((r) => r.allowances)).weights, now);
+    const f = capacityForecast(accounts, (name) => this.store.rateLimitSnaps(name, now - RATE_MS), this.allowances(accounts, now).weights, now);
     this.capacityAt = { at: now, f };
     return f;
   }

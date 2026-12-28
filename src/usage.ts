@@ -546,6 +546,14 @@ export class UsageStore {
     return (this.db.prepare('SELECT * FROM claude_usage_scans').all() as any[]).map((r) => ({ ...r, errors: JSON.parse(r.errors || '[]') }));
   }
 
+  /** One account's tokens by minute and model, from every machine, oldest first (src/allowance.ts). */
+  spentByMinute(account: string, since: number): { ts: number; model: string; input: number; output: number; cache_read: number; cache_write: number; cw_1h: number; cw_5m: number }[] {
+    // As weighted() counts one response: no breakdown at all is written at the 1-hour rate.
+    return this.db.prepare(`SELECT ts / 60000 * 60000 AS ts, model, SUM(input) AS input, SUM(output) AS output, SUM(cache_read) AS cache_read,
+        SUM(cache_write) AS cache_write, SUM(COALESCE(cw_1h, 0)) AS cw_1h, SUM(COALESCE(cw_5m, 0)) AS cw_5m
+      FROM claude_usage WHERE account = ? AND ts >= ? GROUP BY ts / 60000, model ORDER BY 1`).all(account, since) as any[];
+  }
+
   rowsSince(since: number, sessionId?: string): Resp[] {
     const q = sessionId
       ? this.db.prepare('SELECT * FROM claude_usage WHERE session_id = ? ORDER BY ts').all(sessionId)
