@@ -34,22 +34,16 @@ none, or only `-damgr`, and gzipping it. Convention going forward: put pre-chang
 
 ## 3. Backups and retention
 
-`/etc/cron.d/casa-backup`: `25 4 * * *` runs **`/usr/local/bin/casa_backup.sh`**, which logs to
-`/var/log/casa_backup.log`. Rotation is `KEEP=14` per family (`casa-*.db.gz`, `casa-config-*.tgz`, and
-`maint-*.db.gz`), by mtime via `ls -1t | tail -n +15 | xargs rm`. So it is bounded: 14 daily files each.
-Currently 12 `casa-*.db.gz` (the 11-29 triple came from manual runs) and 8 config tgz. No failures in the log.
+As of 2026-12-28 (current setup in 7): `/etc/cron.d/casa-backup`, `25 4 * * *`, runs
+**`/usr/local/bin/casa_backup.sh`** on CT117, logging to `/var/log/casa_backup.log`. It writes to
+`/opt/casa/backups` and rotates by mtime: `casa-*.db.gz` keeps `KEEP_DB=7`; `casa-config-*.tgz` and `maint-*.db.gz`
+keep 14 each. The DB copies are then pulled off CT117 by a host job (section 7), which trims CT117 to the newest 2.
 
-Superseded (see 7): `casa-*.db.gz` has kept 7 daily copies since commit 4326d25 (2026-12-22), and `maint.db` is backed up.
+Findings (as of 12-04; the script finding was resolved on 12-28):
 
-Findings (as of 12-04):
-
-1. **The installed script is stale.** `/usr/local/bin/casa_backup.sh` (2.3 KB, installed 11-29 04:17) differs from
-   `scripts/casa_backup.sh` in the repo: the installed copy lacks the whole `maint.db` backup block. `deploy.sh`
-   does not reinstall it (no mention of the backup). So **maint.db has never been backed up** (0 `maint-*` files),
-   although the repo says it is. Fix (Devon's / manager's step, on the box):
-   `install -m 755 /opt/casa/scripts/casa_backup.sh /usr/local/bin/casa_backup.sh`, or make the cron line run
-   `/opt/casa/scripts/casa_backup.sh` directly so the repo copy is the source of truth (preferred: no second copy
-   to drift). maint.db is 4 KB, so cost is nil.
+1. **Resolved (12-28): the installed script matches the repo.** On 12-04 `/usr/local/bin/casa_backup.sh` lacked the
+   `maint.db` backup block, so no `maint-*` file had ever been written. `deploy.sh` still does not reinstall it:
+   after any change to `scripts/casa_backup.sh`, install it on the box by hand.
 2. **Size growth, not count growth, is the risk.** Daily gz sizes: 12-01 0.14 MB, 12-02 16 MB, 12-03 30 MB,
    12-04 **45 MB**, tracking `claude_events`. 14 files at today's 45 MB is ~640 MB; if the DB keeps growing ~+15
    MB gz/day the worst case at day 14 is ~250 MB per file, ~2 GB in total. With the 11 GB now free that is
@@ -68,7 +62,7 @@ Findings (as of 12-04):
 (In the current script the check runs on the `.gz`, which sqlite cannot read as a database, so it never checks
 anything; the move above must go before the `gzip` line.)
 
-Rotation itself needs no change. Optional: `KEEP=7` for `casa-*.db.gz` halves the footprint; keep 14 for config.
+Rotation is done as in 3 (`KEEP_DB=7` for `casa-*.db.gz` since 12-28).
 
 ## 4. claude_events and claude_usage (read-only)
 
@@ -170,10 +164,22 @@ Applied in `deploy.sh`, without the age filter.
 | 5 | Done: `scripts/deploy.sh` runs `docker builder prune -f` (no age filter) after a healthy deploy and warns below 6 GB free | worker | none |
 | 6 | Integrity-check fix in the backup script | manager | low |
 
-## 7. 2026-12-28: disk 44 G, 7 daily database backups (Devon approved)
+## 7. Backups as of 2026-12-28 (disk 44 G)
 
 - Rootfs grown online from 24 G to 44 G (`pct resize 117 rootfs +20G`), no restart.
-- `casa-*.db.gz` now keeps 7 (`KEEP_DB=7`); config and maint families stay at 14. Cron still runs
-  `/usr/local/bin/casa_backup.sh`, which `deploy.sh` does not reinstall: after changing the repo script, install it
-  there by hand. This supersedes the "stale script" finding in section 3 (the two copies matched on 12-28).
-- Commit 4326d25 (12-22) had already set all three families to 7; config and maint are back to 14.
+- **CT117** (`casa_backup.sh`, daily 04:25): writes `casa-*.db.gz`, `casa-config-*.tgz`, `maint-*.db.gz` to
+  `/opt/casa/backups`. Keeps 7 `casa-*.db.gz`; config and maint keep 14. `casa-config-*.tgz` and `maint-*.db.gz`
+  stay on CT117.
+- **Host** (192.168.12.50, Proxmox job, daily 01:40 host time, root-only): pulls the `casa-*.db.gz` copies to
+  `/mnt/disks/5tb/casa-db-backups` and keeps 7 there. A CT117 copy is deleted only after `gzip -t` and a sha256
+  match on the DAS. CT117 keeps the newest 2.
+- **Failure:** if a pull fails, or the newest backup is over 36 h old, the host deletes nothing more and pushes
+  `casa-db-pull.failed`. CT117 then fills back up to 7. A real push has not been tested end to end.
+- **Restore an older copy:** from the host, `pct push 117 <file> /root/<file> --perms 0600`. Not yet exercised;
+  see `docs/backups.md` section 6 in the homelab repo.
+- **Kitchen rollback DB** (before the Kitchen undo, 12-22): `/mnt/disks/5tb/casa-db-rollback/casa-db-before-kitchen-undo-20261222T010834Z.db`
+  on the host, sha256 `5a4b1389becc858531609916cc47fd0fdf893b410768885f59a9a666d4f574b7`. Open read-only only:
+  `mode=ro&immutable=1`. Keep until Devon confirms the Kitchen changes.
+- Both folders (`casa-db-backups`, `casa-db-rollback`) are on one DAS disk and are **not** in the off-site restic
+  backup.
+- Commit 4326d25 (12-22) had set all three families to 7; config and maint are back to 14.
