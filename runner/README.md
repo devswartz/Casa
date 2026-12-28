@@ -1556,7 +1556,9 @@ stopped, or is merged (after the existing cleanup):
   one of `target`, `node_modules`, `dist`, `build`, `.next`, `.nuxt`,
   `.svelte-kit`, `__pycache__`, `.venv`, `venv`, `.gradle`, `.turbo`,
   `.cache`, plus `bin` and `obj` only beside a `*.csproj`/`*.fsproj`/
-  `*.vbproj`; each removed with `git clean -fdX -- <that path>` (ignored files
+  `*.vbproj`, and `.deps` only beside `src/deps.mjs` (a runner's dependency
+  store; its `node_modules` link is left dangling, `node src/deps.mjs ensure`
+  rebuilds it); each removed with `git clean -fdX -- <that path>` (ignored files
   only, literal pathspecs). Source, non-ignored files and other ignored files
   (`.env`, logs) are never touched, nor is the main checkout.
 - The result is in the manager's `[team]` message: `reported done: ...
@@ -1632,7 +1634,7 @@ the last 10 min. So a finished worker whose branch is merged (or pushed) and
 whose tree is clean is reaped about half an hour after it finished, not only
 on `merge_worker`. A finished worker that is **dirty or unmerged is never
 removed**: its worktree, source, uncommitted files, commits and branch stay;
-only its build outputs (node_modules, target/, dist/ …) go, once it has been
+only its build outputs (node_modules, target/, dist/, the runner's .deps/ …) go, once it has been
 idle 6 h (or at once when the disk is low). An **orphan** (no team node) is
 removed only when clean AND pushed/merged; a dirty or unmerged orphan is left
 alone entirely (not even build-cleaned unless the disk is low) and listed in

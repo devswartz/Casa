@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -655,4 +655,36 @@ test('build outputs: a tracked dist/ is asked about once; a new ignored folder i
   assert.equal((await j.run()).cleaned, 1);
   assert.equal(existsSync(join(f.w.path, 'web/node_modules')), false);
   assert.ok(existsSync(join(f.w.path, 'dist/app.js')));
+});
+
+test("the runner's .deps store is a build output in a kept worktree; a .deps elsewhere or not ignored is not; dry run deletes nothing", async () => {
+  const f = await fixture('deps0001');
+  const { w, wt, repo } = f;
+  put(w.path, '.gitignore', 'target/\nnode_modules/\n/node_modules\nbin/\nobj/\n.env\n*.log\n');
+  // A runner (ignores its store), another project that ignores a .deps, and a runner that does not ignore it.
+  put(w.path, 'runner/.gitignore', '/.deps/\n/node_modules\n');
+  put(w.path, 'runner/src/deps.mjs', '// store owner\n');
+  put(w.path, 'other/.gitignore', '.deps/\n');
+  put(w.path, 'other/src/main.c', 'int main;\n');
+  put(w.path, 'loose/src/deps.mjs', '// store owner\n');
+  git(w.path, 'add', '.gitignore', 'runner', 'other', 'loose');
+  git(w.path, 'commit', '-q', '-m', 'deps');
+  put(w.path, 'runner/.deps/abc-1/node_modules/ws/index.js', 'D'.repeat(30_000));
+  put(w.path, 'other/.deps/keep.txt', 'mine');
+  put(w.path, 'loose/.deps/keep.txt', 'unsaved');
+  symlinkSync(join('.deps', 'abc-1', 'node_modules'), join(w.path, 'runner/node_modules'), 'junction');
+
+  const list = await buildOutputs(wt, w.path);
+  assert.ok(list.includes('runner/.deps/'), list.join());
+  assert.deepEqual(list.filter((p) => /^(other|loose)\//.test(p)), []);
+
+  const d = await releaseWorktree(wt, { dir: w.path, branch: w.branch, targets: ['main'], top: repo, dry: true });
+  assert.ok(d.paths.includes('runner/.deps/'));
+  assert.ok(existsSync(join(w.path, 'runner/.deps/abc-1/node_modules/ws/index.js')));
+
+  const r = await releaseWorktree(wt, { dir: w.path, branch: w.branch, targets: ['main'], top: repo });
+  assert.equal(r.action, 'cleaned', r.text);
+  assert.equal(existsSync(join(w.path, 'runner/.deps')), false);
+  assert.equal(readFileSync(join(w.path, 'other/.deps/keep.txt'), 'utf8'), 'mine');
+  assert.equal(readFileSync(join(w.path, 'loose/.deps/keep.txt'), 'utf8'), 'unsaved');
 });

@@ -14,8 +14,10 @@
  *             Otherwise the worktree is KEPT and only BUILD OUTPUTS git
  *             ignores are deleted: `git clean -fdX` restricted to known
  *             build-output directory names (BUILD_DIRS; bin/ and obj/ only
- *             beside a .NET project file). Source and non-ignored files are
- *             never touched, and the main checkout never is.
+ *             beside a .NET project file; .deps/ only when it is a runner's
+ *             dependency store, i.e. beside src/deps.mjs). Source and
+ *             non-ignored files are never touched, and the main checkout never
+ *             is.
  *   Janitor   at runner start and hourly: every worktree under the runner's
  *             worktree root that belongs to a finished worker (or to no known
  *             session) gets `release`. Skipped: anything a live session uses,
@@ -49,6 +51,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { STORE } from './deps.mjs';
 import { branchCommit, gitDirOf, linkedWorktree, worktreeLock, worktreesFromFiles } from './repofiles.mjs';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 
@@ -58,6 +61,12 @@ export const BUILD_DIRS = Object.freeze(['target', 'node_modules', 'dist', 'buil
 /** Build output only beside a .NET project file (a bin/ elsewhere may be scripts). */
 export const DOTNET_DIRS = Object.freeze(['bin', 'obj']);
 const DOTNET_PROJ = /\.(cs|fs|vb)proj$/i;
+/**
+ * The runner's dependency store (src/deps.mjs): build output only beside that
+ * file, a .deps elsewhere is someone else's. The node_modules link into it is
+ * left dangling; `deps.mjs ensure` rebuilds and repoints it.
+ */
+const isDepsStore = (parent, name) => name === STORE && existsSync(join(parent, 'src', 'deps.mjs'));
 /** A worktree touched more recently than this is left alone unless the disk is low. */
 export const RECENT_MS = 24 * 3_600_000; // the old janitor's window; kept for importers
 /**
@@ -304,7 +313,7 @@ async function buildCandidates(dir) {
     for (const e of entries) {
       if (!e.isDirectory() || e.name === '.git') continue;
       const p = rel ? `${rel}/${e.name}` : e.name;
-      if (BUILD_DIRS.includes(e.name) || (dotnet && DOTNET_DIRS.includes(e.name.toLowerCase()))) out.push(p); else queue.push(p);
+      if (BUILD_DIRS.includes(e.name) || isDepsStore(join(dir, rel), e.name) || (dotnet && DOTNET_DIRS.includes(e.name.toLowerCase()))) out.push(p); else queue.push(p);
     }
   }
   return out.sort();
@@ -340,7 +349,7 @@ export async function buildOutputs(wt, dir, { memo = null } = {}) {
     const parts = rel.slice(0, -1).split('/');
     const name = parts.at(-1);
     if (parts.some((p) => p === '..' || p === '.git') || isAbsolute(rel)) continue;
-    if (BUILD_DIRS.includes(name)) { out.push(rel); continue; }
+    if (BUILD_DIRS.includes(name) || isDepsStore(join(dir, ...parts.slice(0, -1)), name)) { out.push(rel); continue; }
     if (DOTNET_DIRS.includes(name.toLowerCase())) {
       try { if (readdirSync(join(dir, ...parts.slice(0, -1))).some((f) => DOTNET_PROJ.test(f))) out.push(rel); } catch { /* parent unreadable */ }
     }
