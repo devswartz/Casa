@@ -7,7 +7,8 @@ set -euo pipefail
 
 SRC=/opt/casa/data/casa.db
 DEST=/opt/casa/backups
-KEEP=7
+KEEP=14      # config and maint families
+KEEP_DB=7    # casa-*.db.gz: each is hundreds of MB
 
 if [ ! -f "$SRC" ]; then
   echo "casa_backup: $SRC does not exist yet — nothing to back up"
@@ -23,7 +24,7 @@ sqlite3 "file:$SRC?mode=ro" ".backup '$OUT'"
 gzip -f "$OUT"
 
 sqlite3 "file:$OUT.gz" "PRAGMA integrity_check;" >/dev/null 2>&1 || true
-ls -1t "$DEST"/casa-*.db.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
+ls -1t "$DEST"/casa-*.db.gz 2>/dev/null | tail -n +$((KEEP_DB + 1)) | xargs -r rm -f
 echo "casa_backup: wrote $OUT.gz"
 
 # The maintenance layer's own event log (src/maint-store.ts): a separate file

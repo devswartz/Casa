@@ -143,3 +143,11 @@ Applied in `deploy.sh`, without the age filter.
 | 4 | Event retention (A), 60 days | manager, ~3 h | medium: deletes history shown in the chat view |
 | 5 | Done: `scripts/deploy.sh` runs `docker builder prune -f` (no age filter) after a healthy deploy and warns below 6 GB free | worker | none |
 | 6 | Integrity-check fix in the backup script | manager | low |
+
+## 7. 2026-12-28: disk 44 G, 7 daily database backups (Devon approved)
+
+- Rootfs grown online from 24 G to 44 G (`pct resize 117 rootfs +20G`), no restart.
+- `casa-*.db.gz` now keeps 7 (`KEEP_DB=7`); config and maint families stay at 14. Cron still runs
+  `/usr/local/bin/casa_backup.sh`, which `deploy.sh` does not reinstall: after changing the repo script, install it
+  there by hand. This supersedes the "stale script" finding in section 3 (the two copies matched on 12-28).
+- Commit 4326d25 (12-22) had already set all three families to 7; config and maint are back to 14.
