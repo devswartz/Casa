@@ -3226,24 +3226,43 @@ export class ClaudeHub {
     // A message to a worker on a machine that went to sleep wakes it (the worker resumes there); a stop does not.
     if (op === 'message') await this.ensureRunnerUp(w.runner, `${mgr.project} manager (message_worker)`);
     else if (!this.online(w.runner)) throw new Error(`${w.runner} is offline: the worker is not running there now; stop it when it is back (or it stays stopped by the sleep)`);
-    return this.request(w.runner, 'remote_worker_op', { manager: mgr.id, worker: w.id, op, args: f.args && typeof f.args === 'object' ? f.args : {} }, 60_000);
+    const args = f.args && typeof f.args === 'object' ? f.args : {};
+    // The worker's runner knows it by the manager that STARTED it. After a hand off that is an
+    // earlier session of this manager, so its refusal (made before it does anything) is asked again as that one.
+    const seen = new Set<string>();
+    for (let as = mgr.id; ;) {
+      seen.add(as);
+      try {
+        return await this.request(w.runner, 'remote_worker_op', { manager: as, worker: w.id, op, args }, 60_000);
+      } catch (e) {
+        const before = this.store.db.prepare('SELECT id FROM claude_sessions WHERE rotated_to = ?').get(as) as { id: string } | undefined;
+        if (!/^no such worker of that manager/.test((e as Error).message) || !before || seen.has(before.id)) throw e;
+        as = before.id;
+      }
+    }
   }
 
-  /** remote_team from a worker's runner: to the manager's runner now, or at its next hello. */
+  /**
+   * remote_team from a worker's runner: to the manager's runner now, or at its
+   * next hello. It goes to the worker's manager NOW (casa's row), not to the
+   * frame's to_sid: that is the manager that started the worker, which may
+   * have handed off since (2026-12-29: 05dfba30's report was dropped so).
+   */
   private remoteTeam(conn: RunnerConn, f: any): void {
-    const to = this.store.get(String(f.to_sid ?? ''));
-    if (!to || to.role !== 'manager') { this.deps.log(`claude: remote_team from ${conn.entry.id} for an unknown manager`); return; }
-    const items = (Array.isArray(f.items) ? f.items : []).filter((i: any) => {
+    const byManager = new Map<string, any[]>();
+    for (const i of Array.isArray(f.items) ? f.items : []) {
       const w = this.store.get(String(i?.sid ?? ''));
-      return w && w.runner === conn.entry.id && w.parent_id === to.id;
-    });
-    if (!items.length) return;
-    const frame = { type: 'remote_team', to_sid: to.id, items };
-    const c = this.runners.get(to.runner);
-    if (c?.hello && c.ws.readyState === 1) { c.ws.send(JSON.stringify(frame)); return; }
-    const held = this.remoteTeamHeld.get(to.runner) ?? [];
-    held.push(frame);
-    this.remoteTeamHeld.set(to.runner, held.slice(-200));
+      const to = w && w.runner === conn.entry.id && w.parent_id ? this.store.get(w.parent_id) : undefined;
+      if (!to || to.role !== 'manager') { this.deps.log(`claude: remote_team item from ${conn.entry.id} for ${String(i?.sid ?? '').slice(0, 8)} dropped: not a worker there with a manager`); continue; }
+      byManager.set(to.id, [...(byManager.get(to.id) ?? []), i]);
+    }
+    for (const [id, items] of byManager) {
+      const runner = this.store.get(id)!.runner;
+      const frame = { type: 'remote_team', to_sid: id, items };
+      const c = this.runners.get(runner);
+      if (c?.hello && c.ws.readyState === 1) { c.ws.send(JSON.stringify(frame)); continue; }
+      this.remoteTeamHeld.set(runner, [...(this.remoteTeamHeld.get(runner) ?? []), frame].slice(-200));
+    }
   }
 
   private flushRemoteTeam(runnerId: string): void {

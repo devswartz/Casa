@@ -1524,6 +1524,9 @@ old behaviour: the worker runs on the manager's own runner.)
     frames. casa holds them in memory while the manager's runner is offline
     and delivers them at its next hello; a casa restart in that window loses
     them, but the worker's state is still on its own runner.
+  - After a hand off the worker's runner still knows the worker by the manager
+    that started it. casa translates: news goes to the worker's manager now,
+    and a message or stop is passed on as the session that started it.
   - Mirrors and proxies are never marked lost and never resumed.
 - **Merging:** the branch lives in the other machine's clone, so the worker's
   brief tells it to push its branch (`git push -u origin HEAD`, never main or

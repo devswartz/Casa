@@ -228,6 +228,40 @@ test('remote_worker_op: only the worker\'s own manager; stop on a sleeping machi
   assert.equal(hp2.reqs('remote_worker_op').length, 1);
 });
 
+test('after hand offs of the manager: news reaches the new session, and its message/stop reach the worker', async () => {
+  const h = await setup();
+  const ct = await runner(h.url, 'ct105');
+  // Like the real runner: it knows the worker by the manager that started it, and refuses any other.
+  const hp = await runner(h.url, 'homepc', { onReq: async (f, r) => {
+    if (f.op !== 'remote_worker_op') return starter()(f, r);
+    if (f.args.manager !== h.MGR) return new Error('no such worker of that manager on this runner');
+    return f.args.args.text === 'fail' ? new Error('it is merged; start a new worker instead') : { done: f.args.op };
+  } });
+  const { sid } = (await result(ct, ask(ct, h.MGR))).data;
+  let mgr = h.MGR;
+  for (let i = 0; i < 2; i++) { // what src/handoff.ts startManager records
+    const next = randomUUID();
+    h.store.create({ ...h.store.get(mgr), id: next, root_id: next, rotated_to: null });
+    h.store.db.prepare('UPDATE claude_sessions SET parent_id = ? WHERE parent_id = ?').run(next, mgr);
+    h.store.db.prepare('UPDATE claude_sessions SET rotated_to = ? WHERE id = ?').run(next, mgr);
+    mgr = next;
+  }
+  const nf = hp.send({ type: 'remote_team', to_runner: 'ct105', to_sid: h.MGR, items: [{ kind: 'report', sid, text: 'done', state: 'done' }] });
+  await until(() => hp.acked(nf));
+  await until(() => ct.frames('remote_team').length === 1);
+  assert.equal(ct.frames('remote_team')[0].to_sid, mgr);
+  assert.equal(ct.frames('remote_team')[0].items[0].state, 'done');
+  const op = async (from, o, args = {}) => result(ct, ct.send({ type: 'remote_worker_op', sid: from, worker: sid, op: o, args }));
+  assert.deepEqual((await op(mgr, 'message', { text: 'hi' })).data, { done: 'message' });
+  assert.deepEqual((await op(mgr, 'stop')).data, { done: 'stop' });
+  // any other refusal is passed on, not asked again; the old manager has no say any more
+  const n = hp.reqs('remote_worker_op').length;
+  assert.match((await op(mgr, 'message', { text: 'fail' })).error, /it is merged/);
+  assert.equal(hp.reqs('remote_worker_op').length, n + 3);
+  assert.match((await op(h.MGR, 'stop')).error, /not a worker of this manager/);
+  assert.equal(hp.reqs('remote_worker_op').length, n + 3);
+});
+
 const ONCE = [...FEAT, 'rwonce1'];
 
 test('a remote start is waited for longer than the runner\'s worktree add limit', async () => {
