@@ -20,11 +20,12 @@
  *     is left alone (this box's rule, feedback_concurrent_sessions.md).
  */
 import { spawn } from 'node:child_process';
-import { mkdir, readdir, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, rename, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
 import { ancestorsIn, reapWorker } from './procguard.mjs';
-import { worktreesFromFiles } from './repofiles.mjs';
+import { linkedWorktree, worktreesFromFiles } from './repofiles.mjs';
 
 /** A large checkout (LFS, many files) takes minutes: two minutes killed worker starts at 5%. */
 export const DEFAULT_GIT_TIMEOUT_MS = 600_000;
@@ -158,6 +159,25 @@ export function samePath(a, b, platform = process.platform) {
     return s;
   };
   return norm(a) === norm(b);
+}
+
+/**
+ * `<worktree>.leftover-<commit>`: a worktree being removed, or what is left of
+ * one. The commit is the one it was at, so its files can be compared later.
+ */
+const LEFTOVER = /^(.+)\.leftover-([0-9a-f]{7,40}|unknown)(?:-\d+)?$/;
+
+/** { path, commit } of the worktree a left-over folder comes from (commit null when unknown), or null for any other folder. */
+export function leftoverOf(dir) {
+  const m = LEFTOVER.exec(String(dir));
+  return m && { path: m[1], commit: m[2] === 'unknown' ? null : m[2] };
+}
+
+function leftoverPath(path, commit) {
+  const p = `${path}.leftover-${commit ? commit.slice(0, 12) : 'unknown'}`;
+  let free = p;
+  for (let i = 2; existsSync(free); i++) free = `${p}-${i}`;
+  return free;
 }
 
 export class Worktrees {
@@ -373,6 +393,9 @@ export class Worktrees {
   async restore({ top, path, branch, fallback = [] }) {
     await this.g(top, 'worktree', 'prune');
     await mkdir(dirname(path), { recursive: true });
+    // A removal cut short (removeTree) can still hold the branch in its left-over folder: let go of it, no file changes.
+    const half = (await this.list(top)).find((w) => w.branch === branch && samePath(leftoverOf(w.path)?.path, path));
+    if (half) await this.g(half.path, 'checkout', '--quiet', '--detach');
     const has = async (ref) => (await this.g(top, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`)).code === 0;
     const why = [];
     if (await has(`refs/heads/${branch}`)) {
@@ -467,22 +490,29 @@ export class Worktrees {
    *   discard=false: a worktree with uncommitted work is KEPT; a branch with
    *                  commits `keepIfAhead` lacks is KEPT.
    *   discard=true:  the manager chose to throw the work away.
-   * Returns { removed, kept: [...reasons], branchDeleted }.
+   * Returns { removed, kept: [...reasons], branchDeleted, left? }. `left`: the
+   * folder holding what could not be deleted of a removed worktree.
    */
   async cleanup({ top, path, branch, keepIfAhead, discard = false }) {
     const kept = [];
     let removed = false;
     let branchDeleted = false;
+    let left = null;
     const listed = await this.list(top);
     const wt = listed.find((w) => samePath(w.path, path));
     if (wt) {
       const dirty = discard ? [] : await this.dirtyAll(path);
       if (dirty.length) kept.push(`worktree ${path} kept: ${dirty.length} uncommitted file(s)`);
       else {
-        const r = await this.g(top, 'worktree', 'remove', ...(discard ? ['--force'] : []), path);
-        if (r.code === 0) removed = true; else kept.push(`worktree ${path} not removed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+        const r = await this.removeTree(top, path, { discard });
+        ({ removed, left } = r);
+        if (r.why) kept.push(r.why);
       }
-    } else removed = true;
+    } else {
+      removed = true;
+      const broken = linkedWorktree(path)?.broken;
+      if (broken) { left = path; kept.push(`${path} is still there but is no git worktree: ${broken}`); }
+    }
     if (branch) {
       // Fresh list: is the branch still checked out anywhere (another worktree, the main checkout)?
       const elsewhere = (await this.list(top)).find((w) => w.branch === branch);
@@ -502,7 +532,86 @@ export class Worktrees {
         }
       }
     }
-    return { removed, kept, branchDeleted };
+    return { removed, kept, branchDeleted, ...(left ? { left } : {}) };
+  }
+
+  /**
+   * `git worktree remove` in two steps. Once git starts deleting it drops the
+   * registration even when a file cannot be deleted (in use, a path too long
+   * for Windows), leaving a folder that is no worktree in the worktree's
+   * place. So it is renamed first: with a file in use Windows refuses that
+   * with nothing deleted, and after it whatever cannot be deleted is out of
+   * the way of a resume. Git refuses both steps for a locked worktree.
+   * Returns { removed, left, why }.
+   */
+  async removeTree(top, path, { discard = false } = {}) {
+    const wt = (...a) => this.g(top, '-c', 'core.longpaths=true', 'worktree', ...a);
+    const said = (r) => (r.stderr || r.stdout).trim().slice(0, 200);
+    let at = path;
+    if (!leftoverOf(path)) {
+      const tip = linkedWorktree(path)?.tip ?? ((await this.g(path, 'rev-parse', '--verify', '--quiet', 'HEAD')).stdout.trim() || null);
+      const aside = leftoverPath(path, tip);
+      const m = await wt('move', path, aside);
+      if (m.code === 0) at = aside;
+      else if (!discard) return { removed: false, left: null, why: `worktree ${path} not removed: ${said(m)}` };
+    }
+    const r = await wt('remove', ...(discard ? ['--force'] : []), at);
+    if (!existsSync(at)) return { removed: true, left: null, why: null };
+    if ((await this.list(top)).some((w) => samePath(w.path, at))) {
+      // Refused before anything was deleted (it changed since we looked).
+      const back = at === path ? null : await wt('move', at, path);
+      return { removed: false, left: null, why: `worktree ${path} not removed: ${said(r)}${back?.code ? `; it is now at ${at} (moving it back failed: ${said(back)})` : ''}` };
+    }
+    await this.dropDeadPointer(at);
+    return { removed: true, left: at, why: `worktree ${path} removed, but not all of its files could be deleted; the rest is in ${at}: ${said(r) || 'git gave no reason'}` };
+  }
+
+  /** The .git file of a folder that is no worktree any more names a git dir a restored worktree may get again: it must not point there. */
+  async dropDeadPointer(dir) {
+    if (linkedWorktree(dir)?.broken) await rm(join(dir, '.git'), { force: true }).catch(() => {});
+  }
+
+  /**
+   * Moves what is left of a worker's worktree (a folder git no longer knows)
+   * to a left-over sibling, so the worktree can be put back at `path`. Nothing
+   * is deleted. Returns the new path; throws with the reason.
+   */
+  async setAside({ top, path, branch }) {
+    const entry = (await this.must(top, 'worktree', 'list', '--porcelain')).split(/\n\n+/).find((e) => samePath(/^worktree (.+)$/m.exec(e)?.[1], path));
+    const lock = entry && /^locked ?(.*)$/m.exec(entry);
+    if (lock) throw new Error(`it is locked (git worktree lock${lock[1] ? `: ${lock[1]}` : ''})`);
+    let tip = null;
+    for (const ref of [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) tip ||= (await this.g(top, 'rev-parse', '--verify', '--quiet', ref)).stdout.trim();
+    await this.dropDeadPointer(path);
+    const aside = leftoverPath(path, tip);
+    try { await rename(path, aside); } catch (e) {
+      throw new Error(['EBUSY', 'EPERM', 'EACCES'].includes(e.code) ? `a file in it is probably in use, close what uses it and try again (${e.message})` : e.message);
+    }
+    return aside;
+  }
+
+  /**
+   * The files in `dir` that `commit` does not hold as they are and git does
+   * not ignore: what deleting that folder would lose. Missing files are no
+   * loss. `dir` need not be a worktree: git compares it with the commit
+   * through a throwaway index, changing neither it nor the repository.
+   */
+  async notInCommit(top, commit, dir) {
+    const tmp = await mkdtemp(join(tmpdir(), 'casa-init-'));
+    const env = { ...(this.env ?? process.env), GIT_INDEX_FILE: join(tmp, 'index') };
+    const git = async (...a) => {
+      const r = await this.git(['-c', 'core.fsmonitor=false', '-c', 'core.longpaths=true', `--work-tree=${dir}`, ...a], { cwd: top, env, timeoutMs: this.timeouts().git });
+      if (r.code !== 0) throw new Error(`git ${a[0]} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+      return r.stdout;
+    };
+    try {
+      await git('read-tree', commit);
+      // A deleted .gitignore still counts: git reads it from the index only when marked so.
+      const ignores = (await git('ls-files', '-z', '--deleted', '--', ':(top,glob)**/.gitignore')).split('\0').filter(Boolean);
+      for (let i = 0; i < ignores.length; i += 100) await git('update-index', '--skip-worktree', '--', ...ignores.slice(i, i + 100));
+      // First column: the commit against the main checkout's HEAD, no matter here. Second: the folder against the commit.
+      return (await git('status', '--porcelain', '--untracked-files=all')).split('\n').filter((l) => l.length > 3 && !' D'.includes(l[1])).map((l) => l.slice(3));
+    } finally { await rm(tmp, { recursive: true, force: true }); }
   }
 }
 

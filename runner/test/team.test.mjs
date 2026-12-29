@@ -9,9 +9,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Runner, fromDevon, gitEnv } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
 import { loadLimits, mergeLimits, workerCaps } from '../src/projects.mjs';
@@ -2349,23 +2349,50 @@ test('branch merged and deleted everywhere: a fresh worktree from main on a new 
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('worktree missing and not restorable: a clear error, no launch', async () => {
-  const h = setup({ sdkOpts: { checkCwd: true } });
+/** A finished worker whose branch is pushed and whose worktree is half removed: files left, no .git, no registration, branch kept. */
+async function halfRemoved(h) {
   const w = await doneWorker(h);
   releaseHeld();
   await h.settle([w.sid]);
   git(h.repo, 'push', '-q', 'origin', w.branch);
   await until(() => !h.r.live(w.sid) || h.r.live(w.sid).closed, 4000, 'its session closed');
-  assert.equal((await h.r.runJanitor('test', true)).removed, 1);
-  // Something else took the folder: never deleted, never launched into.
-  mkdirSync(w.worktree, { recursive: true });
-  writeFileSync(join(w.worktree, 'notes.txt'), 'someone else\'s\n');
-  const before = h.sdk.calls.queries.length;
+  const tip = git(h.repo, 'rev-parse', w.branch);
+  rmSync(join(w.worktree, '.git'));
+  rmSync(join(w.worktree, 'a.txt'));
+  writeFileSync(join(w.worktree, 'notes.txt'), 'only here\n');
+  git(h.repo, 'worktree', 'prune');
   await until(() => h.r.live(MGR)?.status === 'idle');
+  return { ...w, tip };
+}
+
+test('a finished worker whose worktree was only partly removed is resumed: put back on its branch, what was left moved aside whole', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await halfRemoved(h);
   const m = await h.call(MGR, 'message_worker', { id: w.id, text: 'one more thing' });
-  assert.match(m.error, /worktree missing and could not be restored: .* exists but is not a git worktree; it was left as it is/);
-  assert.equal(h.sdk.calls.queries.length, before);
+  assert.equal(m.error, null, m.error);
+  const aside = `${w.worktree}.leftover-${w.tip.slice(0, 12)}`;
+  assert.match(m.data.worktree, /had been only partly removed; put back on its branch/);
+  assert.ok(m.data.worktree.includes(aside), m.data.worktree);
+  assert.equal(readFileSync(join(aside, 'notes.txt'), 'utf8'), 'only here\n');
+  assert.equal(existsSync(join(w.worktree, 'notes.txt')), false);
+  assert.equal(git(w.worktree, 'symbolic-ref', '--short', 'HEAD'), w.branch);
+  await h.settle([w.sid]);
+  assert.equal(h.events(w.sid, 'fault').length, 0, JSON.stringify(h.events(w.sid, 'fault')));
+  assert.match(h.r.team.get(w.sid).report.summary, /follow-up/);
+  assert.ok(h.events(w.sid, 'user').some((e) => e.text.includes(aside)), 'the worker is told where the old files are');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('worktree missing and not restorable (what is left cannot be moved): a clear error, no launch', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await halfRemoved(h);
+  const before = h.sdk.calls.queries.length;
+  chmodSync(dirname(w.worktree), 0o555);
+  let m = await h.call(MGR, 'message_worker', { id: w.id, text: 'one more thing' });
+  chmodSync(dirname(w.worktree), 0o755);
+  assert.match(m.error, /worktree missing and could not be restored: .* exists but is not a git worktree, and what is in it \(\d+ entr.*\) could not be moved aside: a file in it is probably in use/);
   assert.ok(existsSync(join(w.worktree, 'notes.txt')));
+  assert.equal(h.sdk.calls.queries.length, before);
   for (const s of h.r.sessions.values()) s.close();
 });
 

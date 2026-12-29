@@ -33,6 +33,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { linkedWorktree } from './repofiles.mjs';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 import { FINISHED } from './hygiene.mjs';
 import { APPROVAL_CEILINGS, APPROVAL_HOURS, budgetMax, mergeLimits, workerCaps } from './projects.mjs';
@@ -2199,7 +2200,8 @@ export class Team {
   /**
    * A worker's worktree is there, valid and registered, or is put back
    * (Worktrees.restore: its branch, else origin/<branch>, else a fresh branch
-   * from its merge target / main, its manager told). Call under its lock.
+   * from its merge target / main, its manager told). What is left of a partly
+   * removed one is moved aside first, never deleted. Call under its lock.
    * null when nothing was needed; else { how, from, base, note, workerNote }.
    * Throws "worktree missing and could not be restored: <reason>".
    */
@@ -2211,6 +2213,7 @@ export class Team {
       return null;
     }
     const path = n.worktree;
+    let left = null;
     if (existsSync(path)) {
       const w = worktreeState(path);
       if (w?.registered) {
@@ -2220,12 +2223,19 @@ export class Team {
       }
       let entries;
       try { entries = readdirSync(path); } catch (e) { throw fail(`${path} exists but cannot be read (${e.code ?? e.message})`); }
-      if (entries.length) throw fail(`${path} exists but is ${w ? 'no longer registered with the repository' : 'not a git worktree'}; it was left as it is (${entries.length} entr${entries.length === 1 ? 'y' : 'ies'})`);
+      if (!existsSync(n.repo)) throw fail(`its repository ${n.repo} is missing`);
+      if (entries.length) {
+        const as = `${path} exists but is ${w ? 'no longer registered with the repository' : 'not a git worktree'}`;
+        const count = `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`;
+        if (!linkedWorktree(path)?.broken) throw fail(`${as}; it was left as it is (${count})`);
+        try { left = await this.o.wt.setAside({ top: n.repo, path, branch: n.branch }); } catch (e) { throw fail(`${as}, and what is in it (${count}) could not be moved aside: ${e.message}`); }
+        this.log(`worker ${n.sid.slice(0, 8)}: ${as}; moved to ${left}`);
+      }
     }
     if (!existsSync(n.repo)) throw fail(`its repository ${n.repo} is missing`);
     const main = await Promise.resolve(this.o.wt.branchOf?.(n.repo)).catch(() => null);
     let r;
-    try { r = await this.o.wt.restore({ top: n.repo, path, branch: n.branch, fallback: [n.target, main, 'main', 'master'] }); } catch (e) { throw fail(e.message); }
+    try { r = await this.o.wt.restore({ top: n.repo, path, branch: n.branch, fallback: [n.target, main, 'main', 'master'] }); } catch (e) { throw fail(`${e.message}${left ? `; what was left of it is now in ${left}` : ''}`); }
     n.worktreeGone = false;
     delete n.released;
     if (r.how === 'fresh') n.base = r.base;
@@ -2233,15 +2243,15 @@ export class Team {
     this.save();
     if (n.cwd && !existsSync(n.cwd)) throw fail(`${path} was restored (${r.how}) but its working directory ${n.cwd} is not in it`);
     const at = String(r.base ?? '').slice(0, 10);
-    const note = r.how === 'branch' ? `its worktree ${path} had been removed (released to save disk); put back on its branch ${n.branch}`
+    const note = (r.how === 'branch' ? `its worktree ${path} had been ${left ? 'only partly removed' : 'removed (released to save disk)'}; put back on its branch ${n.branch}`
       : r.how === 'origin' ? `its worktree had been removed and its local branch ${n.branch} deleted; restored from origin/${n.branch} at ${at}`
-        : `its work is merged (branch ${n.branch} no longer exists here or on origin); continuing in a fresh worktree from ${r.from} at ${at}, on a new ${n.branch}`;
+        : `its work is merged (branch ${n.branch} no longer exists here or on origin); continuing in a fresh worktree from ${r.from} at ${at}, on a new ${n.branch}`) + (left ? `; the files that were still there are in ${left}` : '');
     const workerNote = r.how === 'branch' ? null
       : r.how === 'origin' ? `Your worktree was removed and your local branch deleted; it was recreated from origin/${n.branch} (at ${at}). Check git log before carrying on.`
         : `Your branch ${n.branch} no longer exists (its work was merged, then the branch deleted), so your worktree was recreated as a NEW ${n.branch} from ${r.from} (at ${at}). Your earlier commits are in ${r.from} already; build on it.`;
     this.log(`worker ${n.sid.slice(0, 8)}: ${note}`);
-    if (tell && r.how !== 'branch') this.tell(n, { kind: 'restart', text: note });
-    return { ...r, note, workerNote: [workerNote, r.lfs].filter(Boolean).join(' ') || null };
+    if (tell && (left || r.how !== 'branch')) this.tell(n, { kind: 'restart', text: note });
+    return { ...r, note, workerNote: [workerNote, left && `Your worktree had been partly removed and was put back from git; the files that were still in the old folder are in ${left} (it is deleted later if they are all committed or ignored by git: copy out what you need).`, r.lfs].filter(Boolean).join(' ') || null };
   }
 
   async merge(caller, n) {

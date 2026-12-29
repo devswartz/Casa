@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { slug, WorktreeLocks, Worktrees, runGit, gitTimeoutMs, gitTimeouts, DEFAULT_GIT_TIMEOUT_MS } from '../src/worktree.mjs';
+import { leftoverOf, slug, WorktreeLocks, Worktrees, runGit, gitTimeoutMs, gitTimeouts, DEFAULT_GIT_TIMEOUT_MS } from '../src/worktree.mjs';
 
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
 
@@ -298,4 +298,99 @@ test('lfs skip: only `worktree add` gets GIT_LFS_SKIP_SMUDGE, and pointer files 
   skip = false;
   assert.equal((await make('aaaaaaa3')).lfs, undefined);
   assert.equal(added().at(-1).env.GIT_LFS_SKIP_SMUDGE, undefined);
+});
+
+// ------------------------------------------------ partly removed worktrees ---
+// homepc, 2026-12-29: `git worktree remove` dropped the registration but could
+// not delete every file; the folder stayed in the worktree's place and its
+// worker could not be resumed. A read-only folder stands in for a file in use.
+
+/** A worktree with an ignored file git cannot delete; `free()` lets it go again. */
+async function stuck(id) {
+  const f = makeRepo();
+  writeFileSync(join(f.repo, '.gitignore'), 'node_modules/\n');
+  git(f.repo, 'add', '.'); git(f.repo, 'commit', '-q', '-m', 'ignore');
+  const w = await f.wt.create({ top: f.repo, project: 'p', id, task: 'stuck', fromBranch: 'main' });
+  writeFileSync(join(w.path, 'mine.txt'), 'mine\n');
+  git(w.path, 'add', '.'); git(w.path, 'commit', '-q', '-m', 'mine');
+  mkdirSync(join(w.path, 'node_modules'));
+  writeFileSync(join(w.path, 'node_modules', 'held.node'), 'x');
+  chmodSync(join(w.path, 'node_modules'), 0o555);
+  const free = (dir) => chmodSync(join(dir, 'node_modules'), 0o755);
+  return { ...f, w, tip: git(w.path, 'rev-parse', 'HEAD'), free };
+}
+const args = (f, o = {}) => ({ top: f.repo, path: f.w.path, branch: f.w.branch, keepIfAhead: 'main', ...o });
+
+test('cleanup: a file that cannot be deleted never leaves a remnant in the worktree\'s place; it says so, and the worktree can be put back', async () => {
+  const f = await stuck('part0001');
+  const c = await f.wt.cleanup(args(f));
+  assert.equal(c.removed, true);
+  assert.equal(c.left, `${f.w.path}.leftover-${f.tip.slice(0, 12)}`);
+  assert.deepEqual(leftoverOf(c.left), { path: f.w.path, commit: f.tip.slice(0, 12) });
+  assert.match(c.kept[0], /removed, but not all of its files could be deleted; the rest is in .*leftover-/);
+  assert.equal(existsSync(f.w.path), false, 'its place is free');
+  assert.ok(existsSync(join(c.left, 'node_modules', 'held.node')));
+  assert.equal(existsSync(join(c.left, '.git')), false, 'nothing points into the repository any more');
+  const r = await f.wt.restore({ top: f.repo, path: f.w.path, branch: f.w.branch });
+  assert.equal(r.how, 'branch');
+  assert.equal(git(f.w.path, 'rev-parse', 'HEAD'), f.tip);
+  f.free(c.left);
+});
+
+test('cleanup: a worktree that cannot be renamed (a file in use on Windows) or is locked stays whole and registered', async () => {
+  const f = await stuck('part0002');
+  f.free(f.w.path);
+  const whole = (c, why) => {
+    assert.equal(c.removed, false);
+    assert.equal(c.left, undefined);
+    assert.match(c.kept[0], why);
+    assert.equal(git(f.w.path, 'status', '--porcelain'), '');
+    assert.equal(git(f.w.path, 'symbolic-ref', '--short', 'HEAD'), f.w.branch);
+    assert.ok(existsSync(join(f.w.path, 'node_modules', 'held.node')));
+  };
+  const real = f.wt.git;
+  f.wt.git = (a, o) => (a.includes('move') ? { code: 128, stdout: '', stderr: 'fatal: failed to move: Permission denied' } : real(a, o));
+  whole(await f.wt.cleanup(args(f)), /not removed: fatal: failed to move: Permission denied/);
+  f.wt.git = real;
+  git(f.repo, 'worktree', 'lock', f.w.path);
+  whole(await f.wt.cleanup(args(f)), /not removed: fatal: cannot move a locked working tree/);
+  git(f.repo, 'worktree', 'unlock', f.w.path);
+  // Refused after the rename, before anything was deleted: moved back.
+  f.wt.git = (a, o) => (a.includes('remove') ? { code: 128, stdout: '', stderr: 'fatal: contains modified files' } : real(a, o));
+  whole(await f.wt.cleanup(args(f)), /not removed: fatal: contains modified files$/);
+});
+
+test('restore: a removal cut short between its two steps does not hold the branch', async () => {
+  const f = await stuck('part0003');
+  f.free(f.w.path);
+  const aside = `${f.w.path}.leftover-${f.tip.slice(0, 12)}`;
+  git(f.repo, 'worktree', 'move', f.w.path, aside);
+  rmSync(join(aside, 'a.txt'));
+  const r = await f.wt.restore({ top: f.repo, path: f.w.path, branch: f.w.branch });
+  assert.equal(r.how, 'branch');
+  assert.equal(git(f.w.path, 'symbolic-ref', '--short', 'HEAD'), f.w.branch);
+  assert.equal(existsSync(join(aside, 'a.txt')), false);
+  assert.ok(existsSync(join(aside, 'mine.txt')));
+});
+
+test('setAside: never past a lock, also when the folder lost its .git', async () => {
+  const f = await stuck('part0004');
+  f.free(f.w.path);
+  git(f.repo, 'worktree', 'lock', '--reason', 'gate run', f.w.path);
+  rmSync(join(f.w.path, '.git'));
+  await assert.rejects(f.wt.setAside({ top: f.repo, path: f.w.path, branch: f.w.branch }), /it is locked \(git worktree lock: gate run\)/);
+  assert.ok(existsSync(join(f.w.path, 'mine.txt')));
+});
+
+test('notInCommit: only changed and new files count; missing and ignored ones do not, even with .gitignore gone', async () => {
+  const f = await stuck('part0005');
+  f.free(f.w.path);
+  const head = git(f.repo, 'status', '--porcelain');
+  for (const x of ['.git', '.gitignore', 'a.txt']) rmSync(join(f.w.path, x));
+  assert.deepEqual(await f.wt.notInCommit(f.repo, f.tip, f.w.path), []);
+  writeFileSync(join(f.w.path, 'mine.txt'), 'changed\n');
+  writeFileSync(join(f.w.path, 'new.txt'), 'new\n');
+  assert.deepEqual((await f.wt.notInCommit(f.repo, f.tip, f.w.path)).sort(), ['mine.txt', 'new.txt']);
+  assert.equal(git(f.repo, 'status', '--porcelain'), head, 'the main checkout and its index are as they were');
+  await assert.rejects(f.wt.notInCommit(f.repo, 'feedfacefeed', f.w.path), /git read-tree failed/);
 });

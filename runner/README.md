@@ -217,7 +217,9 @@ processes: 459 of the folders were no git worktrees any more (2 failing git
 calls each), and each of the 122 real ones took 5 to 7. Now:
 
 - A folder without a `.git`, or whose git dir is gone, is recognised from the
-  files: no git. It is left alone, and the pass's log line counts them.
+  files. It is left alone without git, and the pass's log line counts them,
+  unless its worker is known ("Partly removed" under Disk hygiene: 3 to 4 git,
+  at most 20 folders a pass, each once per 24 h).
 - Whether commits are pushed or merged is one `git rev-list` per repository
   and pass, for all its worktrees. An unmerged one costs nothing more.
 - `git status` runs only for a merged or pushed worktree. One found dirty is
@@ -228,7 +230,7 @@ calls each), and each of the 122 real ones took 5 to 7. Now:
 
 What is remembered (in memory only) can only KEEP a worktree. Before a removal
 git is always asked everything afresh (`inspect`), then status once more, then
-`git worktree remove` without `--force`. A release costs about 10 git, once.
+`git worktree move` and `remove` without `--force`. A release costs about 11 git, once.
 Measured on a copy of that situation: 1613 starts per pass before; 26 for the
 first pass after a runner start and 4 for later ones now.
 
@@ -1555,7 +1557,8 @@ said it was removed, and left it (with "branch ... kept: checked out at ...").
 `failed`; not `blocked`, which waits in its worktree for an answer), is
 stopped, or is merged (after the existing cleanup):
 
-- The worktree is **removed** (`git worktree remove`, never `--force`) only
+- The worktree is **removed** (`git worktree move`, then `git worktree remove`,
+  never `--force`; see "Partly removed" below) only
   when its HEAD is **pushed** (a remote-tracking branch contains it, as
   known locally; no fetch) **or merged** (an ancestor of the worker's target
   branch, the main checkout's branch, `main` or `master`) **and** it has no
@@ -1582,6 +1585,28 @@ stopped, or is merged (after the existing cleanup):
 - A released worker's manager can still `message_worker` it: its worktree is
   put back at the same path (`Worktrees.restore`) and it resumes there. See
   "Release vs launch" below for the order of attempts.
+
+**Partly removed** (homepc, 2026-12-29). Once `git worktree remove` starts
+deleting it drops the registration even when a file cannot be deleted. What was
+left stayed in the worktree's place, was reported as "worktree kept", and
+blocked every resume. Now:
+
+- `Worktrees.removeTree` first renames the worktree to the sibling
+  `<id>.leftover-<commit>`. Refused (on Windows, a file in use): nothing was
+  deleted, the worktree is kept whole and registered, and the janitor tries
+  again. Files that cannot be deleted after that stay in the left-over folder,
+  and the report says so: `worktree released: freed ... (not all of its files
+  could be deleted, the rest is in ...)`.
+- A resume that finds a folder git no longer knows in the worktree's place
+  moves it to such a sibling (nothing is deleted), restores the worktree and
+  tells the worker and its manager where the old files are. It fails with the
+  reason if the folder cannot be moved or is locked.
+- The janitor deletes a left-over folder, or a finished worker's remnant still
+  in its old place, after the usual 30 min, once git finds nothing in it but
+  ignored files and files as they are in its commit (`Worktrees.notInCommit`).
+  One with anything else is kept for good and listed in `last.orphans`; the
+  answer is remembered 24 h. At most 20 are compared per pass. One whose worker
+  the runner no longer knows is left alone.
 
 **Release vs launch** (Work PC, 2026-12-09). Worker 8a24158c's turn-end
 hygiene was removing its worktree while `message_worker`'s resume launched
@@ -1615,7 +1640,7 @@ Now:
   On case 3 the manager is told `its work is merged (branch X no longer
   exists here or on origin); continuing in a fresh worktree from main`, and
   the worker gets a `[casa]` note. A non-empty folder that is not a worktree
-  is never touched. Failing all of these is a `worktree_missing` fault,
+  is moved aside first, never deleted ("Partly removed" above). Failing all of these is a `worktree_missing` fault,
   `worktree missing and could not be restored: <every reason>`, with no
   launch. `message_worker` returns that as its error.
 - **Janitor grace.** A worktree whose worker was messaged or resumed in the

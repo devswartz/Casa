@@ -53,7 +53,7 @@ import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { STORE } from './deps.mjs';
 import { branchCommit, gitDirOf, linkedWorktree, worktreeLock, worktreesFromFiles } from './repofiles.mjs';
-import { samePath, WorktreeLocks } from './worktree.mjs';
+import { leftoverOf, samePath, WorktreeLocks } from './worktree.mjs';
 
 export const GB = 1024 ** 3;
 /** Ignored directories that are build output by name, wherever they sit in a worktree. */
@@ -119,6 +119,8 @@ const IN_PROGRESS = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_
 export const RECHECK_MS = 24 * 3_600_000;
 /** Commits per `git rev-list` (a Windows command line holds about 32,000 characters). */
 const TIPS_PER_CALL = 300;
+/** Left-over folders compared with their commit per janitor pass (a few git processes each); the rest wait for the next one. */
+const LEFTOVERS_PER_PASS = 20;
 
 /** "30 min", "6 h". */
 export function fmtDur(ms) {
@@ -396,6 +398,12 @@ function keepReason({ dirty = [], busy = null, locked = false, pushed = [], merg
  */
 export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, cleanBuild = true, info = null, keep = null, memo = null, log = () => {} }) {
   const result = (r) => ({ dir, freed: 0, would: 0, dry, ...r });
+  // Gone as a worktree, though files that could not be deleted may be left in c.left.
+  const released = async (size, c, notes = []) => {
+    const freed = Math.max(0, size - (c?.left ? await dirSize(c.left) : 0));
+    const more = c?.left ? [`not all of its files could be deleted, the rest is in ${c.left}`] : notes;
+    return result({ action: 'removed', freed, cleanup: c, ...(c?.left ? { left: c.left } : {}), text: `worktree released: freed ${fmtGB(freed)}${more.length ? ` (${more.join('; ')})` : ''}` });
+  };
   // Kill what the worker left running in it first (src/procguard.mjs): dev
   // servers and test runners eat CPU and, on Windows, hold files open so the
   // removal below would fail. Even in a dry run: that is about CPU, not disk.
@@ -407,7 +415,7 @@ export async function releaseWorktree(wt, { dir, branch = null, targets = [], to
   if (cleanup) {
     const size = await dirSize(dir);
     const c = await cleanup();
-    if (!existsSync(dir)) return result({ action: 'removed', freed: size, cleanup: c, text: `worktree released: freed ${fmtGB(size)}` });
+    if (c?.left || !existsSync(dir)) return released(size, c);
     log(`hygiene: ${dir} kept by cleanup (${(c?.kept ?? []).join('; ') || 'no reason'})`);
   }
   // `info`: the caller's own inspect of this moment (the janitor's, under the same lock).
@@ -418,9 +426,9 @@ export async function releaseWorktree(wt, { dir, branch = null, targets = [], to
     const size = await dirSize(dir);
     if (dry) return result({ action: 'removed', would: size, why: info.merged ? `merged into ${info.merged}` : `pushed (${info.pushed[0]})`, text: `dry run: worktree would be released, freeing ${fmtGB(size)}` });
     const c = await wt.cleanup({ top: top ?? info.main, path: dir, branch, keepIfAhead: targets.find(Boolean) ?? null });
-    if (!existsSync(dir)) {
-      log(`hygiene: released ${dir} (${fmtGB(size)}; ${info.merged ? `merged into ${info.merged}` : `pushed to ${info.pushed[0]}`})`);
-      return result({ action: 'removed', freed: size, branch: c, cleanup: c, text: `worktree released: freed ${fmtGB(size)}${c.kept?.length ? ` (${c.kept.join('; ')})` : ''}` });
+    if (c.left || !existsSync(dir)) {
+      log(`hygiene: released ${dir} (${fmtGB(size)}; ${info.merged ? `merged into ${info.merged}` : `pushed to ${info.pushed[0]}`})${c.kept?.length ? `: ${c.kept.join('; ')}` : ''}`);
+      return { ...await released(size, c, c.kept ?? []), branch: c };
     }
     // The removal failed (a locked file on Windows, a race): fall through to build outputs.
     log(`hygiene: ${dir} not removed: ${(c.kept ?? []).join('; ')}`);
@@ -626,7 +634,7 @@ export class Janitor {
     const age = this.now() - await this.lastTouched(dir, node, st);
     const releaseAfter = this.o.releaseAfterMs ?? RELEASE_AFTER_MS;
     if (!aggressive && age < releaseAfter) return skip(`touched in the last ${fmtDur(releaseAfter)}`);
-    if (st?.broken) { sum.broken += 1; return skip(`not a git worktree: ${st.broken}`); }
+    if (st?.broken || leftoverOf(dir)) return this.leftover(dir, node, st, { item, aggressive, dry, sum, pass, skip });
     if (!this.known.has(key)) this.known.set(key, {});
     const known = this.known.get(key);
     let info = null;
@@ -652,6 +660,49 @@ export class Janitor {
     else sum.kept += 1;
     sum.freed += r.freed ?? 0;
     sum.would += r.would ?? 0;
+  }
+
+  /**
+   * A folder that is no worktree any more, or one a removal or a resume set
+   * aside (leftoverOf). It goes when all it holds is ignored by git or in the
+   * commit it was at, i.e. what a normal release deletes too. Anything else is
+   * left alone and reported; so is one whose worker is not known, as there is
+   * no repository to compare it with.
+   */
+  async leftover(dir, node, st, { item, aggressive, dry, sum, pass, skip }) {
+    const from = leftoverOf(dir);
+    const owner = node ?? (from && this.o.nodes().find((n) => samePath(n.worktree, from.path)));
+    const what = `not a git worktree: ${st?.broken ?? 'left over from a removal'}`;
+    const leave = (why = null) => { sum.broken += 1; return skip(why ? `${what}; ${why}` : what); };
+    const commit = from ? from.commit : owner?.branch && `refs/heads/${owner.branch}`;
+    if (!owner?.repo || !commit) return leave();
+    const key = WorktreeLocks.key(dir);
+    const known = this.known.get(key) ?? {};
+    this.known.set(key, known);
+    if (aggressive || !known.left || this.now() - known.left.at >= RECHECK_MS) {
+      pass.leftovers = (pass.leftovers ?? 0) + 1;
+      if (pass.leftovers > LEFTOVERS_PER_PASS) return leave('to be compared with its commit in a later pass');
+      let why = null;
+      try {
+        const files = await this.o.wt.notInCommit(owner.repo, commit, dir);
+        if (files.length) why = `${files.length} file(s) in it are not in its commit (${files.slice(0, 3).join(', ')}${files.length > 3 ? ', …' : ''})`;
+      } catch (e) { why = `could not be compared with its commit: ${e.message}`; }
+      known.left = { why, at: this.now() };
+    }
+    if (known.left.why) { sum.orphans.push({ dir, project: item.project, why: `left-over folder: ${known.left.why}` }); return leave(known.left.why); }
+    known.left = null;   // never remembered as safe
+    const size = await dirSize(dir);
+    if (!dry) {
+      try { await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch (e) {
+        sum.errors.push(`${dir}: ${e.code ?? e.message}`);
+        return leave(`could not be deleted: ${e.message}`);
+      }
+      this.log(`janitor: deleted left-over folder ${dir} (${fmtGB(size)}; nothing in it but ignored files and files of ${commit})`);
+      if (node) this.o.onReleased?.(node, { freed: size });
+    }
+    sum.removed += 1;
+    sum[dry ? 'would' : 'freed'] += size;
+    sum.items.push({ ...item, action: 'removed', why: what, freed: dry ? 0 : size, would: dry ? size : 0 });
   }
 
   /** Bytes per project folder under the root. */

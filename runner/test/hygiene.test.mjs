@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, rmSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -687,4 +687,66 @@ test("the runner's .deps store is a build output in a kept worktree; a .deps els
   assert.equal(existsSync(join(w.path, 'runner/.deps')), false);
   assert.equal(readFileSync(join(w.path, 'other/.deps/keep.txt'), 'utf8'), 'mine');
   assert.equal(readFileSync(join(w.path, 'loose/.deps/keep.txt'), 'utf8'), 'unsaved');
+});
+
+test('a removal that cannot delete every file says so (never "worktree kept"), and the janitor deletes the rest later', async () => {
+  const f = await fixture('part0001');
+  git(f.repo, 'push', '-q', 'origin', f.w.branch);
+  const held = join(f.w.path, 'web/node_modules/pkg');
+  chmodSync(held, 0o555);
+  const node = doneNode(f, f.w);
+  const r = await releaseWorktree(f.wt, { dir: f.w.path, branch: f.w.branch, targets: ['main'], top: f.repo });
+  assert.equal(r.action, 'removed', r.text);
+  assert.match(r.text, /^worktree released: freed .*not all of its files could be deleted, the rest is in .*part0001\.leftover-/);
+  assert.doesNotMatch(r.text, /worktree kept/);
+  assert.equal(existsSync(f.w.path), false);
+  const { j } = janitor(f, [node]);
+  assert.match((await j.run()).items[0].why, /touched in the last 30 min/);
+  utimesSync(r.left, OLD / 1000, OLD / 1000);
+  let s = await j.run();
+  assert.equal(s.removed, 0);
+  assert.match(s.errors[0], /EACCES/, 'still held: an error, tried again next time');
+  chmodSync(join(r.left, 'web/node_modules/pkg'), 0o755);
+  utimesSync(r.left, OLD / 1000, OLD / 1000);
+  s = await j.run();
+  assert.equal(s.removed, 1, JSON.stringify(s.items));
+  assert.equal(existsSync(r.left), false);
+});
+
+test('janitor: a remnant of a known worker goes when it holds only committed or ignored files; anything else is kept and reported', async () => {
+  const f = makeRepo();
+  commitIn(f.repo, '.gitignore', 'target/\n', 'ignore');
+  const nodes = [];
+  for (const id of ['safe0001', 'work0001', 'aside001']) {
+    const w = await f.wt.create({ top: f.repo, project: 'proj', id, task: 't', fromBranch: 'main' });
+    commitIn(w.path, 'mine.txt', id, 'mine');
+    put(w.path, 'target/x', 'build');
+    nodes.push(doneNode(f, w));
+  }
+  const [safe, work, aside] = nodes.map((n) => n.worktree);
+  for (const d of [safe, work]) { rmSync(join(d, '.git')); rmSync(join(d, 'a.txt')); }
+  put(work, 'notes.txt', 'nobody has this');
+  // Set aside by a resume; its worker has the worktree back and is working.
+  const old = `${aside}.leftover-${git(aside, 'rev-parse', '--short=12', 'HEAD')}`;
+  put(old, 'mine.txt', 'aside001');
+  nodes[2].state = 'working';
+  commitIn(aside, 'mine.txt', 'moved on', 'more');
+  git(f.repo, 'worktree', 'prune');
+  for (const d of [safe, work, old]) utimesSync(d, OLD / 1000, OLD / 1000);
+  const dry = await janitor(f, nodes, { mode: 'dry' }).j.run();
+  assert.equal(dry.removed, 2);
+  assert.ok(existsSync(safe) && existsSync(old));
+  const { j, released } = janitor(f, nodes);
+  const s = await j.run();
+  assert.equal(existsSync(safe), false);
+  assert.equal(existsSync(old), false);
+  assert.ok(existsSync(join(aside, 'mine.txt')));
+  assert.deepEqual(released, [nodes[0].sid]);
+  assert.equal(readFileSync(join(work, 'notes.txt'), 'utf8'), 'nobody has this');
+  assert.ok(existsSync(join(work, 'target/x')));
+  assert.match(s.orphans[0].why, /left-over folder: 1 file\(s\) in it are not in its commit \(notes\.txt\)/);
+  const calls = gitCalls(f);
+  await j.run();
+  assert.ok(!calls.includes('read-tree'), 'the answer "keep" is remembered');
+  assert.ok(existsSync(join(work, 'notes.txt')));
 });
