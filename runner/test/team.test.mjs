@@ -729,6 +729,90 @@ const said = (text) => ({ type: 'assistant', parent_tool_use_id: null, message: 
 const teamWakes = (h) => h.events(MGR, 'user').filter((e) => e.by === 'team');
 const injectInto = (h, sid, msgs) => [...h.sdk.calls.queries].reverse().find((q) => q.options.sessionId === sid || q.options.resume === sid).inject(msgs);
 
+// ------------------------------------------- a sub-manager that reported ---
+
+/** MGR > a sub-manager with two workers of its own that are still busy. */
+async function reportingSub(h) {
+  await h.startManager();
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead', title: 'lead part', role: 'manager', scope: { paths: ['.'] }, budget: { minutes: 2880 } });
+  assert.equal(sub.error, null, sub.error);
+  await until(() => h.r.live(sub.data.sid)?.status === 'idle', 4000, 'sub-manager idle');
+  const long = await h.call(sub.data.sid, 'start_worker', { task: 'held write a.txt live', title: 'long test', scope: { paths: ['a.txt'] } });
+  const asks = await h.call(sub.data.sid, 'start_worker', { task: 'askm', title: 'asker', scope: { paths: ['b.txt'] } });
+  const n = h.team().get(sub.data.sid);
+  const news = (sid) => h.events(sid, 'user').filter((e) => e.by === 'team').map((e) => e.text).join('\n');
+  await until(() => /May I delete/.test(news(n.sid)), 4000, 'the sub-manager heard the question');
+  await until(() => h.r.live(n.sid)?.status === 'idle', 4000, 'sub-manager idle again');
+  const report = async (status = 'blocked') => {
+    await h.call(n.sid, 'report', { status, summary: 'two live tests still run' });
+    h.r.live(n.sid).push([{ type: 'text', text: 'end of turn' }]);
+  };
+  return { n, long: h.team().get(long.data.sid), asks: h.team().get(asks.data.sid), news, report };
+}
+
+test('a sub-manager\'s report is delivered and sets its state; idle without one it keeps waiting for its workers', async () => {
+  holdWorkers();
+  const h = setup();
+  const { n, long, news, report } = await reportingSub(h);
+  assert.equal(n.state, 'working', 'idle without a report: still working');
+  assert.doesNotMatch(news(n.sid), /ended your turn without/, 'and not nudged');
+  assert.doesNotMatch(news(MGR), new RegExp(n.sid.slice(0, 8)), 'nor said to be finished');
+  await report();
+  await until(() => n.state === 'blocked', 4000, 'its state follows its report');
+  await until(() => /reported blocked: two live tests still run/.test(news(MGR)), 4000, 'its manager gets the report');
+  assert.match(news(MGR), /its workers still running, now yours: .*long test.*asks: May I delete/, 'with its running workers and the open question');
+  // Its budget runs out: neither it nor its workers are stopped.
+  n.started = Date.now() - 2881 * 60_000;
+  n.budgetOver = { at: Date.now() - 16 * 60_000, kind: 'time' };
+  h.team().checkBudget(n);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(n.state, 'blocked');
+  assert.equal(long.state, 'working');
+  releaseHeld();
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('the workers of a sub-manager that reported answer to its manager: news, questions, restart and merge', async () => {
+  holdWorkers();
+  const h = setup();
+  const { n, long, asks, news, report } = await reportingSub(h);
+  assert.match((await h.call(MGR, 'message_worker', { id: asks.sid, text: 'yes' })).error, /belongs to sub-manager/, 'not before it reported');
+  await report('done');
+  await until(() => n.state === 'done', 4000, 'reported');
+  const before = news(n.sid);
+  assert.equal(h.team().restartBlock(long)?.startsWith('its manager') ?? false, false, 'a restart resumes them: they still have a manager');
+  assert.equal((await h.call(MGR, 'wait_for_workers')).data.running, 1);
+  assert.equal((await h.call(MGR, 'message_worker', { id: asks.sid, text: 'yes, delete it' })).data.answered, 'May I delete tmp/?');
+  releaseHeld();
+  await until(() => /long test\) reported done/.test(news(MGR)) && /yes, delete it/.test(news(MGR)), 4000, 'both reports reach the manager');
+  assert.doesNotMatch(news(MGR), /hygiene failed/, 'their worktrees are judged against its branch, not the released one');
+  assert.equal(news(n.sid), before, 'the finished sub-manager is not woken');
+  assert.equal(n.state, 'done');
+  assert.equal((await h.call(MGR, 'merge_worker', { id: long.sid })).data.merged, true);
+  // Messaged again it is working again, and its workers are its own again.
+  await h.call(MGR, 'message_worker', { id: n.sid, text: 'one more thing' });
+  assert.equal(n.state, 'working');
+  assert.match((await h.call(MGR, 'message_worker', { id: asks.sid, text: 'x' })).error, /belongs to sub-manager/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('message_worker says when the budget it was given was cut to the maximum', async () => {
+  const h = setup();
+  await h.startManager();
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead', role: 'manager', scope: { paths: ['s'] } });
+  const r = await h.call(MGR, 'message_worker', { id: sub.data.id, text: 'carry on', budget: { minutes: 4320, units: 20_000_000 } });
+  assert.equal(r.data.budget, 'capped: 2880 minutes is the most a manager can have (you asked for 4320)');
+  assert.deepEqual(h.team().get(sub.data.sid).budget, { minutes: 2880, units: 20_000_000 });
+  const w = await h.call(MGR, 'start_worker', { task: 'askm', scope: { paths: ['w'] } });
+  await until(() => h.team().get(w.data.sid).state === 'asking', 4000, 'asking');
+  const a = await h.call(MGR, 'message_worker', { id: w.data.id, text: 'yes', budget: { minutes: 600, units: 150_000_000 } });
+  assert.equal(a.data.answered, 'May I delete tmp/?');
+  assert.equal(a.data.budget, 'capped: 100000K usage units is the most a worker can have (you asked for 150000K)');
+  const ok = await h.call(MGR, 'message_worker', { id: sub.data.id, text: 'go', budget: { minutes: 2880 } });
+  assert.equal(ok.data.budget, undefined, 'nothing to say when it fits');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
 test('a worker that ends a turn without a report is paused, still active, and its manager is not woken', async () => {
   const h = setup();
   await h.startManager();

@@ -1389,9 +1389,18 @@ git in `src/worktree.mjs`).
   lowered; the worker is told). The most a budget can be, at start or raised
   (`BUDGET_MAX`): 2880 min and 200M units for a sub-manager (role `manager`),
   1440 min and 100M units for a plain or deploy worker; a project default above
-  its role's maximum is cut to it. Only past the grace (`BUDGET_GRACE_MS` 15 min
+  its role's maximum is cut to it, and `message_worker` says so in its result
+  (`budget: "capped: 2880 minutes is the most a manager can have (you asked for
+  4320)"`). Only past the grace (`BUDGET_GRACE_MS` 15 min
   or `BUDGET_GRACE_UNITS` 15 % more units) is it stopped, and the manager is
-  told, as before. A worker that reports in time simply finishes. A project entry may carry its
+  told, as before. A worker that reports in time simply finishes, a
+  sub-manager too: its report reaches its manager and sets its state, and its
+  budget no longer runs. Its workers still running are not stopped: the report
+  names them, and from then on (`Team.managerOf`) their news and questions go
+  to its manager, which may message, stop and merge them (into its own
+  branch, their merge target from then on). The sub-manager is not woken for them; messaged again, it is working
+  again and they are its own again. A sub-manager idle WITHOUT a report is
+  waiting for its workers: still working, not nudged. A project entry may carry its
   own `"teamLimits": {maxWorkers, selfMax, maxDepth, budgetMinutes, budgetUnits}`
   (validated the same way; only the keys given override) for teams whose top
   manager is in that project: `{ "name": "Notivelo", "path": "…",

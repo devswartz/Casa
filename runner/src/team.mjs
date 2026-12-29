@@ -474,7 +474,7 @@ export function managerPrompt(n, o) {
       : 'Ask before deploy is OFF: you may deploy on your own once the work is merged and verified.'}`,
     capsLine(o, sub),
     sub
-      ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
+      ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop. Workers of yours still running then carry on under your manager, who gets their news instead of you.'
       : `list_workers shows your own context ("self"): compact_self past ~${kTok((o.context ?? CONTEXT_DEFAULTS).nudgeAt || 150_000)} tokens; rotate_self (Hand off) at a phase end. casa reminds you when your context passes that.`,
     o.saveToLibrary ? 'To keep a file for Devon (drawing, CAD, image, PDF, document), save it with mcp__casa__save_to_library and give him the link it returns.' : '',
     o.libraryOps ? 'To look at or remove what is kept: mcp__casa__library_list, library_get (download_to reads a file on this machine) and library_delete (exact id; only what Devon asked to remove).' : '',
@@ -725,6 +725,18 @@ export class Team {
     walk(sid);
     return out;
   }
+  /** A sub-manager that called report: finished (or waiting for an answer), so it runs nobody until its manager messages it again. */
+  handedUp(n) { return !!n.parent && n.role === 'manager' && !!n.report && ['done', 'blocked', 'failed', 'merged'].includes(n.state); }
+  /**
+   * Who directs `n` now: its parent, or, once that sub-manager has reported,
+   * the next manager up. It hears `n`'s news and questions (wake) and may
+   * message, stop and merge it.
+   */
+  managerOf(n) {
+    let p = this.get(n.parent);
+    while (p && this.handedUp(p)) p = this.get(p.parent);
+    return p;
+  }
   ancestors(n) {
     const out = [];
     let cur = n;
@@ -968,8 +980,9 @@ export class Team {
       this.nudgeContext(n);
       // A manager's turn is over: deliver anything its workers sent meanwhile.
       if (!more) this.kick(n.sid);
-      this.save();
-      return;
+      // A sub-manager that reported goes on below, as a worker does. Without
+      // a report it is idle between its workers' news: still working, no nudge.
+      if (!n.parent || !n.report) { this.save(); return; }
     }
     if (!ACTIVE.has(n.state) || more) { this.save(); return; }
     if ([...this.asks.values()].some((a) => a.sid === n.sid)) return;
@@ -1001,7 +1014,13 @@ export class Team {
     if (n.report) {
       const state = reportState(n.report);
       this.setState(n, state, null, { report: n.report });
-      const text = `reported ${n.report.status}: ${clipText(n.report.summary, 400)}`;
+      // A sub-manager's workers carry on under its manager from here (managerOf),
+      // and merge into that one's branch: this one's may go with its worktree.
+      const up = this.managerOf(n);
+      const theirs = this.subtree(n.sid).filter((c) => !RELEASED.has(c.state) && this.managerOf(c) === up);
+      for (const c of theirs) if (c.target && up?.branch) c.target = up.branch;
+      const left = theirs.filter((c) => ACTIVE.has(c.state) || c.state === 'blocked');
+      const text = `reported ${n.report.status}: ${clipText(n.report.summary, 400)}${left.length ? ` [its workers still running, now yours: ${left.map((c) => this.brief(c)).join('; ')}]` : ''}`;
       // Finished (not blocked: that one waits for an answer in its worktree):
       // disk hygiene first, so the report says what happened to the worktree.
       if (state !== 'blocked' && this.o.release && n.worktree && !n.worktreeGone) {
@@ -1443,7 +1462,7 @@ export class Team {
 
   /** Why a lost worker must not be resumed by itself, or null. */
   restartBlock(n, upd = null) {
-    const p = this.get(n.parent);
+    const p = this.managerOf(n);
     if (!p) return 'its manager is no longer known here';
     if (p.retired || ['stopped', 'rotated', 'done', 'failed', 'merged'].includes(p.state)) return `its manager is ${p.retired ? 'archived' : p.state}`;
     if (!n.cwd || !existsSync(n.cwd)) return `its working directory ${n.cwd ?? '(none)'} is missing`;
@@ -1637,6 +1656,14 @@ export class Team {
     const m = this.get(msid);
     if (m?.proxyOf) return this.forwardUp(m);
     if (!m || m.retired || m.state === 'stopped' || m.state === 'rotated' || m.state === 'lost' && m.parent) return;
+    if (this.handedUp(m)) { // it reported: its workers' news goes to its manager
+      const up = this.inbox.get(msid) ?? [];
+      this.inbox.set(msid, []);
+      this.inbox.set(m.parent, [...(this.inbox.get(m.parent) ?? []), ...up]);
+      this.save();
+      this.kick(m.parent);
+      return;
+    }
     const s = this.o.live(msid);
     if (s && ['running', 'starting', 'waiting'].includes(s.status)) return; // its turn end kicks again
     if (s?.faulted) return;
@@ -2009,12 +2036,19 @@ export class Team {
   /** message_worker's delivery (also casa's remote_worker_op "message" for a worker here whose manager is elsewhere). */
   async messageWorker(t, { text, decision, budget }) {
     if (t.remoteOn) return this.remoteOp(t, 'message', { text, decision, budget });
+    let capped = {};
     if (budget && !['stopped', 'merged', 'rotated'].includes(t.state)) {
       const nb = this.raiseBudget(t, budget);
+      const max = budgetMax(t.role);
+      const cut = [
+        budget.minutes > max.minutes ? `${max.minutes} minutes is the most a ${t.role} can have (you asked for ${Math.round(budget.minutes)})` : null,
+        budget.units > max.units ? `${Math.round(max.units / 1000)}K usage units is the most a ${t.role} can have (you asked for ${Math.round(budget.units / 1000)}K)` : null,
+      ].filter(Boolean);
+      if (cut.length) capped = { budget: `capped: ${cut.join('; ')}` };
       text = `${String(text ?? '')}\n\n[casa] budget: your manager raised your budget to ${nb.minutes} minutes and ${Math.round(nb.units / 1000)}K usage units.`;
     }
     const answered = this.answerAsk(t, String(text ?? ''), decision);
-    if (answered) return { answered: answered.text.slice(0, 200) };
+    if (answered) return { answered: answered.text.slice(0, 200), ...capped };
     if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);
     // A release of its worktree in flight (its turn-end hygiene, the
     // janitor) finishes first; none starts while this holds the intent.
@@ -2046,6 +2080,7 @@ export class Team {
     } finally { drop(); }
     return {
       ...(held ? { delivered: false, held: 'the runner is updating: this message is kept and delivered by itself when the runner is back; do not send it again' } : { delivered: true, resumed: !s || s.closed }),
+      ...capped,
       ...(restored ? { worktree: restored.note } : {}),
       ...(busy ? { queued: `${t.sid.slice(0, 8)} is busy with "${clipText(t.title, 80)}"; it will see this when its current step ends. If this is a separate task, start_worker instead.` } : {}),
     };
@@ -2210,7 +2245,7 @@ export class Team {
   }
 
   async merge(caller, n) {
-    if (n.parent !== caller.sid) throw new Error(`${n.sid.slice(0, 8)} is not your worker`);
+    if (this.managerOf(n)?.sid !== caller.sid) throw new Error(`${n.sid.slice(0, 8)} is not your worker`);
     if (n.remoteOn) {
       const b = n.report?.branch || n.branch;
       throw new Error(`${n.sid.slice(0, 8)} ran on ${n.remoteOn}: its branch is in that machine's clone, not here. It was told to push it to origin; ` +
@@ -2481,7 +2516,7 @@ export class Team {
           budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Raise this worker\'s budget to these new totals (minutes from its start; usage units; most 1440 and 100M, a sub-manager 2880 and 200M), e.g. after it says it is running out') },
         wrap(async ({ id, text, decision, budget }) => {
           const t = pick(id);
-          if (t.parent !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}; message that manager instead`);
+          if (this.managerOf(t)?.sid !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}; message that manager instead`);
           return updates(await this.messageWorker(t, { text, decision, budget }));
         }),
       ),
@@ -2493,7 +2528,7 @@ export class Team {
         { ids: z.array(z.string()).optional().describe('Default: all your active workers, and any with unread news'), detail: z.boolean().optional().describe('Full fields per worker'), mode: z.enum(['any', 'all']).optional().describe('Ignored (kept for older prompts)'), timeout_sec: z.number().optional().describe('Ignored: this never waits') },
         wrap(async ({ ids, detail }) => {
           const unread = new Set((this.inbox.get(n.sid) ?? []).map((i) => i.sid));
-          const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
+          const targets = ids?.length ? ids.map(pick) : mine().filter((c) => this.managerOf(c)?.sid === n.sid && (ACTIVE.has(c.state) || unread.has(c.sid)));
           if (!targets.length) return updates({ result: 'snapshot', workers: [], running: 0, note: 'no active workers' });
           const running = targets.filter((t) => t.state === 'working').length;
           const owed = this.devonOwed.get(n.sid);
@@ -2523,7 +2558,7 @@ export class Team {
         { id: z.string(), discard: z.boolean().optional() },
         wrap(async ({ id, discard }) => {
           const t = pick(id);
-          if (t.parent !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}`);
+          if (this.managerOf(t)?.sid !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}`);
           return updates(await this.stopNode(t, { why: 'stopped by its manager', by: 'manager', discard: discard === true }));
         }),
       ),
