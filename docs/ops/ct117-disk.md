@@ -109,8 +109,8 @@ table would never level off otherwise.
 
 **Kept in a finished chat, whatever its age**: the newest event of every kind (so the newest of all, which carries the
 highest sequence number: numbers are never used twice), every compaction note, and the last message sent. The
-session row with its report, `claude_turns`, `claude_usage`, rate limits, files, hand offs and the transcripts on the
-runners are not touched.
+session row with its report, `claude_turns`, `claude_usage`, rate limits, hand offs and the transcripts on the
+runners are not touched. Attached files have their own rule, below.
 
 **No way back in**: `claude_event_purges` holds one row per purged chat with the newest runner time among its deleted
 events. A runner frame for that chat no newer than that is acked and not stored.
@@ -136,10 +136,58 @@ Counted on the data of that day:
 at the pace of 12-21 to 12-27 (~150 MB/day). On top, the kept rows add ~4 MB/day that never expires (~1.5 GB a year);
 more than half of it is the slash-command list, one per session.
 
-**Attachments** (`data/claude-files`, 11,798 files, 3.2 GB; 2.8 GB belongs to finished chats): each file belongs to a
-session (`claude_files.session_id`), and the chat shows it through an event that names its id. The rule does **not**
-delete files, so once its event is gone a file stays on disk with nothing in the chat pointing to it. Only deleting
-the chat removes it. This folder keeps growing without a limit.
+### Files attached to chats (Devon approved 2026-12-31; `src/claude-file-retention.ts`)
+
+`data/claude-files` (12,076 files, 3.23 GB on 2026-12-31) holds the files shown in chats and the photos Devon sent.
+casa deletes a file once **every chat that uses it has been finished for 30 days**.
+
+**Setting**: `CASA_CLAUDE_FILE_KEEP_DAYS`, default 30, `0` = keep forever; a negative value deletes nothing and logs an
+error. Separate from the message setting.
+
+**Finished** is the definition above, asked again in the transaction that marks each file. **When** it finished is the
+latest of these, over the chat and every session under it:
+
+- `claude_sessions.over_at`: when it was archived or handed off, or when a worker became done, failed, stopped or
+  merged. Database triggers keep it, whatever code makes the change. Reopening clears it. Archiving a worker that had
+  already finished does not move it.
+- `last_activity`: the last event of any kind.
+
+Chats that were over before `over_at` existed: a worker or a handed-off chat uses its last activity. For a chat that was
+only archived nothing recorded when, so its 30 days start at the first start of casa with this code.
+
+**Who uses a file**: the chat in its row, and any chat with an event that shows it (an id in
+printed text, such as a folder listing, does not count). An unknown chat, state or time
+means keep. A finished worker loses its files while its manager stands, as with messages. A hand off alone does not
+hold the old chat's files; a successor that shows one does.
+
+**Never touched**: the Library (it stores its own copy under `data/library`, and nothing there points into
+`claude-files`), files with no row (counted in the log), links, and files with a second hard link.
+
+**In the chat**: the text stays and "File removed after 30 days" stands where the file was. The row stays with
+`removed_at`, so a runner's replay cannot bring the file back.
+
+**Running**: first 20 minutes after a start, then every 24 hours, at most 2,000 files a run. One log line with files,
+MB, what was kept and why, and the files with no record; or `deleting old chat files FAILED` with the reason, which ends
+that run only.
+
+**Dry run** (read-only; writes and deletes nothing):
+
+```
+docker exec casa-api node dist/claude-files-dry-run.js [--at 2027-01-15] [--list]
+```
+
+Counted on a copy of the 2026-12-31 data, as if this code had started that day:
+
+| Run on | Files | MB | Chats |
+|---|---|---|---|
+| 2026-12-31 | 0 | 0 | 0 |
+| 2027-01-01 | 42 | 4 | 8 |
+| 2027-01-07 | 1,785 | 381 | 221 |
+| 2027-01-15 | 4,153 | 810 | 493 |
+| 2027-01-30 | 11,601 | 3,021 | 924 |
+
+(Each row is the total due by then, not per run.) December added about 3.2 GB, so the folder should level off near
+that size.
 
 B. `claude_usage`: no change now. If it is ever needed: add `claude_usage_daily(day, runner, account, model, input,
 output, cache_read, cache_write, n)` rollups, roll up rows older than 90 days, delete detail, and make the scanner

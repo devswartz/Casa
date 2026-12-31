@@ -22,7 +22,7 @@
  *     sequence number is never used twice;
  *   - every compaction note, and the last message that was sent (usageMarks).
  * Every other table is left alone (sessions with their reports, turns, usage,
- * rate limits, files, hand offs).
+ * rate limits, hand offs). Attached files: src/claude-file-retention.ts.
  *
  * NO WAY BACK IN. casa drops a replayed runner event by its id (hasEvent), and
  * a deleted row's id is gone. claude_event_purges therefore keeps, per
@@ -54,24 +54,36 @@ export function migrateRetention(db: Database.Database): void {
 const TEAM_UNFINISHED = ['working', 'asking', 'waiting'];
 const list = (xs: readonly string[]) => xs.map((x) => `'${x}'`).join(', ');
 
-/** 1 when any session at or under `sid` is unfinished (the definition at the top). */
-const UNFINISHED_SQL = `
-  WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT c.id FROM claude_sessions c JOIN tree t ON c.parent_id = t.id)
-  SELECT 1 FROM tree t JOIN claude_sessions s ON s.id = t.id WHERE
-    s.status NOT IN ('done', 'error', 'fault', 'lost')
-    OR NOT (s.archived = 1 OR s.moved_to IS NOT NULL OR s.rotated_to IS NOT NULL
-      OR (s.parent_id IS NOT NULL AND COALESCE(s.team_state, '') IN (${list(FINISHED_STATES)})))
-    OR (s.parent_id IS NOT NULL AND COALESCE(s.team_state, '') IN (${list(TEAM_UNFINISHED)}))
-    OR s.team_wait > 0 OR s.resume_state IS NOT NULL
-    OR EXISTS (SELECT 1 FROM claude_pending p WHERE p.session_id = s.id)
-    OR EXISTS (SELECT 1 FROM claude_queue q WHERE q.session_id = s.id AND q.state IN ('queued', 'sending'))
-    OR EXISTS (SELECT 1 FROM claude_handoffs h WHERE h.state IN ('writing', 'running') AND s.id IN (h.old_id, h.new_id, h.writer_id, h.card_id))
-  LIMIT 1`;
+/** Point 2 of the definition, for the row called `s` (or NEW / OLD in a trigger): over, not merely closed. Never NULL. */
+export const overSql = (s: string) => `(${s}.archived = 1 OR ${s}.moved_to IS NOT NULL OR ${s}.rotated_to IS NOT NULL
+      OR (${s}.parent_id IS NOT NULL AND COALESCE(${s}.team_state, '') IN (${list(FINISHED_STATES)})))`;
+
+/** The session with everything under it, as `tree(id)`. Join it with CROSS JOIN: SQLite otherwise reads every session for each tree (110 ms on CT117). */
+export const TREE_SQL = 'WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT c.id FROM claude_sessions c JOIN tree t ON c.parent_id = t.id)';
+
+/** Why a session at or under `sid` is unfinished (the definition at the top), its own reason first; no row when all are finished. */
+const UNFINISHED_SQL = `${TREE_SQL}
+  SELECT why, id FROM (SELECT s.id AS id, CASE
+    WHEN s.status IN ('starting', 'running', 'waiting', 'idle') THEN 'a process is open'
+    WHEN s.status NOT IN ('done', 'error', 'fault', 'lost') THEN 'unknown status'
+    WHEN s.parent_id IS NOT NULL AND COALESCE(s.team_state, '') IN (${list(TEAM_UNFINISHED)}) THEN 'worker not finished'
+    WHEN NOT ${overSql('s')} THEN CASE WHEN s.parent_id IS NULL THEN 'still in the chat list' ELSE 'worker not finished' END
+    WHEN s.team_wait > 0 OR s.resume_state IS NOT NULL
+      OR EXISTS (SELECT 1 FROM claude_pending p WHERE p.session_id = s.id)
+      OR EXISTS (SELECT 1 FROM claude_queue q WHERE q.session_id = s.id AND q.state IN ('queued', 'sending'))
+      OR EXISTS (SELECT 1 FROM claude_handoffs h WHERE h.state IN ('writing', 'running') AND s.id IN (h.old_id, h.new_id, h.writer_id, h.card_id))
+      THEN 'something waits on it' END AS why
+    FROM tree t CROSS JOIN claude_sessions s ON s.id = t.id) WHERE why IS NOT NULL ORDER BY id = ? DESC LIMIT 1`;
+
+/** Null when this chat is over, with everything under it; otherwise why it is not. */
+export function whyUnfinished(db: Database.Database, sid: string): string | null {
+  if (!db.prepare('SELECT 1 FROM claude_sessions WHERE id = ?').get(sid)) return 'unknown chat';
+  const r = db.prepare(UNFINISHED_SQL).get(sid, sid) as { why: string; id: string } | undefined;
+  return !r ? null : r.id === sid ? r.why : 'a session under it is not finished';
+}
 
 /** Is this chat over, with everything under it? */
-export function isFinished(db: Database.Database, sid: string): boolean {
-  return !!db.prepare('SELECT 1 FROM claude_sessions WHERE id = ?').get(sid) && !db.prepare(UNFINISHED_SQL).get(sid);
-}
+export function isFinished(db: Database.Database, sid: string): boolean { return whyUnfinished(db, sid) === null; }
 
 /** What a walk down one session has met so far, newest first. */
 interface Walk { before: number; kinds: Set<string>; sent: boolean }
@@ -155,17 +167,24 @@ export function startEventPurge(db: Database.Database, keepDays: number, log: { 
     log[keepDays === 0 ? 'info' : 'error'](`claude: chat history is kept forever (CASA_CLAUDE_EVENT_KEEP_DAYS=${keepDays})`);
     return () => {};
   }
+  return startDaily(async (stop) => {
+    const t = Date.now();
+    try {
+      const r = await purgeEvents(db, keepDays, { stop });
+      log.info(`claude: deleted ${r.events} message event(s) older than ${keepDays} days from ${r.sessions} finished chat(s) in ${Math.round((Date.now() - t) / 1000)} s`);
+    } catch (e) {
+      log.error(`claude: deleting old chat history FAILED, will try again in a day: ${(e as Error)?.message ?? e}`);
+    }
+  }, o);
+}
+
+/** Runs `job` (which logs its own errors) some minutes after a start, then daily, never twice at once. Returns a stop function. */
+export function startDaily(job: (stop: () => boolean) => Promise<void>, o: { firstMs?: number; everyMs?: number } = {}): () => void {
   let running = false, stopped = false;
   const run = async () => {
     if (running || stopped) return;
     running = true;
-    const t = Date.now();
-    try {
-      const r = await purgeEvents(db, keepDays, { stop: () => stopped });
-      log.info(`claude: deleted ${r.events} message event(s) older than ${keepDays} days from ${r.sessions} finished chat(s) in ${Math.round((Date.now() - t) / 1000)} s`);
-    } catch (e) {
-      log.error(`claude: deleting old chat history FAILED, will try again in a day: ${(e as Error)?.message ?? e}`);
-    } finally { running = false; }
+    try { await job(() => stopped); } finally { running = false; }
   };
   const first = setTimeout(() => { void run(); }, o.firstMs ?? FIRST_MS);
   const daily = setInterval(() => { void run(); }, o.everyMs ?? DAY_MS);

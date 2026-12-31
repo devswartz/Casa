@@ -50,6 +50,7 @@ import { UsageService, UsageStore, type SessionMarks } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
 import { migrateRetention, purgeLine, purgedReplay, startEventPurge } from './claude-retention.js';
+import { FILE_GONE, migrateFileRetention, startFilePurge } from './claude-file-retention.js';
 import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
 import { capacityForecast, HOLD_MS, PUSH_GAP_MS, RATE_MS, type Forecast } from './claude-forecast.js';
 import { paceSummary } from './pace-summary.js';
@@ -378,6 +379,7 @@ export class ClaudeStore {
     // Migration: project leads and per-user view prefs (src/claude-groups.ts).
     migrateGroups(this.db);
     migrateRetention(this.db);
+    migrateFileRetention(this.db);
     // Migration: when Devon last looked at a session (the Needs-you cards).
     if (!new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name)).has('seen_at')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN seen_at INTEGER');
     // Migration: a manager's notify_devon card (claude-needs.ts).
@@ -661,11 +663,14 @@ export class ClaudeStore {
   }
 
   addFile(id: string, sid: string, name: string, mime: string, data: Buffer): void {
+    // A runner's replay must not bring back a file that was removed for its age.
+    if (this.file(id)?.removed_at != null) return;
     writeFileSync(join(this.filesDir, id), data, { mode: 0o600 });
     this.db.prepare('INSERT OR IGNORE INTO claude_files (id, session_id, name, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, sid, name, mime, data.length, Date.now());
   }
-  file(id: string): { id: string; session_id: string; name: string; mime: string; size: number } | null {
+  /** `removed_at`: deleted for its age, only the row is left (src/claude-file-retention.ts). */
+  file(id: string): { id: string; session_id: string; name: string; mime: string; size: number; removed_at: number | null; removed_days: number | null } | null {
     return (this.db.prepare('SELECT * FROM claude_files WHERE id = ?').get(id) as any) ?? null;
   }
 }
@@ -1348,7 +1353,9 @@ export class ClaudeHub {
       /** start_worker {machine}: the wait for a woken runner (REMOTE_WAKE_WAIT_MS) and its poll. */
       remoteWaitMs?: number; remotePollMs?: number; remoteStartWaitMs?: number;
       /** Days a finished chat keeps its messages (src/claude-retention.ts); absent = no purge runs (tests), 0 = forever. */
-      eventKeepDays?: number; logError?: (m: string) => void },
+      eventKeepDays?: number; logError?: (m: string) => void;
+      /** Days a finished chat keeps its attached files (src/claude-file-retention.ts); absent = no clean-up runs (tests), 0 = forever. */
+      fileKeepDays?: number },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -1363,6 +1370,7 @@ export class ClaudeHub {
     this.queueTimer.unref?.();
     this.backfillLostWorkers();
     if (deps.eventKeepDays != null) startEventPurge(store.db, deps.eventKeepDays, { info: deps.log, error: deps.logError ?? deps.log });
+    if (deps.fileKeepDays != null) startFilePurge(store.db, store.filesDir, deps.fileKeepDays, { info: deps.log, error: deps.logError ?? deps.log });
   }
 
   /**
@@ -2638,6 +2646,7 @@ export class ClaudeHub {
       if (typeof fid !== 'string' || !this.deps.signingSecret) return null;
       const f = this.store.file(fid);
       if (!f) return null;
+      if (f.removed_at != null) return { fid, name: f.name, mime: f.mime, size: f.size, removed: FILE_GONE(f.removed_days) };
       return { fid, name: f.name, mime: f.mime, size: f.size, url: signedPath(this.deps.signingSecret, `/api/v1/s/cfile/${fid}`, this.deps.urlTtlSec ?? 1800) };
     };
     if (e.k === 'show') return { ...e, file: url(e.fid) };

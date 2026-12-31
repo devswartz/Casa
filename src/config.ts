@@ -273,6 +273,8 @@ export const env = {
   claudeDefaultMode: process.env.CASA_CLAUDE_DEFAULT_MODE ?? 'bypassPermissions',
   /** Days a FINISHED chat keeps its messages; 0 = forever (src/claude-retention.ts says what finished means). */
   claudeEventKeepDays: num(process.env.CASA_CLAUDE_EVENT_KEEP_DAYS, 30),
+  /** Days a FINISHED chat keeps its attached files; 0 = forever (src/claude-file-retention.ts). */
+  claudeFileKeepDays: num(process.env.CASA_CLAUDE_FILE_KEEP_DAYS, 30),
 
   // Assistant
   anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',

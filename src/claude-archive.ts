@@ -20,7 +20,8 @@
  *   claude_event_purges    rows deleted (src/claude-retention.ts: what was deleted for its age).
  *   claude_pending         rows deleted.
  *   claude_files           rows deleted, and casa's stored copies of those
- *                          attachments under <data>/claude-files.
+ *                          attachments under <data>/claude-files (a file that
+ *                          src/claude-file-retention.ts removed has only a row).
  *   claude_turns           KEPT, session_id set to DELETED_SID: per-turn usage
  *                          is history, and session_id is NOT NULL, so the link
  *                          is replaced rather than nulled.

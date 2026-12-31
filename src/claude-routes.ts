@@ -21,6 +21,7 @@ import { isFable,
 } from './claude.js';
 import { hideAgentsPref, leadProblem, normaliseHideAgents, setHideAgentsPref, setProjectLead } from './claude-groups.js';
 import { archivePlan, oldFinishedWorkers, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
+import { FILE_GONE } from './claude-file-retention.js';
 
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -1178,6 +1179,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       return reply.code(403).send({ error: 'bad_signature' });
     }
     const f = hub.store.file(id);
+    if (f?.removed_at != null) return reply.code(410).send({ error: 'removed', detail: FILE_GONE(f.removed_days) });
     const path = join(hub.store.filesDir, id);
     if (!f || !existsSync(path)) return notFound(reply);
     reply.headers(fileHeaders(f.mime, f.name));

@@ -1240,7 +1240,7 @@ for (const prob of claudeWake.problems) app.log.error(`CASA_CLAUDE_WAKE: ${prob}
 const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtureFile : k === 'CASA_CLAUDE_RUNNERS' ? env.claudeRunners : undefined))
   ? new ClaudeHub(new ClaudeStore(env.dataDir), claudeRunners.entries, {
       push, audit, log: (m) => app.log.info(m), signingSecret: env.signingSecret, urlTtlSec: env.assetUrlTtlSec, tz: env.tz,
-      eventKeepDays: env.claudeEventKeepDays, logError: (m) => app.log.error(m),
+      eventKeepDays: env.claudeEventKeepDays, fileKeepDays: env.claudeFileKeepDays, logError: (m) => app.log.error(m),
       defaultMode: env.claudeDefaultMode, build: loadBuildInfo(), wake: claudeWake.entries, wakeProblems: claudeWake.problems,
       // casa's own magic packet and LAN probe (src/wol.ts): the path that still works with every relay runner down.
       wakeDirect: env.claudeWakeDirect ? (a) => sendWakeDirect(a) : null, probeDirect: env.claudeWakeDirect ? (ip) => probeDirect(ip) : null,

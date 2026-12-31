@@ -141,6 +141,8 @@ export function diffHtml(a, b, ctx = 2, max = 200) {
 // ------------------------------------------------------------------- media ---
 export function mediaHtml(f, caption) {
   if (!f) return '<div class="cmedia gone">File unavailable</div>';
+  // Deleted for its age (src/claude-file-retention.ts): the server says so in plain words.
+  if (f.removed) return `<div class="cmedia gone">${esc(f.removed)}${caption ? `: ${esc(caption)}` : ''}</div>`;
   const cap = caption ? `<figcaption>${esc(caption)}</figcaption>` : '';
   const open = `<a class="copen" href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.name)}</a>`;
   if (/^image\//.test(f.mime)) {
@@ -283,7 +285,7 @@ function itemHtml(ev, log, now) {
   const e = ev.e;
   switch (e.k) {
     case 'user': {
-      const imgs = (e.images_meta || []).filter(Boolean).map((f) => `<img src="${esc(f.url)}" alt="">`).join('');
+      const imgs = (e.images_meta || []).filter(Boolean).map((f) => (f.removed ? mediaHtml(f) : `<img src="${esc(f.url)}" alt="">`)).join('');
       const files = (e.files || []).map((p) => `<span class="chipf">${svg('attach_file')}${esc(base(p))}</span>`).join('');
       // An agent's nudge (agent-c6 through the admin API) is labelled, never passed off as Devon's.
       const who = e.agent ? `<div class="cfrom">From ${esc(e.agent)}</div>` : '';
