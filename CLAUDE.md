@@ -91,8 +91,8 @@ New projects need no restart: the Claude page's Projects → New project, or
 README "Adding a project live"). Never hand-edit a runner's config.jsonc for it. Agent API calls carry
 `{"from":"agent","as":"<name>"}`. Account policy: there is NO default account
 on any PC; every new session is picked by one rule that knows no account by name, only whether it has a 5-hour window (2026-12-28; work has one, stavro and personal do not and are treated the same). Hard gates: 5h < 92 % (workers prefer < 85 %), week < 97 %, 99.5 % within 12 h of reset, +1.5 % 5h per session started in the last 5 min. Then: a 5h window heading for 90 % goes last (spill before a cut-off); a week resetting within 24 h with more than 2 % unused goes first; then the account with a 5h window (work), unless its week is more than 5 % ahead of its pace; the rest by unused week per hour left, running sessions counted, so stavro and personal share evenly. Usage alert: ONE push from casa, only when all accounts TOGETHER are short (none has room, or the last 72 h's demand outruns what is left within 3 days), held 10 min, at most every 12 h; one full account never pushes; accounts that cannot be counted are named on the pace card. Runners send no alerts of their own: deploy casa before updating them. Weekly allowances are measured by casa from every machine's use (`src/allowance.ts`; fallback 1, or 2 without a 5h window; override `CASA_CLAUDE_ALLOWANCE` in casa's `.env`); what a runner sends is ignored. Simulator: runner/scripts/account-sim.mjs. Stale accounts probed first; unknown only when nothing
-known has room (least recently used, then alphabetical); both over -> refused
-with reasons. Env `CASA_ACCOUNT_*` on the runner tunes it. Managers' own
+known has room (least recently used, then alphabetical); none left: a worker is
+refused with reasons; phone and manager sessions start on the first to reset. Env `CASA_ACCOUNT_*` on the runner tunes it. Managers' own
 sessions stay sticky. An account with no token on a PC is simply unavailable there. `/runners/<r>/worker-account {"mode":"auto"}` (or an
 account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 
@@ -146,23 +146,22 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 | Vault, read-only for agents | `docs/vault.md`; workers `casa-vault search/get … --field f` (on PATH in team sessions on every runner), managers `mcp__casa__vault_search` (names only); server login only in CT117 `secrets/vault.json`; never print a secret, pipe it into the file/command |
 | Machine locks (screen, gpu, quiet PC) | `docs/ops/machine-lock.md`; workers `casa-lock run --machine homepc --lock screen --reason … -- <cmd>`, managers `mcp__casa__machine_lock`; use it instead of messages between managers |
 
-## Open items (as of 2026-12-09)
+## Open items (as of 2026-12-31)
 
 - **Vida's Pocket ID account**: Devon's step (credential).
 - **Place-alert toggles**: Devon to set.
 - **App Store 1.0.1 build 79 is READY_FOR_SALE** (released); Devon then set the
   app to Removed From Sale on his request (updates still reach existing installs).
   **1.0.2 build 103** is READY_FOR_SALE (released; reviewSubmission 08f7d26d).
-  **1.0.3 build 107** (share extension) submitted (reviewSubmission 24714224,
-  WAITING_FOR_REVIEW).
+  **1.0.3 build 107** (share extension) submitted 2026-12-17 (reviewSubmission
+  24714224, WAITING_FOR_REVIEW then).
 - **Heavy work belongs on homepc** (CT105 froze on a Stavro ffmpeg 2026-12-17).
   Runner memory caps are `memoryCaps` in config.jsonc; wake has fallback relays
   via `CASA_CLAUDE_WAKE`; `start_worker` accepts `machine:"homepc"`.
-- **Work PC runner is online** (Devon's rule, 2026-12-24): Casa work runs there
-  only outside 6am-3pm US Central and must not bog the PC; heavy jobs stay on
-  homepc. Limits there: `maxWorkers` 2, `selfMax` 2.
-- homepc asleep and behind; updates when it wakes. iPad layout unchecked by Devon.
-- **Play on TV** and the "it's ready" push are not built.
+- **Work PC** (Devon's rule): use it only outside 6am-3pm US Central, for light
+  work that does not bog the PC; never work around its
+  endpoint security. Limits there: `maxWorkers` 2, `selfMax` 2.
+- The "it's ready" push is not built. iPad layout unchecked by Devon.
 - Nits: "1 chapters" pluralisation; place-alerts subtitle clipped.
 - Windows runner task needs re-install on homepc and work PC to get the 5-minute restart trigger (Devon's step); homepc runner was dead 2026-12-02 16:22 to 2026-12-03 16:19 (killed externally, 0xC000013A).
 - Unverified: Windows stay-awake never checked on a real PC (`powercfg /requests`).
