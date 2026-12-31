@@ -83,18 +83,18 @@ test('a held phone that answers is asked every 20 min, confirmed each time, neve
   assert.equal(h.probe.keep_pending, 0);
 });
 
-test('unanswered keep-ups are NOT evidence: two then they stop; the sparse probe still decides offline on its usual clock', async () => {
+test('unanswered keep-ups are NOT evidence: two then they stop; the sparse probe takes over, offline at 12 h of silence', async () => {
   const r = rig({ answer: false });
   r.contact();
   await run(r, T0 + 2 * HOUR + 59 * MIN);
   assert.deepEqual(r.keeps().map((p) => (p.at - T0) / MIN), [20, 40], 'two keep-ups, then nothing until the phone is heard from');
   assert.equal(r.ph.judgement('vida').offline, false, 'unanswered keep-ups never make anyone offline');
   assert.equal(r.ph.probeOf('vida').pending, 0, 'keep-ups are not pending probes');
-  // The sparse probe takes over exactly as before: 3 h, then 3 h more, + grace.
-  await run(r, T0 + 6 * HOUR + 9 * MIN);
+  // The sparse probe takes over at 3 h, then 3 h more; offline waits for 12 h of silence.
+  await run(r, T0 + 12 * HOUR - 2 * MIN);
   assert.equal(r.sched().length, 2);
-  assert.equal(r.ph.judgement('vida').offline, false, 'still inside the answer grace');
-  await run(r, T0 + 6 * HOUR + 11 * MIN);
+  assert.equal(r.ph.judgement('vida').offline, false, 'not before 12 h');
+  await run(r, T0 + 12 * HOUR + MIN);
   const j = r.ph.judgement('vida');
   assert.equal(j.offline, true, 'a phone that stopped answering is shown offline: the fault stays visible');
   assert.equal(j.since_ms, T0);

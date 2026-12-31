@@ -28,7 +28,7 @@ person reads. A person is either:
   a simple time. A parked or held person looks exactly like this. They are
   never greyed and get no extra status words.
 - **Disconnected**, only on real evidence. A greyed pin and **one plain line**:
-  - "Vida's phone is offline since 3:12 PM", or
+  - "Vida's phone is offline since yesterday at 3:12 PM", or
   - "Vida's location is turned off", when her phone itself said the permission
     is no longer Always.
 
@@ -50,11 +50,25 @@ app version) goes to `GET /api/v1/health` → `phone_health` and the server log.
    than Always, and there is no fresh fix (While Using with the app open still
    draws a live pin). Shown as "location is turned off". The episode is dated
    from the **first** bad report, so it alerts once, not once per contact.
-2. **Probes went unanswered.** At least 2 *scheduled* probes have been sent
-   since the phone was last heard from (any contact answers every probe), and
-   the 2nd is at least 10 min old. If the last report said Low Power Mode or
-   Background App Refresh off, iOS may withhold the probe, so **4** are needed
-   (about a day while resting). "Since" is the last contact.
+2. **Nothing heard for 12 h, and probes went unanswered.** Both are needed.
+   12 h (`SILENT_MS`) counts from the last contact or fix, held at a place or
+   not. At least 2 *scheduled* probes have been sent since then (any contact
+   answers every probe), and the 2nd is at least 10 min old. If the last report
+   said Low Power Mode or Background App Refresh off, iOS may withhold the
+   probe, so **4** are needed (about a day while resting). "Since" is when the
+   phone was last heard from.
+
+**Why 12 h** (2026-12-30). Until then the unanswered probes were enough: about
+2 h of silence for a phone not at a saved place. Devon kept getting offline
+alerts for phones that were fine. In 7 days casa sent 7 offline pushes; 3 were
+proven wrong by data the phone uploaded later, the other 4 phones answered by
+themselves hours later. iOS delays silent pushes, and the app's uploads can
+wait for hours, so an unanswered probe is not proof. Each late answer also sent
+"back online" and started a new episode. Measured over 2026-12-11 to
+2026-12-30, both phones together: 25 silences over 2 h, 17 over 3 h, the
+longest 10.1 h, none over 12 h. 12 h is also the Map's own held fuse. The cost:
+a phone that really dies is pushed after 12 h, not 2 h. It is visible sooner on
+the Map: a phone not held at a place looks old after 45 min.
 
 These are **never** offline:
 
@@ -110,8 +124,7 @@ waiting:
   apply.
 - **Not evidence when unanswered.** iOS may withhold background pushes. A
   keep-up is never `pending`; after 2 unanswered it stops until the phone is
-  heard from again, and the sparse probe (3 h, 3 h, 6 h …) decides "offline"
-  exactly as before. A keep-up is never sent while a sparse probe is pending.
+  heard from again, and the sparse probe (3 h, 3 h, 6 h …) takes over. A keep-up is never sent while a sparse probe is pending.
 - A **confirmation** is any contact while held from a phone whose report vouches
   for the hold (`PhoneHealth.noteContact`, read after the batch's points and
   events are stored, so an exit in the same batch has already ended the hold).
@@ -126,8 +139,8 @@ it, **"Still there at 9:40 AM"**; your own row says
 `keep_up_due`, `saving_power`, `probe.keep_pending`, `probe.last_keep_ms`.
 
 Faults stay visible: a phone that stops answering still goes stale after the
-12 h held fuse (counted from its last contact) and offline after the sparse
-probes; "location is turned off" still comes from the phone's own report.
+12 h held fuse (counted from its last contact) and offline at the same 12 h
+once the sparse probes are unanswered too; "location is turned off" still comes from the phone's own report.
 
 **What the 1.0.2 app cannot do: send new coordinates.** Its check-in answer is
 an events-only batch: `prepareCheckin()` re-arms the collector and heals the
@@ -204,13 +217,18 @@ The probe is a self-heal, not just a question.
 
 ## The alert
 
-The alert is "Vida's phone has gone offline (last seen 3:12 PM)." or "Vida's
-location is turned off."; when it clears: "Vida's phone is back online".
+The alert is "Casa hasn't heard from Vida's phone since yesterday at 3:12 PM."
+(12 h, see above) or "Vida's location is turned off." (at once); when it clears: "Vida's phone is back online".
 
 - **Per viewer, per person, default ON.** The switch is in Smart alerts as
   "Phone offline" (`PUT /api/v1/smart-alerts {person, kind:"offline", on}`;
   stored in `phone_offline_pref`, where a row exists only once someone turns
-  it off). Nobody is ever told about their own phone.
+  it off).
+- **The person themself** gets a different one, "Casa hasn't heard from your
+  phone since yesterday at 3:12 PM. Open CasaHub to fix it.", after the same
+  12 h of silence. It needs no probes, so it also covers old builds. Once per
+  silence, no reminders (it was 3 h, with a reminder every 24 h, until
+  2026-12-30).
 - **Some people are never told** (Devon, 2026-12-30: Vida). A user listed in
   `CASA_PHONE_ALERTS_NEVER` (default `vida`; `none` = nobody) never gets the
   offline, location-off or back-online push, the "Casa hasn't heard from your
@@ -267,7 +285,7 @@ on a phone. Line references are for this branch's `ios/Casa`.
 | Device reboot | **OK** | CLMonitor conditions and `departureAnchor` (UserDefaults) persist. SLC and regions are believed to survive a reboot. |
 | Relaunch before first unlock | **Fixed** | Before: the credential (AfterFirstUnlock) was unreadable, so that process dropped every SLC delivery, never built the monitor, never re-armed after unlock, and wrote defaults it could not read. Now `rearm` waits, `attach()` skips the write, and an unlock observer re-arms. Whether iOS launches apps in that window at all is uncertain. |
 | Terminated by the system | **OK**, residual **fixed** | Relaunch → `start`/`rearm`; CLMonitor events are redelivered. A process that died mid-drive left the parked phone with no departure circle. The probe self-heal now arms one. |
-| User force-quit | **Gap, unfixable** | Apple documents that silent pushes and BG refresh are not delivered to a force-quit app. Whether region and SLC events still relaunch it is **uncertain** (ambiguous docs). Server effect: probes go unanswered → offline after hours, which is honest, because it is not reporting. |
+| User force-quit | **Gap, unfixable** | Apple documents that silent pushes and BG refresh are not delivered to a force-quit app. Whether region and SLC events still relaunch it is **uncertain** (ambiguous docs). Server effect: probes go unanswered → offline after 12 h, which is honest, because it is not reporting. |
 | Always → While Using → Always | **Fixed** | The downgrade correctly stops everything. Going back to Always in Settings left the collector dark until the app was opened. A probe now relaunches, re-arms and heals the departure circle. |
 | Precise Location off | **Fixed** (visibility); **unfixable** (geofences) | iOS gives no region monitoring with approximate location. The departure `.unmonitored` event used to be ignored, so the envelope still said armed; it now records `departure_unarmed unmonitored`. `precise: false` is in health. |
 | Low Power Mode | **OK** for tracking; **unfixable** for probes | SLC and regions keep working (believed). BG refresh and silent pushes may be withheld. That is reported (`low_power`, `background_refresh`), and the server then needs 4 unanswered probes instead of 2. |
@@ -287,7 +305,8 @@ Code paths: `CollectorController.start()` → `rearm()` → `startMonitorLoop()`
 | first probe | 3 h held / 1 h not held |
 | backoff cap | 12 h |
 | answer grace | 10 min |
-| offline after | 2 unanswered scheduled probes (4 with Low Power Mode / BAR off) |
+| offline after | 12 h of silence and 2 unanswered scheduled probes (4 with Low Power Mode / BAR off) |
+| the person's own push after | 12 h of silence |
 | daily cap | 10 probes |
 | on demand | 30 min silence, 30 min gap |
 | keep-up while held | 20 min (`CASA_KEEP_UP_MIN`), 60 min saving power, stop after 2 unanswered, 80 a day (a full day at 20 min is 72) |

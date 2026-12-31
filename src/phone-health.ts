@@ -24,14 +24,16 @@
  *     silence is vouched for (`presence().held`).
  *
  * USER-FACING THERE ARE ONLY TWO LOOKS (Devon, 2026-12-04): normal, or
- * offline with one plain line ("Vida's phone is offline since 3:12 PM" /
+ * offline with one plain line ("Vida's phone is offline since yesterday at 3:12 PM" /
  * "Vida's location is turned off"). Every technical state, cause and probe
  * result stays in `health()` (GET /api/v1/health) and the log.
  *
  * FAIL CLOSED. "Offline" needs one of:
  *  - the phone's own last report says location permission is not Always;
- *  - OFFLINE_PROBES scheduled probes sent since the last contact, the newest
- *    at least ANSWER_GRACE_MS old, and none answered (any contact counts).
+ *  - nothing at all heard from the phone for SILENT_MS (12 h), AND the
+ *    scheduled probes sent since then unanswered (any contact counts). An
+ *    unanswered probe alone proves nothing: iOS withholds silent pushes for
+ *    hours from a phone that is perfectly fine (see SILENT_MS).
  * An old build, APNs not configured, or no registered device can never be
  * declared offline by probes: it reads as normal here, and `health()` says
  * why ("unknown: app needs update", "probe not possible: …").
@@ -46,23 +48,28 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 
 /**
- * TELL THE PERSON THEIR OWN PHONE WENT SILENT (2026-12-07; investigation
- * docs/investigations/devon-ha-tracker-unavailable-2026-12-07.md). Devon's
- * collector stopped for ~34 h and nobody was told: the evidence-based
- * "offline" alert above can never fire for a build that sends no heartbeat
- * ("unknown: app needs update", fail closed), and it only ever goes to the
- * OTHER people, never to the owner of the phone, who is the one who can fix it.
+ * HOW LONG A PHONE MUST BE SILENT BEFORE ANYBODY IS TOLD: 12 h, one number for
+ * everyone and every push here (Devon, 2026-12-30: "why I keep getting phone
+ * offline notifications").
  *
- * This one is deliberately simpler: no probes, no evidence beyond silence.
- * After SELF_SILENT_MS without any contact from casa's collector, the person
- * gets ONE push ("Casa hasn't heard from your phone since 9:05 AM. Open
- * CasaHub to fix it."), then at most one reminder per selfRemindMs while the
- * same silence lasts. A phone parked at a saved place (held) is quiet by
- * design overnight (6-10 h measured, see HELD_MAX_MS in src/people.ts), so
- * while held it waits for the map's own held fuse (12 h): the moment the map
- * greys the person out is the moment they are told, never routinely at night.
+ * Until then two unanswered probes were enough, about 2 h for a phone not at a
+ * saved place, and the owner was told after 3 h. But iOS delays silent pushes
+ * and the app's own uploads can wait for hours, so healthy phones were called
+ * offline, answered late, were called back online, and it began again: 7 false
+ * or unprovable alerts in a week. Measured 2026-12-11 to 2026-12-30 on both
+ * phones: 25 silences over 2 h, the longest 10.1 h, none over 12 h.
+ *
+ * The same length as the Map's held fuse (HELD_MAX_MS, src/people.ts). A phone
+ * that is not held already looks old on the Map after `staleMs`, so a shorter
+ * silence is visible there; it is just not pushed.
+ *
+ * Two pushes use it, each once per silence:
+ *  - to the OTHERS: offline, on the evidence in judge();
+ *  - to the PERSON THEMSELF (2026-12-07, docs/investigations/
+ *    devon-ha-tracker-unavailable-2026-12-07.md): silence alone, no probes, so
+ *    it also works for a build that cannot answer them. They can fix it.
  */
-export const SELF_SILENT_MS = 3 * HOUR;
+export const SILENT_MS = 12 * HOUR;
 
 /*
  * KEEPING A PARKED PHONE CURRENT (Devon, 2026-12-11: "I can't have location
@@ -85,7 +92,7 @@ export const SELF_SILENT_MS = 3 * HOUR;
  * pushes (budget, Low Power Mode), so a keep-up never counts towards
  * "offline": it is not `pending`. After KEEP_UP_UNANSWERED unanswered keep-ups
  * it stops until the phone is heard from again, leaving iOS's push budget to
- * the sparse scheduled probes, which still decide "offline" exactly as before.
+ * the sparse scheduled probes, which still decide "offline".
  *
  * Power: every KEEP_UP_SAVING_MS instead when the last report said Low Power
  * Mode, background refresh off, or battery at/below KEEP_UP_LOW_BATTERY and
@@ -112,22 +119,15 @@ export interface PhoneHealthCfg {
   probeMaxGapMs: number;
   /** A probe younger than this has not had its chance to be answered. */
   answerGraceMs: number;
-  /** Unanswered scheduled probes needed before "offline". */
+  /** Unanswered scheduled probes needed, besides `silentMs`, before "offline". */
   offlineProbes: number;
   /** Probes (scheduled + on demand) per person per rolling day. */
   probeDayMax: number;
   /** On demand: only after this much silence, and this long since the last probe. */
   demandSilenceMs: number;
   demandGapMs: number;
-  /**
-   * "Your phone has gone silent", told to the PERSON THEMSELF: after this
-   * much silence from casa's own collector... (see `selfSilentDue`).
-   */
-  selfSilentMs: number;
-  /** ...but while the last fix is held at a saved place / armed stop, not before this (the map's held fuse). */
-  selfHeldMs: number;
-  /** At most one reminder per this, per silence. */
-  selfRemindMs: number;
+  /** Nobody is told a phone is offline or silent before this much silence. See SILENT_MS. */
+  silentMs: number;
   /** Keep-up check-in cadence while held (0 = off). See KEEP_UP_MS. */
   keepUpMs: number;
   /** ...while the phone is saving power (Low Power Mode, BAR off, low battery). */
@@ -150,9 +150,7 @@ export const PHONE_HEALTH_DEFAULTS: PhoneHealthCfg = {
   probeDayMax: 10,
   demandSilenceMs: 30 * MIN,
   demandGapMs: 30 * MIN,
-  selfSilentMs: SELF_SILENT_MS,
-  selfHeldMs: 12 * HOUR,
-  selfRemindMs: 24 * HOUR,
+  silentMs: SILENT_MS,
   keepUpMs: KEEP_UP_MS,
   keepUpSavingMs: KEEP_UP_SAVING_MS,
   keepUpDayMax: 80,
@@ -214,7 +212,7 @@ export type ConnState =
   | 'quiet'        // silent, not yet evidence of anything
   | 'unknown'      // silent and the build cannot answer probes / probes impossible
   | 'location_off' // the phone said its permission is not Always
-  | 'offline';     // probes unanswered
+  | 'offline';     // silent for silentMs and probes unanswered
 
 export interface Judgement {
   state: ConnState;
@@ -242,6 +240,10 @@ export interface JudgeInput {
   probe_blocked: string | null;
   cfg: PhoneHealthCfg;
 }
+
+/** Newest sign of life: a contact or a fix. -Infinity when never heard from. */
+const heardMs = (i: { last_contact_ms: number | null; last_fix_ms: number | null }): number =>
+  Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
 
 /** Pure. The one place the state is decided. */
 export function judge(i: JudgeInput): Judgement {
@@ -275,7 +277,8 @@ export function judge(i: JudgeInput): Judgement {
       reasons: r, needs_update: needsUpdate };
   }
 
-  // Evidence 2: scheduled probes went unanswered (any contact since resets them).
+  // Evidence 2: silent for silentMs, and scheduled probes went unanswered (any
+  // contact since resets them). Neither is enough alone.
   // Low Power Mode or Background App Refresh off at the last report: iOS may
   // withhold silent pushes, so an unanswered probe is weaker evidence. Two
   // more are needed (about a day while resting) rather than never deciding:
@@ -286,10 +289,12 @@ export function judge(i: JudgeInput): Judgement {
   const need = i.cfg.offlineProbes + (suppressed ? 2 : 0);
   // (A newer probe past the Nth must not reopen the grace: once the Nth has
   // had its chance, it stays offline until the phone is heard from.)
-  if (!needsUpdate && (p.pending > need || (p.pending === need
-    && p.last_sched_ms !== null && i.now - p.last_sched_ms >= i.cfg.answerGraceMs))) {
-    return { state: 'offline', offline: true, since_ms: i.last_contact_ms ?? i.last_fix_ms,
-      reasons: [`${p.pending} check-in probes unanswered`, ...r], needs_update: false };
+  if (p.pending > 0) r.unshift(`${p.pending} check-in probe${p.pending === 1 ? '' : 's'} unanswered`);
+  const heard = heardMs(i);
+  if (!needsUpdate && Number.isFinite(heard) && i.now - heard >= i.cfg.silentMs
+    && (p.pending > need || (p.pending === need
+      && p.last_sched_ms !== null && i.now - p.last_sched_ms >= i.cfg.answerGraceMs))) {
+    return { state: 'offline', offline: true, since_ms: heard, reasons: r, needs_update: false };
   }
 
   if (needsUpdate) return { state: 'unknown', offline: false, since_ms: null, reasons: r, needs_update: true };
@@ -308,7 +313,7 @@ export function probeDue(i: JudgeInput, held: boolean): boolean {
   if (i.health.authorization !== null && !ALWAYS.has(i.health.authorization)) return false; // already known
   if (i.last_fix_ms !== null && now - i.last_fix_ms <= cfg.staleMs) return false;
   const base = held ? cfg.restProbeMs : cfg.looseProbeMs;
-  const heard = Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
+  const heard = heardMs(i);
   if (!Number.isFinite(heard)) return false;
   if (p.day.filter((t) => now - t < 24 * HOUR).length >= cfg.probeDayMax) return false;
   if (p.pending === 0) return now - heard >= base;
@@ -354,7 +359,7 @@ export function keepUpDue(i: JudgeInput, held: boolean): boolean {
   return true;
 }
 
-/** The one plain line, or null. `clock` → "3:12 PM". */
+/** The one plain line, or null. `clock` → "3:12 PM", or "yesterday at 3:12 PM" (sinceWord). */
 export function offlineLine(first: string, j: Judgement, clock: (ms: number) => string): string | null {
   if (!j.offline) return null;
   if (j.state === 'location_off') return `${first}'s location is turned off`;
@@ -388,21 +393,14 @@ export interface PhoneHealthDeps {
   now?: () => number;
 }
 
-/**
- * Pure: is the "your phone is silent" push owed now? `told` is the last time
- * it was sent for THIS silence (same last contact), or null.
- */
+/** Pure: is the person's own phone silent long enough to tell them? */
 export function selfSilentDue(i: {
-  now: number; casa: boolean; paused: boolean; held: boolean;
-  last_contact_ms: number | null; last_fix_ms: number | null; told_ms: number | null; cfg: PhoneHealthCfg;
+  now: number; casa: boolean; paused: boolean;
+  last_contact_ms: number | null; last_fix_ms: number | null; cfg: PhoneHealthCfg;
 }): boolean {
   if (!i.casa || i.paused) return false;
-  const heard = Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
-  if (!Number.isFinite(heard)) return false; // never set up: nothing went silent
-  const silence = i.now - heard;
-  const need = i.held ? Math.max(i.cfg.selfSilentMs, i.cfg.selfHeldMs) : i.cfg.selfSilentMs;
-  if (silence <= need) return false;
-  return i.told_ms === null || i.now - i.told_ms >= i.cfg.selfRemindMs;
+  const heard = heardMs(i);
+  return Number.isFinite(heard) && i.now - heard >= i.cfg.silentMs; // never set up: nothing went silent
 }
 
 const firstName = (n: string) => String(n ?? '').trim().split(/\s+/)[0] || String(n ?? '');
@@ -601,7 +599,7 @@ export class PhoneHealth {
     const pc = this.deps.people.list().find((p) => p.key === person);
     const j = this.judgement(person);
     if (!pc || !j || !j.offline) return { offline: false, line: null, since_ms: null };
-    return { offline: true, line: offlineLine(firstName(pc.name), j, this.clock), since_ms: j.since_ms };
+    return { offline: true, line: offlineLine(firstName(pc.name), j, (ms) => this.sinceWord(ms)), since_ms: j.since_ms };
   }
 
   // ----------------------------------------------------------- probes ---
@@ -643,7 +641,7 @@ export class PhoneHealth {
     const i = this.input(person);
     if (!i || !i.casa || i.paused || i.probe_blocked) return false;
     if (i.health === null || i.health.heartbeat === null) return false;
-    const heard = Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
+    const heard = heardMs(i);
     if (!Number.isFinite(heard) || i.now - heard < this.cfg.demandSilenceMs) return false;
     if (i.probe.last_sent_ms !== null && i.now - i.probe.last_sent_ms < this.cfg.demandGapMs) return false;
     if (i.probe.day.filter((t) => i.now - t < 24 * HOUR).length >= this.cfg.probeDayMax) return false;
@@ -709,7 +707,7 @@ export class PhoneHealth {
     const mod = this.minuteOfDay(now);
     const title = j.state === 'location_off'
       ? `${first}'s location is turned off.`
-      : `${first}'s phone has gone offline${j.since_ms !== null ? ` (last seen ${this.clock(j.since_ms)})` : ''}.`;
+      : `Casa hasn't heard from ${first}'s phone since ${this.sinceWord(j.since_ms!, now)}.`;
     for (const v of this.audience(pc)) {
       const done = this.db.prepare('SELECT 1 FROM phone_offline_fired WHERE person=? AND episode=? AND viewer=?').get(pc.key, episode, v.user);
       if (done) continue;
@@ -722,16 +720,14 @@ export class PhoneHealth {
 
   /**
    * "Casa hasn't heard from your phone since …", to the person themself (see
-   * SELF_SILENT_MS). Honours their own switch for themself (phone_offline_pref
+   * SILENT_MS), once per silence. Honours their own switch for themself (phone_offline_pref
    * viewer = person, default on), quiet hours (deferred, not dropped) and the
    * alert mode. Settles the moment the phone is heard from.
    */
   private async selfSilent(pc: { key: string }, i: JudgeInput): Promise<void> {
     if (this.deps.mode === 'off') return;
-    const heard = Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
-    const row = this.db.prepare('SELECT silence_ms, told_ms FROM phone_silent_told WHERE person=?').get(pc.key) as { silence_ms: number; told_ms: number } | undefined;
-    const told = row && row.silence_ms === heard ? row.told_ms : null;
-    if (!selfSilentDue({ ...i, told_ms: told })) return;
+    const heard = heardMs(i);
+    if (!selfSilentDue(i) || this.selfTold(pc.key, heard) !== null) return;
     if (!this.alertOn(pc.key, pc.key)) return;
     if (inQuiet(this.deps.quietOf(pc.key), this.minuteOfDay(i.now))) { this.counts.alerts_deferred += 1; return; }
     // Marked before the send: a failing APNs must not turn into a push a minute.
@@ -797,7 +793,7 @@ export class PhoneHealth {
       return {
         person: pc.key, state: j.state, offline: j.offline, since_ms: j.since_ms, reasons: j.reasons,
         needs_update: j.needs_update, last_contact_ms: i.last_contact_ms, last_fix_ms: i.last_fix_ms,
-        held: i.held, self_told_ms: this.selfTold(pc.key, Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity)),
+        held: i.held, self_told_ms: this.selfTold(pc.key, heardMs(i)),
         last_checkin_ms: i.probe.last_checkin_ms, confirmed_ms: this.confirmedAt(pc.key),
         keep_up_due: keepUpDue(i, i.held), saving_power: savingPower(i.health, this.cfg),
         probe: { ...i.probe, day: i.probe.day.length, keep_day: i.probe.keep_day.length },

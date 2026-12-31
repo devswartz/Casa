@@ -9,7 +9,7 @@
  * (probes, health, causes) is ever shown on the Map.
  */
 
-/** The line ("Vida's phone is offline since 3:12 PM"), or null when normal. */
+/** The line ("Vida's phone is offline since yesterday at 3:12 PM"), or null when normal. */
 export function offlineLine(p) {
   if (!p || p.paused || p.is_me) return null;
   const c = p.connection;

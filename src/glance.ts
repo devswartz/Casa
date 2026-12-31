@@ -79,7 +79,7 @@ function etaWords(e: GlanceEta): string {
 /** One row's words. Pure. */
 export function glanceItem(x: PersonLive, opts: {
   isMe: boolean; now: number; clock: (ms: number, now: number) => string; eta: GlanceEta | null;
-  /** Phone health's one plain line ("Vida's phone is offline since 3:12 PM"), or null/absent: normal. */
+  /** Phone health's one plain line ("Vida's phone is offline since yesterday at 3:12 PM"), or null/absent: normal. */
   offline?: string | null;
 }): GlanceItem {
   const { now, clock } = opts;

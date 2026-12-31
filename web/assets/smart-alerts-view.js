@@ -77,7 +77,7 @@ export function smartHtml(d, note = null) {
     <section class="ucard palerts"><h3><b>How these work</b></h3>
       <p class="usrc"><b>Soon</b> is a rough estimate from distance and recent speed, sent once per trip, only while they are clearly driving toward the place.
       <b>Hasn’t left</b> is sent once a day (or once a stay). <b>Somewhere new</b> means stopped 15+ minutes somewhere not visited in the chosen days, and names only the nearest saved place.
-      ${d.offline ? '<b>Phone offline</b> (on unless you turn it off) is sent once when casa is sure their phone stopped reporting, or that location was turned off; you hear again when it is back.' : ''}
+      ${d.offline ? '<b>Phone offline</b> (on unless you turn it off) is sent once when Casa has heard nothing from their phone for 12 hours, or when location was turned off; you hear again when it is back.' : ''}
       ${d.options?.quiet ? '<b>Phone gone quiet</b> means no location update while they were on the move or away from a saved place; you hear again when it is back.' : ''}
       <b>Not home by</b> is sent once that evening. <b>Battery low</b> is sent once per discharge cycle, on a fresh reading and only when not charging; if it comes during quiet hours you hear when they end.
       <b>Left Home</b> and <b>without Devon or Vida</b> (Miley only) need a fresh collar and, for the second, fresh phones: if either is old you hear “can’t tell” rather than a guess.</p>

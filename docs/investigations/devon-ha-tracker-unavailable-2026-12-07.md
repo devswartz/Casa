@@ -100,6 +100,8 @@ credential not wired into the collector after re-pair). Verify on the phone, not
   overnight silences measure 6-10 h. It re-reminds at most once per 24 h,
   defers through quiet hours, skips paused people, settles on contact, and
   logs failures visibly. Separate from the evidence-based viewer alert.
+  (Changed 2026-12-30: 12 h for everyone, once per silence, no reminder; see
+  `docs/heartbeat.md`.)
 - Map (`web/assets/map-view.js`): a stale person's pin label, card and row
   say "Phone hasn't reported since <time>" rather than only an age.
 - Own card: holding a credential no longer means "on". It shows
