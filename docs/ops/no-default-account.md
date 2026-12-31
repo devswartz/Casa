@@ -304,8 +304,10 @@ Accounts so far: `personal`, `work`, and `stavro` (third, 2026-12-14).
    matters. Optional tidy-up only.
 2. Update runners gently (drain, never force):
    `bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/ct105/update '{}'`,
-   then `homepc` when it is awake. **workpc** is offline/restricted (endpoint
-   security): do not work around it; it updates when it returns.
+   then `homepc` when it is awake. **workpc** runs under endpoint security
+   that has killed its runner before (online at 2026-12-31 14:08 UTC): use it only
+   outside 6am-3pm US Central, keep work light, never work around its endpoint
+   security; it updates when it is reachable.
 3. Optional, Devon's or on the box: remove `"account"` (and a top-level
    `"tokenFile"`) from each runner's config when convenient. Not required; the
    runner logs a deprecation line until then. Never hand-edit a live runner's

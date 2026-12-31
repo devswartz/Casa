@@ -14,7 +14,8 @@ phone with a Movies & TV section in casa (home.devswartz.com, CasaHub).
 1. Read-only library survey (direct-play vs remux vs audio transcode vs PGS burn-in): **done**.
 2. Browse + request + status, web `<video>` player, shipped as a casa deploy: **done**.
 3. Native AVPlayer in the iOS shell, "Play on TV", "it's ready" push: **partial**.
-   Native audio is done; Play on TV and the ready push are NOT built.
+   Native audio and Play on TV are done (`src/tv-play.ts`, `docs/movies-tv-api.md`
+   "Play on TV"); the "it's ready" push is NOT built.
 4. Offline downloads: **not asked**.
 
 ## Hard rules
