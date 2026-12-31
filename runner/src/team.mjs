@@ -168,6 +168,14 @@ export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet'
  */
 export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
 
+/**
+ * Fable is only ever Devon's fresh pick for a manager (Devon, 2026-12-30): a
+ * successor (rotate_self, Hand off) does not carry it over, and a manager that
+ * wants a Fable sub-manager asks him. Same functions in src/claude.ts.
+ */
+export const isFable = (model) => /fable/i.test(String(model ?? ''));
+export const successorModel = (model) => (isFable(model) ? DEFAULT_MANAGER_MODEL : model);
+
 /** The alias of a resolved model id's family ("claude-opus-5-5[1m]" -> "opus[1m]"); anything else as it is. Same function in src/claude.ts. */
 export const familyAlias = (id) => id.replace(/^claude-(opus|sonnet|haiku|fable)-\d[\w.-]*/, '$1');
 
@@ -1957,6 +1965,13 @@ export class Team {
       }
     }
 
+    if (role === 'manager' && isFable(model)) {
+      const s = this.o.live(caller.sid);
+      if (!s) throw new Error('a manager on Fable needs Devon\'s approval and this session is not live to ask him: leave model out');
+      const r = await s.canUseTool('casa_manager_fable', { task: clipText(task, 2000), model }, { title: 'Start a sub-manager on Fable?' });
+      if (r?.behavior !== 'allow') throw new Error(`Devon declined a Fable sub-manager${r?.message ? `: ${r.message}` : ''}. Leave model out to start it on ${DEFAULT_MANAGER_MODEL}`);
+    }
+
     // Which subscription this worker runs on (src/accounts.mjs). Chosen
     // before anything is created, so a refusal leaves no worktree behind.
     let acct = { account: null, reason: null };
@@ -2390,7 +2405,7 @@ export class Team {
     const live = this.o.live(old.sid);
     if (live && ['running', 'starting', 'waiting'].includes(live.status)) throw new Error(`the manager is ${live.status}; it must be quiet before its team moves`);
     const n = {
-      ...old, sid, root: sid, state: 'working', detail: null, title: title ?? old.title, model: model ?? old.model,
+      ...old, sid, root: sid, state: 'working', detail: null, title: title ?? old.title, model: model ?? successorModel(old.model),
       askDeploy: settings?.askDeploy ?? old.askDeploy, models: settings?.models ?? old.models,
       usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ...newSessionContext(),
       started: this.now(), updated: this.now(), lastTs: this.now(), prev: old.sid,
@@ -2421,7 +2436,7 @@ export class Team {
     if (text.length < 40) throw new Error('rotate_self needs a complete handoff (goal, state of every worker, next steps)');
     if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams');
     const sid = randomUUID();
-    const n = { ...caller, sid, root: sid, state: 'working', detail: null, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ...newSessionContext(), started: this.now(), updated: this.now(), prev: caller.sid };
+    const n = { ...caller, sid, root: sid, model: successorModel(caller.model), state: 'working', detail: null, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ...newSessionContext(), started: this.now(), updated: this.now(), prev: caller.sid };
     this.nodes.set(sid, n);
     for (const c of this.children(caller.sid)) c.parent = sid;
     for (const x of this.nodes.values()) if (x.root === caller.root && x.sid !== caller.sid) x.root = sid;

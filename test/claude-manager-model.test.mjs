@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
-import { DEFAULT_MANAGER_MODEL, ClaudeHub, ClaudeStore, authenticateRunner, parseRunners, secretHash } from '../dist/claude.js';
+import { DEFAULT_MANAGER_MODEL, successorModel, ClaudeHub, ClaudeStore, authenticateRunner, parseRunners, secretHash } from '../dist/claude.js';
 
 const SECRET = 'r'.repeat(48);
 const ENTRY = `ct105:personal:${secretHash(SECRET)}`;
@@ -52,4 +52,16 @@ test('a manager started with no model defaults to Opus; an explicit model wins; 
   const p = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'hi', owner: 'devon' });
   assert.equal(h.store.get(p.id).model, null);
   assert.equal(startArgs(h, p.id).model, null);
+});
+
+test('a rotated manager does not inherit Fable; other choices carry over', async () => {
+  assert.equal(successorModel('claude-fable-5-2'), 'opus');
+  assert.equal(successorModel('sonnet'), 'sonnet');
+  assert.equal(successorModel(null), null);
+  const h = await setup();
+  const m = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'lead', owner: 'devon', manager: true, model: 'fable' });
+  assert.equal(h.store.get(m.id).model, 'fable');   // Devon's own pick stands
+  const next = '11111111-2222-3333-4444-555555555555';
+  h.hub.onSpawn({ entry: { id: 'ct105' } }, { sid: next, rotate_of: m.id, model: 'fable', ts: Date.now() });
+  assert.equal(h.store.get(next).model, 'opus');
 });

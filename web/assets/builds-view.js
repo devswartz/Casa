@@ -6,7 +6,7 @@
  * A missing signal is a fault on the row (STALE, "went silent"), never a
  * quiet "all good".
  */
-import { detailHead, esc } from './parts.js?v=139';
+import { detailHead, esc } from './parts.js?v=140';
 
 export function ago(ms, now = Date.now()) {
   const s = Math.max(0, Math.round((now - ms) / 1000));

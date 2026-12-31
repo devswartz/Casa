@@ -27,7 +27,7 @@
  */
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_MANAGER_MODEL, type ClaudeHub, type SessionRow } from './claude.js';
+import { DEFAULT_MANAGER_MODEL, successorModel, type ClaudeHub, type SessionRow } from './claude.js';
 import { accountWords, otherAccount } from './account-view.js';
 
 // ------------------------------------------------------------- template ---
@@ -744,7 +744,7 @@ export class Handoffs {
   /** A top manager: casa records the new row and moves the team rows; the runner moves its own team and starts it. */
   private async startManager(old: SessionRow, newId: string, prompt: string, by: string): Promise<SessionRow> {
     const now = Date.now();
-    const model = old.model_choice || DEFAULT_MANAGER_MODEL;
+    const model = successorModel(old.model_choice) || DEFAULT_MANAGER_MODEL;
     this.hub.store.create({
       id: newId, runner: old.runner, account: this.hub.initialAccount(old.runner), machine: old.machine, project: old.project, cwd: old.cwd,
       title: old.title, status: 'starting', mode: old.mode, model, owner: by, created_at: now, last_activity: now,

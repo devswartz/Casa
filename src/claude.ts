@@ -252,6 +252,9 @@ export const TEAM_UNFINISHED: readonly string[] = ['working', 'asking', 'waiting
 export const DEFAULT_MODELS = { light: 'haiku', standard: 'sonnet', heavy: 'opus' } as const;
 /** A manager session's model when none was chosen (Devon, 2026-12-14); workers use the tiers above. Same constant in runner/src/team.mjs. */
 export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
+/** Fable is only ever Devon's fresh pick for a manager (Devon, 2026-12-30): no successor carries it over. Same functions in runner/src/team.mjs. */
+export const isFable = (model: unknown): boolean => /fable/i.test(String(model ?? ''));
+export const successorModel = (model: string | null): string | null => (isFable(model) ? DEFAULT_MANAGER_MODEL : model);
 /** The alias of a resolved model id's family ("claude-opus-5-5[1m]" -> "opus[1m]"); anything else as it is. Same function in runner/src/team.mjs. */
 export const familyAlias = (id: string): string => id.replace(/^claude-(opus|sonnet|haiku|fable)-\d[\w.-]*/, '$1');
 export interface ProjectSettings {
@@ -1684,7 +1687,7 @@ export class ClaudeHub {
       if (old.role !== 'manager' || old.parent_id) throw new Error('only a top manager rotates');
       this.store.create({
         id: sid, runner: old.runner, account: old.account, machine: old.machine, project: old.project, cwd: old.cwd,
-        title: old.title, status: 'starting', mode: old.mode, model: (typeof f.model === 'string' && f.model.slice(0, 80)) || old.model_choice || DEFAULT_MANAGER_MODEL, owner: old.owner, created_at: now, last_activity: now,
+        title: old.title, status: 'starting', mode: old.mode, model: successorModel((typeof f.model === 'string' && f.model.slice(0, 80)) || old.model_choice) || DEFAULT_MANAGER_MODEL, owner: old.owner, created_at: now, last_activity: now,
         fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
         role: 'manager', root_id: sid, ask_deploy: old.ask_deploy, team_state: 'working', title_custom: old.title_custom ?? 0,
       });

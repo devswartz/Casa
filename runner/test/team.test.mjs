@@ -983,6 +983,27 @@ test('rotate_self: a new manager starts from the handoff when the turn ends, and
   for (const s of h.r.sessions.values()) s.close();
 });
 
+test('Fable for a new manager is only Devon\'s pick: rotate_self drops it, a sub-manager asks him', async () => {
+  const h = setup();
+  await h.startManager();
+  const p = h.call(MGR, 'start_worker', { task: 'lead r', role: 'manager', model: 'fable', scope: { paths: ['r'] } });
+  await until(() => h.events(MGR, 'ask').length === 1, 4000, 'phone approval');
+  const ask = h.events(MGR, 'ask')[0];
+  assert.equal(ask.tool, 'casa_manager_fable');
+  await h.req('answer', { sid: MGR, rid: ask.rid, answer: { behavior: 'deny', message: 'use Opus' } });
+  assert.match((await p).error, /Devon declined a Fable sub-manager: use Opus/);
+  assert.equal(h.link.durable.filter((f) => f.type === 'spawn').length, 0);
+
+  h.team().get(MGR).model = 'claude-fable-5-2';
+  assert.equal((await h.call(MGR, 'rotate_self', { handoff: 'Goal: ship r. No worker is running. Next: deploy the merged work.' })).error, null);
+  const spawn = h.link.durable.find((f) => f.type === 'spawn' && f.rotate_of === MGR);
+  assert.equal(spawn.model, 'opus');
+  h.team().turnEnded(h.team().get(MGR), { subtype: 'success' });
+  await until(() => h.r.live(spawn.sid), 4000, 'new manager');
+  assert.equal(h.optsOf(spawn.sid).model, 'opus');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
 test('list_workers reports context, cache, usage and the caps; compact_self queues /compact', async () => {
   const h = setup();
   await h.startManager();

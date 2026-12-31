@@ -9,16 +9,16 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=139';
-import { esc } from './parts.js?v=139';
-import { paceCardHtml } from './pace-view.js?v=139';
-import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=139';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=139';
-import { agoShort, needsHtml } from './needs-view.js?v=139';
-import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=139';
-import { terminalsModel } from './terminals-view.js?v=139';
-import { handoffCardHtml } from './handoff-view.js?v=139';
-import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=139';
+import { svg } from './icons.js?v=140';
+import { esc } from './parts.js?v=140';
+import { paceCardHtml } from './pace-view.js?v=140';
+import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=140';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=140';
+import { agoShort, needsHtml } from './needs-view.js?v=140';
+import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=140';
+import { terminalsModel } from './terminals-view.js?v=140';
+import { handoffCardHtml } from './handoff-view.js?v=140';
+import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=140';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -427,6 +427,7 @@ function askInputHtml(a) {
     case 'Edit': return `<div class="tpath">${esc(i.file_path)}</div>${diffHtml(i.old_string, i.new_string)}`;
     case 'MultiEdit': return `<div class="tpath">${esc(i.file_path)}</div>${(i.edits || []).map((e) => diffHtml(e.old_string, e.new_string)).join('')}`;
     case 'Write': return `<div class="tpath">${esc(i.file_path)}</div>${diffHtml('', i.content, 2, 60)}`;
+    case 'casa_manager_fable':
     case 'casa_deploy': return `<div class="cplan">${md(i.task)}</div>${i.model ? `<p class="tdesc">on ${esc(i.model)}</p>` : ''}`;
     default: {
       const line = oneLine(a.tool, i);

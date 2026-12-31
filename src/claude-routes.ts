@@ -15,7 +15,7 @@ import { validateSettings, type Weight } from './usage.js';
 import type { Push } from './push.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import { otherAccount } from './account-view.js';
-import {
+import { isFable,
   AGENT_NAME, agentLimitsProblem, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, PAUSE_DEFAULT_MIN, PAUSE_MAX_MIN, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
@@ -213,6 +213,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
       const agent = agentOf(p, b, reply);
       if (agent === false) return;
+      // Fable for a new manager is Devon's own pick (the New session form), never an agent's.
+      if (agent && b.manager === true && isFable(b.model)) return reply.code(403).send({ error: 'needs_devon', detail: 'only Devon can start a manager on Fable: leave model out' });
       const params = { mode: b.mode ?? 'default', model: b.model ?? null, images: (b.images ?? []).length, files: (b.files ?? []).length, manager: b.manager === true };
       if (agent) logAgent(p, req, agent, `${b.runner}/${b.project}`, params); else log(p, req, `${b.runner}/${b.project}`, params);
       try {
