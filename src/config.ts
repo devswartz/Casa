@@ -377,6 +377,14 @@ export const env = {
   placeAlerts: (process.env.CASA_PLACE_ALERTS ?? '') === '' ? 'live' as const
     : (['live', 'dry-run', 'off'] as const).find((m) => m === process.env.CASA_PLACE_ALERTS) ?? 'off',
   /**
+   * Users who are NEVER told that a phone went offline, went silent, had its
+   * location turned off or came back: not about anybody's phone, their own
+   * included, whatever their switches say (Devon, 2026-12-30, for Vida). They
+   * are not offered those switches either. Comma separated casa users; set it
+   * to `none` to exempt nobody. Every other notification is unaffected.
+   */
+  phoneAlertsNever: new Set((process.env.CASA_PHONE_ALERTS_NEVER || 'vida').split(',').map((u) => u.trim()).filter(Boolean)) as ReadonlySet<string>,
+  /**
    * The ONE radius every place casa keeps is, applied on every write.
    *
    * 150 m is the smallest circle that reliably contains a building *and the

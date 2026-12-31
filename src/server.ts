@@ -255,6 +255,7 @@ const smartAlerts = new SmartAlerts({
   tz: env.tz,
   cfg: { staleMs: env.locationStaleSec * 1000 },
   people,
+  phoneAlertsNever: env.phoneAlertsNever,
   /* The real pause store (people.ts): honours expiry to the millisecond. */
   isPaused: (person) => people.isPaused(person),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
@@ -273,6 +274,7 @@ const phoneHealth = new PhoneHealth({
   dataDir: env.dataDir,
   tz: env.tz,
   mode: env.placeAlerts,
+  never: env.phoneAlertsNever,
   cfg: { staleMs: env.locationStaleSec * 1000, keepUpMs: env.keepUpMin * 60_000 },
   people,
   push,

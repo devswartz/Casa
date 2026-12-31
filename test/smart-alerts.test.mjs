@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
 import { dirname, join } from 'node:path';
 
 process.env.CASA_LOCATION_MIN_METRES = '25';
@@ -118,7 +119,7 @@ process.on('exit', () => { for (const d of dirs) { try { rmSync(d, { recursive: 
  * way the visit machine reports (place of the newest fix; the stretch began at
  * `since` unless set). `pick: () => 0` takes each pool's first line.
  */
-function rig({ mode = 'live', now, viewers, quiet = {}, paused = new Set(), cfg } = {}) {
+function rig({ mode = 'live', now, viewers, quiet = {}, paused = new Set(), cfg, never } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'casa-smart-'));
   dirs.push(dir);
   const pts = { devon: [], vida: [], miley: [] };
@@ -140,7 +141,7 @@ function rig({ mode = 'live', now, viewers, quiet = {}, paused = new Set(), cfg 
     dataDir: dir, mode, tz: 'America/Chicago', people, cfg,
     isPaused: (k) => paused.has(k),
     viewers: () => viewers ?? [{ user: 'devon', role: 'admin', surfaceAllowed: true }, { user: 'vida', role: 'member', surfaceAllowed: true }],
-    quietOf: (v) => quiet[v] ?? null,
+    phoneAlertsNever: never, quietOf: (v) => quiet[v] ?? null,
     push: { configured: () => true, sendToUser: async (user, payload) => { sent.push({ user, payload }); return { sent: 1, failed: 0, pruned: 0, errors: [] }; } },
     log: (m) => logs.push(m),
     now: () => clock.now,
@@ -518,6 +519,80 @@ test('API: own settings only; a person the role cannot see is a 404; bad bodies 
   const closed = mk({ user: 'devon', role: 'admin', device: null }, false);
   assert.equal((await closed.inject({ method: 'GET', url: '/api/v1/smart-alerts' })).statusCode, 404);
   assert.equal((await closed.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'vida', kind: 'quiet', on: true } })).statusCode, 404);
+});
+
+test('never list: no phone gone quiet / back online for that user, no such switches; the rest of their alerts unchanged', async () => {
+  const never = new Set(['vida']);
+  const silence = async (r) => {
+    for (const f of drive(HOME, { north0: 3000, dn: 450, n: 4, end: NOON })) r.pts.devon.push({ ...f, speed: 15 });
+    r.clock.now = NOON + 65 * MIN; await r.smart.observe('devon');
+  };
+  const back = async (r) => {
+    r.pts.devon.push({ ts: NOON + 90 * MIN, ...at(HOME, 9000), accuracy: 10 });
+    r.clock.now = NOON + 91 * MIN; await r.smart.observe('devon');
+  };
+  // Control: without the list Vida is told both.
+  const c = rig({ now: NOON }); c.smart.setOn('vida', 'devon', 'quiet', null, true);
+  await silence(c); await back(c);
+  assert.deepEqual(c.sent.map((s) => s.user), ['vida', 'vida']);
+  // On it, with the switch on: neither.
+  const n = rig({ now: NOON, never }); n.smart.setOn('vida', 'devon', 'quiet', null, true);
+  await silence(n); await back(n);
+  assert.deepEqual(n.sent, []);
+  // Told before it was set, back after: settled, not sent.
+  const o = rig({ now: NOON, never }); o.smart.setOn('vida', 'devon', 'quiet', null, true);
+  const db = new Database(join(o.dir, 'casa.db'));
+  db.prepare("INSERT INTO smart_alert_fired VALUES ('devon','quiet','',?,'vida',1,?)").run(String(NOON), NOON);
+  await back(o);
+  assert.deepEqual(o.sent, []);
+  assert.equal(db.prepare('SELECT sent FROM smart_alert_fired').get().sent, 2);
+  db.close();
+  // Vida's other alerts still go.
+  const e = rig({ now: NOON, never }); e.smart.setOn('vida', 'devon', 'eta', 'home', true);
+  await driveHome(e, { person: 'devon' });
+  assert.deepEqual(e.sent.map((s) => s.user), ['vida']);
+
+  // Routes and page: Vida has no such switch, and cannot set one; Devon keeps both.
+  const Fastify = (await import('fastify')).default;
+  const { registerSmartAlertRoutes } = await import('../dist/smart-alerts-routes.js');
+  const { smartHtml } = await import('../web/assets/smart-alerts-view.js');
+  const set = [];
+  const offline = { mayTell: (v) => !never.has(v), alertOn: () => true, setAlert: (...a) => set.push(a) };
+  const people = { visibleTo: (role) => ROSTER.filter((x) => x.visible_to.includes(role)).map((x) => ({ ...x, ha_person: `person.${x.key}` })), places: () => PLACES };
+  const mk = (user, role) => {
+    const app = Fastify();
+    app.addHook('preHandler', (req, _rep, done) => { req.principal = { user, role, device: null }; done(); });
+    registerSmartAlertRoutes(app, { smart: n.smart, people, audit: { log() {} }, surfaceAllowed: () => true, quietOf: () => null, devicesFor: () => 1, offline });
+    return app;
+  };
+  const url = '/api/v1/smart-alerts';
+  const vida = mk('vida', 'member'); const devon = mk('devon', 'admin');
+  const v = (await vida.inject({ method: 'GET', url })).json();
+  assert.equal('offline' in v, false);
+  assert.equal('quiet' in v.options, false);
+  assert.deepEqual(v.on, [], 'the switch left on is not shown as on');
+  const vh = smartHtml(v);
+  assert.doesNotMatch(vh, /data-kind="(offline|quiet)"|Phone offline|gone quiet/);
+  assert.match(vh, /data-kind="low_batt"/);
+  for (const kind of ['offline', 'quiet']) assert.equal((await vida.inject({ method: 'PUT', url, payload: { person: 'devon', kind, on: true } })).statusCode, 403);
+  assert.deepEqual(set, []);
+  const dh = smartHtml((await devon.inject({ method: 'GET', url })).json());
+  assert.match(dh, /data-kind="offline"/); assert.match(dh, /data-kind="quiet"/);
+  assert.equal((await devon.inject({ method: 'PUT', url, payload: { person: 'vida', kind: 'offline', on: false } })).statusCode, 200);
+  assert.deepEqual(set, [['devon', 'vida', false]]);
+});
+
+test('the setting: Vida unless told otherwise, and both senders are wired to it', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const read = (v) => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e',
+    "const { env } = await import('./dist/config.js'); console.log(JSON.stringify([...env.phoneAlertsNever]));"],
+    { cwd: join(here, '..'), env: { ...process.env, CASA_PHONE_ALERTS_NEVER: v } }).toString().trim().split('\n').at(-1));
+  assert.deepEqual(read(''), ['vida']);
+  assert.deepEqual(read('a, b'), ['a', 'b']);
+  assert.deepEqual(read('none'), ['none']);
+  const src = readFileSync(join(here, '..', 'src', 'server.ts'), 'utf8');
+  assert.match(src, /phoneAlertsNever: env\.phoneAlertsNever/);
+  assert.match(src, /never: env\.phoneAlertsNever/);
 });
 
 // ----------------------------------------------------------- page + wiring ---

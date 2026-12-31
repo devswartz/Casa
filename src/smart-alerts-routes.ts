@@ -25,7 +25,7 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
    * person, so it is answered from there, not from smart_alert_on. Absent
    * (older tests): no `offline` in the view and kind 'offline' is refused.
    */
-  offline?: { alertOn(viewer: string, person: string): boolean; setAlert(viewer: string, person: string, on: boolean): void };
+  offline?: { mayTell(viewer: string): boolean; alertOn(viewer: string, person: string): boolean; setAlert(viewer: string, person: string, on: boolean): void };
 }): void {
   const { smart, people, audit } = deps;
   const who = (req: any) => req.principal as Principal;
@@ -45,12 +45,13 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
       places: places.map((q) => ({ id: q.id, name: q.name })),
       home: homeOf(places)?.id ?? null,
       // A switch for somebody no longer visible, or a deleted place, is kept (it does nothing) but not shown.
-      on: smart.prefs(p.user).filter((r) => keys.has(r.person) && (r.place_id === null || placeIds.has(r.place_id))),
+      on: smart.prefs(p.user).filter((r) => smart.offers(p.user, r.kind) && keys.has(r.person) && (r.place_id === null || placeIds.has(r.place_id))),
       opts: Object.fromEntries(Object.entries(opts).filter(([k]) => keys.has(k))),
-      options: Object.fromEntries(SMART_KINDS.map((k) => [k, SMART_OPTIONS[k]])),
+      // A kind this user is never sent (env.phoneAlertsNever) is not in `options`, and the page draws no switch for it.
+      options: Object.fromEntries(SMART_KINDS.filter((k) => smart.offers(p.user, k)).map((k) => [k, SMART_OPTIONS[k]])),
       quiet: deps.quietOf(p.user),
       /* person → on, for everybody but yourself (your own phone cannot tell you it is offline). */
-      ...(deps.offline ? { offline: Object.fromEntries(persons.filter((c) => c.key !== p.user && (c as { ha_person?: string | null }).ha_person).map((c) => [c.key, deps.offline!.alertOn(p.user, c.key)])) } : {}),
+      ...(deps.offline?.mayTell(p.user) ? { offline: Object.fromEntries(persons.filter((c) => c.key !== p.user && (c as { ha_person?: string | null }).ha_person).map((c) => [c.key, deps.offline!.alertOn(p.user, c.key)])) } : {}),
     };
   };
 
@@ -68,6 +69,7 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
     if (!people.visibleTo(p.role).some((c) => c.key === person)) return notFound(reply);
     if (b.kind === 'offline' && deps.offline) {
       if (typeof b.on !== 'boolean') return reply.code(400).send({ error: 'on must be true or false' });
+      if (!deps.offline.mayTell(p.user)) return reply.code(403).send({ error: 'phone alerts are not sent to this account' });
       deps.offline.setAlert(p.user, person, b.on);
       audit.log({
         user: p.user, role: p.role, device: p.device, source: 'ui', method: 'PUT /api/v1/smart-alerts',
@@ -77,6 +79,7 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
     }
     const kind = String(b.kind ?? '') as SmartPrefKind;
     if (!(SMART_KINDS as readonly string[]).includes(kind)) return reply.code(400).send({ error: `kind must be one of ${SMART_KINDS.join(', ')}` });
+    if (!smart.offers(p.user, kind)) return reply.code(403).send({ error: 'phone alerts are not sent to this account' });
     if (b.on === undefined && b.opt === undefined) return reply.code(400).send({ error: 'send on (true/false) and/or opt' });
     if (b.on !== undefined && typeof b.on !== 'boolean') return reply.code(400).send({ error: 'on must be true or false' });
     let place: string | null = null;

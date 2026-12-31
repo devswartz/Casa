@@ -211,6 +211,14 @@ location is turned off."; when it clears: "Vida's phone is back online".
   "Phone offline" (`PUT /api/v1/smart-alerts {person, kind:"offline", on}`;
   stored in `phone_offline_pref`, where a row exists only once someone turns
   it off). Nobody is ever told about their own phone.
+- **Some people are never told** (Devon, 2026-12-30: Vida). A user listed in
+  `CASA_PHONE_ALERTS_NEVER` (default `vida`; `none` = nobody) never gets the
+  offline, location-off or back-online push, the "Casa hasn't heard from your
+  phone" one about their own phone, or the smart alerts "Phone gone quiet" /
+  back online. It beats every switch, their page does not show those switches,
+  and a "back online" they were still owed is settled without a push. Enforced
+  in `PhoneHealth.alertOn()` and `SmartAlerts.offers()`. Everything else they
+  get is unchanged.
 - **Once per episode.** The episode is the last contact, or the first bad
   report for location off. It survives restarts (`phone_offline_fired`).
 - **Quiet hours defer it.** It is not marked during quiet hours, and is sent

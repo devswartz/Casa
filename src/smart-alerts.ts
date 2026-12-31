@@ -371,6 +371,8 @@ export interface SmartDeps {
   /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
   pick?: (n: number) => number;
   viewers: () => Viewer[];
+  /** Users never told a phone went quiet or came back (env.phoneAlertsNever). */
+  phoneAlertsNever?: ReadonlySet<string>;
   quietOf: (viewer: string) => Quiet | null;
   push: {
     configured(): boolean;
@@ -449,6 +451,11 @@ export class SmartAlerts {
 
   private now(): number { return (this.deps.now ?? Date.now)(); }
   get mode(): AlertMode { return this.deps.mode; }
+
+  /** May this user have this kind at all? The one gate for `quiet` and `back`: dispatch(), the switches and the page. */
+  offers(viewer: string, kind: SmartKind): boolean {
+    return !((kind === 'quiet' || kind === 'back') && this.deps.phoneAlertsNever?.has(viewer));
+  }
 
   // ------------------------------------------------------------ prefs ---
   prefs(viewer: string): SmartPrefView[] {
@@ -732,7 +739,7 @@ export class SmartAlerts {
   }
 
   private async dispatch(pc: { key: string; name: string; visible_to: string[] }, ev: SmartEvent, wanting: string[], now: number): Promise<SmartLogEntry | null> {
-    const fresh = wanting.filter((v) => !this.fired(ev, v));
+    const fresh = wanting.filter((v) => this.offers(v, ev.kind) && !this.fired(ev, v));
     if (fresh.length === 0) return null;
     const { send: allowed, skipped } = smartRecipients(pc.visible_to, this.deps.viewers(), fresh, this.deps.quietOf, this.minuteOfDay(now));
     const send: string[] = [];

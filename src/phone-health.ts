@@ -381,6 +381,8 @@ export interface PhoneHealthDeps {
     sendToUser(user: string, payload: unknown, opts?: { pushType?: 'alert' | 'background'; priority?: 5 | 10 }): Promise<{ sent: number; failed: number; pruned: number; errors: string[] }>;
   };
   viewers: () => Viewer[];
+  /** Users never told any of this, whatever their switches say (env.phoneAlertsNever). */
+  never?: ReadonlySet<string>;
   quietOf: (viewer: string) => Quiet | null;
   log: (m: string) => void;
   now?: () => number;
@@ -649,7 +651,12 @@ export class PhoneHealth {
   }
 
   // ----------------------------------------------------------- alerts ---
+  /** May this user be told about phones at all? False beats every switch, and hides them. */
+  mayTell(viewer: string): boolean { return !this.deps.never?.has(viewer); }
+
+  /** The one gate every push here passes: the offline alert, its "back online" and the person's own. */
   alertOn(viewer: string, person: string): boolean {
+    if (!this.mayTell(viewer)) return false;
     const r = this.db.prepare('SELECT on_ FROM phone_offline_pref WHERE viewer=? AND person=?').get(viewer, person) as { on_: number } | undefined;
     return r ? r.on_ === 1 : true;
   }

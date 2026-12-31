@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 
 const H = await import('../dist/phone-health.js');
 const C = await import('../dist/collector.js');
@@ -57,7 +58,7 @@ function rig(o = {}) {
     // The sparse-probe tests run without the keep-up (its own tests turn it on).
     cfg: { keepUpMs: 0, ...(o.cfg ?? {}) },
     viewers: () => [{ user: 'devon', role: 'admin', surfaceAllowed: true }, { user: 'vida', role: 'member', surfaceAllowed: true }],
-    quietOf: (v) => quiet[v] ?? null,
+    never: o.never, quietOf: (v) => quiet[v] ?? null,
     log: () => {}, now: () => clock.t,
   });
   const contact = (env = NEW_ENV, checkins = []) => { st.contact = clock.t; ph.noteContact('vida', env ? C.parseEnvelope(env) : null, checkins, clock.t); };
@@ -278,6 +279,34 @@ test('the alert switch is per viewer, default on; turning it off stops it', asyn
   await run(r, T0 + 7 * HOUR, 5 * MIN);
   assert.equal(r.ph.judgement('vida').state, 'offline');
   assert.equal(r.alerts().length, 0);
+});
+
+test('a user on the never list gets nothing about any phone, their own included, whatever the switches say; owed "back online" too', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-phone-'));
+  const never = new Set(['vida']);
+  // About their own phone: Devon is still told, Vida is not.
+  const r = rig({ never });
+  r.ph.setAlert('vida', 'vida', true); r.ph.setAlert('vida', 'devon', true);
+  assert.equal(r.ph.alertOn('vida', 'devon'), false);
+  assert.equal(r.ph.alertOn('devon', 'vida'), true);
+  r.contact();
+  await run(r, T0 + 40 * HOUR, 5 * MIN);
+  r.contact(); await r.ph.tick();
+  assert.equal(r.alerts().length, 2, 'Devon: offline, then back');
+  assert.ok([...r.alerts(), ...r.selfs()].every((p) => p.user === 'devon'));
+  assert.ok(r.probes().some((p) => p.user === 'vida'), 'the silent check-ins still go');
+  // Told before the setting existed, back after it: settled without a push.
+  const db = new Database(join(dir, 'casa.db'));
+  const o = rig({ dir, never });
+  db.prepare("INSERT INTO phone_offline_fired VALUES ('devon','off-1','vida',1,?)").run(T0);
+  o.contact(); await o.ph.tick();
+  assert.equal(o.alerts().length, 0);
+  assert.equal(db.prepare('SELECT sent FROM phone_offline_fired').get().sent, 2);
+  // The same owed row without the setting IS sent: the control.
+  db.prepare('UPDATE phone_offline_fired SET sent=1').run(); db.close(); o.ph.stop();
+  const c = rig({ dir });
+  c.contact(); await c.ph.tick();
+  assert.deepEqual(c.alerts().map((p) => [p.user, p.payload.aps.alert.title]), [['vida', "Devon's phone is back online"]]);
 });
 
 test('dry-run mode logs instead of sending alerts (probes still go)', async () => {
