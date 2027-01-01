@@ -634,9 +634,8 @@ export class SmartAlerts {
    * Miley's fence events for one switch. "Left Home" needs a departure the
    * history shows and fires in the first minutes; "without anybody" needs every
    * phone fresh and far, held `aloneDebounceMs`. A collar last seen OUTSIDE
-   * and gone stale, or a phone too rough to judge while she is out, is told as
-   * "can't tell" under the without-anybody switch. A silent PHONE is never a
-   * reason to push.
+   * and gone stale, or a phone gone stale while she is out and nobody else is
+   * near, is told as "can't tell" under the without-anybody switch.
    */
   private petEvents(person: string, kind: 'pet_left' | 'pet_alone_out', f: Fence, live: LiveRow[], home: Place, now: number, add: (ev: SmartEvent) => void): void {
     const base = { person, place_id: '', place: home.name } as const;
@@ -660,9 +659,8 @@ export class SmartAlerts {
     if (f.company.kind === 'alone') {
       const names = live.filter((x) => x.kind === 'person').map((x) => x.name.split(/\s+/)[0] ?? x.key);
       add({ ...base, kind: 'pet_alone_out', episode: `alone-${f.left_ms}`, with: names.join(' or ') });
-    } else if (f.company.push) {
-      // Null push: only a silent phone stands in the way, and that is never pushed.
-      add({ ...base, kind: 'pet_unsure', episode: `phones-${f.left_ms}`, why: f.company.push });
+    } else {
+      add({ ...base, kind: 'pet_unsure', episode: `phones-${f.left_ms}`, why: f.company.why });
     }
   }
 

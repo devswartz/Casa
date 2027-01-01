@@ -249,10 +249,13 @@ phone's own word); when it clears: "Vida's phone is back online".
   / off), the same permission rule (the `people` surface plus `visible_to`)
   and the same APNs channel.
 
+This is about notices on the phone itself. The dog-outside alert still says when
+a silent phone is why casa can't tell whether anybody is with her
+(`docs/pet-find.md`).
+
 **Removed on 2027-01-01**: the "Casa hasn't heard from X's phone since ..." push
 to others and its "back online", the same push to the person about their own
-phone, the opt-in smart alert "Phone gone quiet" / back online, and the dog's
-"Can't tell where Miley is: Vida's phone last seen ..." (`docs/pet-find.md`). What they
+phone, and the opt-in smart alert "Phone gone quiet" / back online. What they
 left in the database stays and is inert: `phone_silent_told`, the `off-` rows of
 `phone_offline_fired` (an owed "back online" is settled without a push) and any
 `quiet` switch in `smart_alert_on` / `smart_alert_opt`.
