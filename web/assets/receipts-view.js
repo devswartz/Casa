@@ -16,8 +16,8 @@
  * "Could not read" with casa's reason and a Retry; nothing turns into an
  * empty receipt quietly.
  */
-import { esc } from './parts.js?v=141';
-import { svg } from './icons.js?v=141';
+import { esc } from './parts.js?v=142';
+import { svg } from './icons.js?v=142';
 
 /* ------------------------------------------------------------ pure helpers */
 
