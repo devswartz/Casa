@@ -562,16 +562,16 @@ test('web: quantities, units, editor lines, week start', () => {
 test('web: wiring (tab, view, stylesheet, cache version)', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/kitchen-view\.js\?v=147'\)/);
+  assert.match(app, /import\('\.\/kitchen-view\.js\?v=148'\)/);
   assert.match(app, /\['kitchen', 'Kitchen', 'restaurant'\]/, 'Kitchen is a primary tab');
   assert.match(app, /\['lab', 'Lab', 'monitoring', 'metrics'/, 'Lab lives under More');
   assert.match(app, /S\.me\.kitchen === true/);
   assert.match(html, /<section id="view-kitchen" class="view panelui">/);
-  assert.match(html, /kitchen\.css\?v=147/);
+  assert.match(html, /kitchen\.css\?v=148/);
   assert.doesNotMatch(html, /\?v=9[234]\b/);
   const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
-  assert.match(kv, /kitchen-lightbox\.js\?v=147/);
-  assert.match(kv, /kitchen-pick\.js\?v=147/);
+  assert.match(kv, /kitchen-lightbox\.js\?v=148/);
+  assert.match(kv, /kitchen-pick\.js\?v=148/);
   assert.match(kv, /class="khero" data-zoom/);
   assert.match(html, /<div id="sbar"/); assert.match(app, /^installStatusBar\(\);$/m);
   assert.match(readFileSync(new URL('../web/assets/kitchen.css', import.meta.url), 'utf8'), /\.klight\{[^}]*touch-action:none/);

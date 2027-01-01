@@ -37,7 +37,7 @@ function pdf(pictures, trailer = '') {
   return Buffer.concat(parts);
 }
 const recipe = { id: 1, title: 'Weeknight Chilli', servings: 4, prep_min: 10, cook_min: 30, total_min: 40, yield_text: null, description: null, notes: null, source_url: null, photo: null, tags: [],
-  ingredients: [['1 1/2 lb ground beef', 1.5, 'lb', 'ground beef'], ['2 cup stock', 2, 'cup', 'stock']].map(([raw, qty, unit, name]) => ({ raw, qty, qty_max: null, unit, name, note: null, grp: null })),
+  ingredients: [['1 1/2 lb ground beef', 1.5, 'lb', 'ground beef'], ['2 cup stock', 2, 'cup', 'stock']].map(([raw, qty, unit, name]) => ({ raw, qty, qty_max: null, unit, name, note: null, grp: null, shown: { unit, name, note: null } })),
   steps: ['Brown the beef in a wide pan until no pink is left, then drain off most of the fat.', 'Add the stock and simmer for half an hour, stirring now and then so that nothing sticks to the pan.'].map((text) => ({ text, grp: null })) };
 
 test('a casa recipe PDF is read as text, with and without its photo', async () => {

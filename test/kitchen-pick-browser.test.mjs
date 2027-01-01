@@ -14,7 +14,7 @@ const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
 async function boot() {
-  const ing = (raw, qty, unit, name, grp = null, note = null) => ({ raw, qty, qty_max: null, unit, name, note, grp });
+  const ing = (raw, qty, unit, name, grp = null, note = null) => ({ raw, qty, qty_max: null, unit, name, note, grp, shown: { unit, name, note } });
   const recipe = { id: 7, title: 'Cake', servings: 4, tags: [], fav: false, created_by: 'devon', updated_by: 'devon', photo: null, steps: [{ text: 'Bake.', grp: null }],
     ingredients: [ing('2 cups flour', 2, 'cup', 'flour'), ing('2 eggs', 2, null, 'eggs', null, 'beaten'), ...Array.from({ length: 22 }, (_, i) => ing(`1 tsp <b>spice</b> ${i}`, 1, 'tsp', `<b>spice</b> ${i}`, 'Topping'))] };
   const st = { posts: [], fail: null };

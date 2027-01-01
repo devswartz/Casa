@@ -12,7 +12,7 @@
 import Database from 'better-sqlite3';
 import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { goodsLine, joinNotes, nameKey, plainLine, plainName, sizeFirst } from './kitchen-names.js';
+import { goodsLine, itemFirst, joinNotes, nameKey, plainLine, plainName, sizeFirst } from './kitchen-names.js';
 
 export { joinNotes, nameKey, plainLine, plainName };
 
@@ -154,6 +154,16 @@ export function parseListLine(line: string): Ingredient {
   return { raw, qty, qty_max: max !== null && qty !== null && max > qty ? max : null, unit: unit === 'count' ? 'piece' : unit, name: g.name, note: g.notes.join(', ') || null };
 }
 
+/** A line without its leading amount (the number only). */
+const parseLead = (s: string) => { const t = plainDigits(s); return t.replace(QTY_RE, ''); };
+
+/** A line stored before the parser could read it ("boneless", from "1 lb boneless, skinless chicken breasts") is read again. */
+function readable<T extends Ingredient>(i: T): T {
+  if (!isDescriptorsOnly(i.name)) return i;
+  const { name, note } = parseIngredientLine(i.raw);
+  return { ...i, name, note };
+}
+
 /** "1 1/2 cups flour, sifted" → {qty 1.5, unit cup, name flour, note sifted}. Never throws; an unparseable line is all name. */
 export function parseIngredientLine(line: string): Ingredient {
   const raw = String(line ?? '').replace(/\s+/g, ' ').trim();
@@ -213,6 +223,48 @@ export function parseIngredientLine(line: string): Ingredient {
   if (!name) { name = raw; qty = null; qtyMax = null; unit = null; notes.length = 0; }
   const sized = sizeFirst(name, notes.filter(Boolean));
   return { raw, qty, qty_max: qtyMax, unit, name: sized.name, note: sized.notes.join(', ') || null };
+}
+
+/** How a recipe line is shown after its amount: the item in bold and its details, or (`name` null) `note` as written. */
+export interface ShownLine { unit: string | null; name: string | null; note: string | null }
+
+/** Words of `raw` that `shown` does not say (units count as the same word however written; the leading amount is not looked at). */
+export function lostWords(raw: string, shown: string): string[] {
+  const list = (s: string) => (plainDigits(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().match(/[a-z]+|\d+(?:[.,/]\d+)*/g) ?? [])
+    .filter((w) => !/^(a|an|of)$/.test(w)).map((w) => normalizeUnit(w) ?? nameKey(w));
+  const have = list(shown);
+  return list(parseLead(raw)).filter((w) => { const at = have.indexOf(w); if (at >= 0) have.splice(at, 1); return at < 0; });
+}
+
+/**
+ * A recipe line for reading, the item first: "1/2 cup finely chopped fresh parsley" → parsley; fresh, finely
+ * chopped. Derived each time, never stored. A line that is not a sure split (alternatives, several things,
+ * or any word that would get lost) comes back as written.
+ */
+export function shownLine(line: Ingredient): ShownLine {
+  const i = readable(line);
+  let note = i.note?.replace(/^[\s,;]+/, '') || null;
+  // The parser puts a bracket before the comma parts; here they keep the recipe's order, so each still describes what it did.
+  const from = note ? i.raw.indexOf(i.name) : -1;
+  if (from >= 0) {
+    const rest = i.raw.slice(from + i.name.length).replace(/\s*[()]\s*/g, ', ').replace(/\s+(?=[,;])/g, '').replace(/(\s*[,;]\s*){2,}/g, ', ').replace(/^[\s,;]+|[\s,;]+$/g, '');
+    if (!lostWords(`x ${rest}`, `x ${note}`).length && !lostWords(`x ${note}`, `x ${rest}`).length) note = rest;
+  }
+  const s = itemFirst(i.name);
+  // "chicken, tofu or prawns", "or breasts", "1 tsp each paprika & salt", or a list of things without amounts: more than one item.
+  const several = /,[^,]*\bor (?!(more|as) )/i.test(i.raw.replace(/\([^)]*\)/g, '')) || /(^|, )(and )?or (?!(more|as) )|\beach\b/i.test(note ?? '') || (i.qty === null && (note?.split(',').length ?? 0) > 2);
+  // "3 cloves garlic" counts cloves, unless the line has a unit already or no number to count with.
+  const unitless = i.unit === null || i.unit === 'piece';
+  const unitOk = s?.unit ? i.qty !== null && unitless : !(unitless && i.qty !== null && normalizeUnit(i.name.split(' ')[0]!.replace(/\.$/, '')));
+  if (s && !several && unitOk) {
+    const unit = s.unit ?? i.unit;
+    const rest = [...s.details, note].filter(Boolean).join(', ') || null;
+    if (!lostWords(i.raw, [unit, s.name, rest].join(' ')).length) return { unit, name: s.name, note: rest };
+  }
+  const at = Math.max(i.raw.indexOf(i.name), i.raw.indexOf(i.name.split(' ')[0]!));
+  const tail = at < 0 ? '' : i.raw.slice(at);
+  if (tail && !lostWords(i.raw, `${i.unit ?? ''} ${tail}`).length) return { unit: i.unit, name: null, note: tail };
+  return { unit: null, name: null, note: i.qty === null ? i.raw : parseLead(i.raw) };
 }
 
 /* ---------------------------------------------------------------- scaling */
@@ -740,7 +792,8 @@ export class Kitchen {
   getRecipe(id: number, user: string) {
     const r = this.db.prepare(`SELECT r.*, (SELECT 1 FROM kitchen_favourites f WHERE f.recipe_id = r.id AND f.user = ?) AS fav FROM kitchen_recipes r WHERE r.id = ?`).get(user, id) as any;
     if (!r) return null;
-    const ingredients = this.db.prepare('SELECT raw, qty, qty_max, unit, name, note, grp FROM kitchen_ingredients WHERE recipe_id = ? ORDER BY position').all(id) as Ingredient[];
+    const ingredients = this.db.prepare('SELECT raw, qty, qty_max, unit, name, note, grp FROM kitchen_ingredients WHERE recipe_id = ? ORDER BY position').all(id) as Array<Ingredient & { shown: ShownLine }>;
+    for (const i of ingredients) i.shown = shownLine(i);
     const steps = this.db.prepare('SELECT text, grp FROM kitchen_steps WHERE recipe_id = ? ORDER BY position').all(id) as Array<{ text: string; grp: string | null }>;
     return { ...r, tags: JSON.parse(r.tags) as string[], fav: !!r.fav, ingredients, steps };
   }
@@ -920,8 +973,7 @@ export class Kitchen {
       const want = new Set(pick.map((p) => p.index));
       chosen = chosen.filter((_, n) => want.has(n));
     }
-    // A line stored before the parser could read it ("boneless", from "1 lb boneless, skinless chicken breasts") is read again.
-    chosen = chosen.map((i) => (isDescriptorsOnly(i.name) ? { ...i, name: parseIngredientLine(i.raw).name } : i));
+    chosen = chosen.map(readable);
     // A pan's size is not an amount ("9-inch pie plate"), unless someone filled the fields in differently.
     chosen = chosen.map((i) => {
       const was = parseIngredientLine(i.raw); const l = parseListLine(i.raw);

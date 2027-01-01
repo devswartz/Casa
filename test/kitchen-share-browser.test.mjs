@@ -13,7 +13,7 @@ const WEB = new URL('../web/', import.meta.url).pathname;
 const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
 async function boot() {
-  const ing = (qty, unit, name, note = null) => ({ raw: name, qty, qty_max: null, unit, name, note, grp: null });
+  const ing = (qty, unit, name, note = null) => ({ raw: name, qty, qty_max: null, unit, name, note, grp: null, shown: { unit, name, note } });
   const recipe = (id, title) => ({ id, title, servings: 4, prep_min: 20, cook_min: 65, tags: ['dinner'], fav: false, created_by: 'someone', updated_by: 'someone', photo: null, updated_at: 1,
     steps: [{ text: 'Bake.', grp: null }], ingredients: [ing(1.5, 'lb', 'chicken', 'diced'), ing(2, 'cup', 'stock')] });
   const st = { gets: [], fail: null, left: '', delay: 0, body: '%PDF-1.4 test' };

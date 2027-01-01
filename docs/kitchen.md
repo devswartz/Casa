@@ -389,6 +389,21 @@ store releases its rows. Per-store lists and totals are views of the one list
   "Perogies"); a real alias or clarification stays. Display only
   (`shownItem` in `web/assets/kitchen-view.js`).
 
+## A recipe line on the page
+
+The recipe page, the picker and the PDF show a line item first: the amount, the
+**plain item in bold**, then that recipe's details, quieter: "2 lb **chicken
+breasts**, boneless, skinless". `shownLine` (`src/kitchen.ts`) works it out on
+each `GET /recipes/:id` (`shown: {unit, name, note}` on every ingredient) with the
+rules of "One plain name"; nothing stored changes, and the editor shows `raw`.
+
+- The item keeps the recipe's own word: aliases are not used here.
+- **Not a sure split → as written** (`name` null, nothing bold): two things or
+  alternatives in one line, an amount still inside the name. There are no special
+  rules for such lines.
+- **No word may get lost**: if the split would drop one (`lostWords`), the line is
+  shown as written.
+
 ## A recipe's ingredients to the list (the picker)
 
 **Add to shopping list** on a recipe adds nothing by itself: it opens a bottom
@@ -610,7 +625,7 @@ routes); the Kitchen tab shows only when it is true.
 | Method | Path | Does |
 |---|---|---|
 | GET | `/recipes?q=&tag=&fav=1` | list (id, title, tags, photo, servings, times, favourite); `q` searches title, tags and ingredient names |
-| GET | `/recipes/:id` | full recipe with ingredients and steps |
+| GET | `/recipes/:id` | full recipe with ingredients (`shown`: see "A recipe line on the page") and steps |
 | POST | `/recipes` | create (body = recipe; ingredients may be raw lines or structured); `on_duplicate: "ask"` → 409 `{duplicates, suggested_title}` instead of repeating one |
 | GET | `/recipes/:id/pdf` | the recipe as a PDF file; `?servings=N` scales it; `X-Casa-Left-Out` names what is missing |
 | PUT | `/recipes/:id` | replace |

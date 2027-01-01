@@ -7,9 +7,9 @@
  * late, or something had to be left out, the button becomes "PDF ready, tap to
  * share". Where files cannot be shared (most desktops) it is downloaded.
  */
-import { esc } from './parts.js?v=147';
-import { svg } from './icons.js?v=147';
-import { inCasaHub } from './library-viewer.js?v=147';
+import { esc } from './parts.js?v=148';
+import { svg } from './icons.js?v=148';
+import { inCasaHub } from './library-viewer.js?v=148';
 
 const TYPE = 'application/pdf';
 const LEFT = { photo: 'The photo could not be read, so it is not in the PDF.', characters: 'Some characters could not be printed, so they are not in the PDF.' };

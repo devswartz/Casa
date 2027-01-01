@@ -360,3 +360,46 @@ export function joinNotes(...notes: Array<string | null | undefined>): string | 
   }
   return out.join(', ').slice(0, 200) || null;
 }
+
+/** Words that belong to the next one: "finely chopped", "extra large", "hot cooked", "93% lean". */
+const LEANS = /^(extra|free|cage|store|name|family|value|hot|\d+%)$/;
+
+/**
+ * A recipe's wording, item first: "finely chopped fresh parsley" → parsley, ["fresh", "finely chopped"].
+ * The item is `plainName`'s, in the recipe's own words; everything it leaves out is a detail. Null when
+ * that is not a sure split (two things in one line, words that do not line up): show it as written.
+ */
+export function itemFirst(text: string): { name: string; details: string[]; unit: string | null } | null {
+  const p = plainName(text);
+  if (COMPOUND.test(p.name.toLowerCase()) || /^(each|an?)\b|[\d()]/i.test(p.name)) return null;
+  const all = words(text.replace(/\s+/g, ' '));
+  const bare = all.map((w) => w.toLowerCase().replace(/[,;.]+$/, ''));
+  const keep: number[] = [];
+  for (const w of words(p.name.toLowerCase())) {
+    const at = bare.indexOf(w.replace(/[,;.]+$/, ''), (keep.at(-1) ?? -1) + 1);
+    if (at < 0) return null;
+    keep.push(at);
+  }
+  // "parmesan cheese" and "basil leaves" read better whole.
+  while (/^(cheese|leaf|leaves)$/.test(bare[keep.at(-1)! + 1] ?? '')) keep.push(keep.at(-1)! + 1);
+  const end = keep.at(-1)!;
+  const counts = (w: string) => (w in CONTAINERS ? CONTAINERS[w] : singular(w)) === p.unit;
+  const unitAt = p.unit ? bare.findIndex((w, i) => !keep.includes(i) && counts(w)) : -1;
+  const out = all.map((_, i) => i).filter((i) => !keep.includes(i) && i !== unitAt && !(bare[i] === 'of' && i === unitAt + 1));
+  if (out.some((i) => i < end && bare[i]! in CONTAINERS)) return null;
+
+  const front: string[] = [];
+  let phrase: string[] = [];
+  for (const i of out.filter((x) => x < end)) {
+    phrase.push(all[i]!.replace(/[,;]+$/, ''));
+    const more = (ADVERB.has(bare[i]!) && bare[i] !== 'fresh') || LEANS.test(bare[i]!) || /^(and|&)$/.test(bare[i]!) || /^(and|&)$/.test(bare[i + 1] ?? '') || (bare[i] === 'fresh' && /^(ground|cracked|squeezed)$/.test(bare[i + 1] ?? ''));
+    if (more && out.includes(i + 1) && i + 1 < end) continue;
+    if (/^(and|&)$/.test(bare[i]!)) return null; // what it joins stayed in the name
+    const d = phrase.join(' ');
+    front.push(d[0]!.toLowerCase() + d.slice(1)); phrase = [];
+  }
+  const done = (d: string) => words(d.toLowerCase()).some((w) => CUT.has(w) || STATE.has(w));
+  const tail = out.filter((i) => i > end).map((i) => all[i]).join(' ').replace(/^[\s,;-]+/, '');
+  const name = keep.map((i) => all[i]).join(' ').replace(/[,;]+$/, '');
+  return { name, details: [...front.filter((d) => !done(d)), ...front.filter(done), tail].filter(Boolean), unit: p.unit };
+}

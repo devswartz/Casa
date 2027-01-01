@@ -1,18 +1,24 @@
 /*
  * "Add to shopping list" on a recipe: a bottom sheet to tick which ingredients to
  * add. Nothing is ticked at first and nothing is added until "Add selected".
- * openPicker({ rows: [{ index, raw, name, note, grp, amount }], onAdd(rows) }):
+ * openPicker({ rows: [{ index, raw, line, grp }], onAdd(rows) }), `line` being lineHtml's:
  * onAdd resolves → the sheet closes; it rejects → the reason shows in the sheet and
  * the ticks stay. A modal <dialog> on <body>, so a repaint of the page behind it
  * cannot reset it and it sits above the shell. Cancel, Escape or a tap outside closes.
  */
-import { esc } from './parts.js?v=147';
+import { esc } from './parts.js?v=148';
+
+/** One recipe line, the item in bold: the amount, the item, its details. No item: the words as written (the server was not sure). */
+export function lineHtml(amount, { name, note }) {
+  const a = amount ? `<span class="kamt">${esc(amount)}</span> ` : '';
+  return name ? `${a}<b>${esc(name)}</b>${note ? `<small>, ${esc(note)}</small>` : ''}` : a + esc(note);
+}
 
 export function pickerHtml(rows) {
   let grp = null;
   const list = rows.map((r, n) => {
     const h = (r.grp || null) !== grp ? ((grp = r.grp || null) ? `<li class="kgrp">${esc(grp)}</li>` : '') : '';
-    return `${h}<li><label><input type="checkbox" data-pick="${n}"><span>${r.amount ? `<b>${esc(r.amount)}</b> ` : ''}${esc(r.name)}${r.note ? `<small>, ${esc(r.note)}</small>` : ''}</span></label></li>`;
+    return `${h}<li><label><input type="checkbox" data-pick="${n}"><span>${r.line}</span></label></li>`;
   }).join('');
   return `<header><h3 id="kpick-t">Which do you need?</h3><button type="button" data-pick-all>Select all</button></header>
     <ul>${list}</ul>

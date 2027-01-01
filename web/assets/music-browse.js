@@ -26,8 +26,8 @@
  *
  * The *Html helpers and playBody() are pure (no DOM, no fetch): tests run them in Node.
  */
-import { esc } from './parts.js?v=147';
-import { svg } from './icons.js?v=147';
+import { esc } from './parts.js?v=148';
+import { svg } from './icons.js?v=148';
 
 const B = '/api/v1/music/browse';
 export const TABS = [['home', 'Home'], ['search', 'Search'], ['library', 'Your Library']];

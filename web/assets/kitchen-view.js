@@ -34,12 +34,12 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=147';
-import { svg } from './icons.js?v=147';
-import { createReceipts } from './receipts-view.js?v=147';
-import { openLightbox } from './kitchen-lightbox.js?v=147';
-import { openPicker } from './kitchen-pick.js?v=147';
-import { createShare } from './kitchen-share.js?v=147';
+import { esc } from './parts.js?v=148';
+import { svg } from './icons.js?v=148';
+import { createReceipts } from './receipts-view.js?v=148';
+import { openLightbox } from './kitchen-lightbox.js?v=148';
+import { openPicker, lineHtml } from './kitchen-pick.js?v=148';
+import { createShare } from './kitchen-share.js?v=148';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -70,6 +70,9 @@ export function amount(qty, qtyMax, unit) {
   const u = !many || ABBR.has(unit) ? unit : (PLURAL[unit] || `${unit}s`);
   return num ? `${num} ${u}` : u;
 }
+
+/** A recipe's ingredient at `f` times its amounts, as the server laid it out (`shown`). */
+const shownHtml = (i, f) => lineHtml(amount(i.qty === null ? null : i.qty * f, i.qty_max === null ? null : i.qty_max * f, i.shown.unit), i.shown);
 
 /** Scale factor for showing `want` servings of a recipe made for `base`. */
 export const factorFor = (base, want) => (base && want ? want / base : 1);
@@ -394,8 +397,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     let grp = null;
     const ings = (r.ingredients || []).map((i) => {
       const h = (i.grp || null) !== grp ? ((grp = i.grp || null) ? `<li class="kgrp">${esc(grp)}</li>` : '') : '';
-      const a = amount(i.qty === null ? null : i.qty * f, i.qty_max === null ? null : i.qty_max * f, i.unit);
-      return `${h}<li><b>${esc(a)}</b> ${esc(i.name)}${i.note ? `<small>, ${esc(i.note)}</small>` : ''}</li>`;
+      return `${h}<li>${shownHtml(i, f)}</li>`;
     }).join('');
     grp = null;
     let n = 0;
@@ -1020,8 +1022,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       const f = factorFor(r.servings, want);
       S.note = null; paint();
       picker = openPicker({
-        rows: (r.ingredients || []).map((i, index) => ({ index, raw: i.raw, name: i.name, note: i.note, grp: i.grp || null,
-          amount: amount(i.qty === null ? null : i.qty * f, i.qty_max === null ? null : i.qty_max * f, i.unit) })),
+        rows: (r.ingredients || []).map((i, index) => ({ index, raw: i.raw, grp: i.grp || null, line: shownHtml(i, f) })),
         onAdd: async (rows) => {
           try {
             const d = await call('/api/v1/kitchen/shopping/from-recipe', json('POST', { recipe_id: r.id, servings: want, ingredients: rows.map(({ index, raw }) => ({ index, raw })) }));

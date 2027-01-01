@@ -112,7 +112,9 @@
 #view-kitchen .king,#view-kitchen .ksteps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
 #view-kitchen .king li{padding:9px 2px;border-bottom:.75px solid rgba(255,255,255,.07);font-size:15px;line-height:1.35}
 #view-kitchen .king li:last-child{border-bottom:0}
-#view-kitchen .king b{color:var(--k-acc);font-weight:650}
+#view-kitchen .king li{overflow-wrap:anywhere}
+#view-kitchen .kamt{color:var(--k-acc)}
+#view-kitchen .king b{font-weight:680}
 #view-kitchen .king small{color:var(--mute)}
 #view-kitchen .kgrp{color:var(--ink-2);font-weight:700;font-size:13px !important;text-transform:uppercase;letter-spacing:.05em;padding-top:14px !important;border-bottom:0 !important}
 #view-kitchen .ksteps{gap:12px}
@@ -343,7 +345,8 @@
 .kpick label{display:flex;align-items:center;gap:12px;min-height:48px;padding:6px 0;box-sizing:border-box;font-size:16px;line-height:1.35;cursor:pointer;-webkit-tap-highlight-color:transparent}
 .kpick label span{min-width:0;overflow-wrap:anywhere}
 .kpick input{width:24px;height:24px;margin:0;flex:none;accent-color:var(--k-acc)}
-.kpick b{color:var(--k-acc);font-weight:650}
+.kpick .kamt{color:var(--k-acc)}
+.kpick b{font-weight:680}
 .kpick small{color:var(--mute)}
 .kpick .kpick-err{margin:8px 18px 0;padding:11px 14px;border-radius:16px;background:rgba(255,120,100,.14);color:var(--warn);font-size:14px;line-height:1.4;flex:none}
 .kpick footer{display:flex;gap:10px;flex:none;padding:12px 18px calc(12px + env(safe-area-inset-bottom));border-top:.75px solid rgba(255,255,255,.1)}

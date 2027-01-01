@@ -15,7 +15,7 @@ import { recipePdf, amountText, publicSource, pdfName, printable } from '../dist
 import { amount } from '../web/assets/kitchen-view.js';
 import { tmpDir } from './tmp.mjs';
 
-const ing = (qty, unit, name, note = null, grp = null, qty_max = null) => ({ raw: 'RAWLINE', qty, qty_max, unit, name, note, grp });
+const ing = (qty, unit, name, note = null, grp = null, qty_max = null) => ({ raw: 'RAWLINE', qty, qty_max, unit, name, note, grp, shown: { unit, name, note } });
 const recipe = (over = {}) => ({ title: 'Jalapeño Crème Pie', servings: 4, yield_text: null, source_url: null, notes: null, prep_min: 20, cook_min: 65, total_min: null,
   ingredients: [ing(1.5, 'cup', 'flour'), ing(2, 'clove', 'garlic', 'minced', null, 3), ing(0.5, 'cup', 'crème fraîche', null, 'Topping')],
   steps: [{ text: 'Heat the oven to 375°F.', grp: null }, { text: 'Bake.', grp: null }], ...over });

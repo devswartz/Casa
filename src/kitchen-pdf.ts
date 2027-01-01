@@ -8,13 +8,13 @@ import { PDFDocument, GlobalFonts, createCanvas, loadImage, type Image, type SKR
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import type { Ingredient } from './kitchen.js';
+import type { Ingredient, ShownLine } from './kitchen.js';
 import { NEEDS_PREFIX } from './kitchen-crouton.js';
 
 export interface PdfRecipe {
   title: string; servings: number | null; yield_text: string | null; source_url: string | null; notes: string | null;
   prep_min: number | null; cook_min: number | null; total_min: number | null;
-  ingredients: Ingredient[]; steps: Array<{ text: string; grp: string | null }>;
+  ingredients: Array<Ingredient & { shown: ShownLine }>; steps: Array<{ text: string; grp: string | null }>;
 }
 /** What the PDF had to do without: the page says so before it is sent. */
 export type LeftOut = 'photo' | 'characters';
@@ -226,7 +226,9 @@ function layout(r: PdfRecipe, photo: { w: number; h: number; image: Image } | nu
     /* Two balanced columns (one for a short list); a row is never split. */
     const cols = r.ingredients.length > 5 ? 2 : 1, gutter = 24, cw = (full - gutter * (cols - 1)) / cols;
     const rows = grouped(r.ingredients, cw, (i) => ({
-      lines: wrap([{ text: amountText(i.qty, i.qty_max, i.unit), bold: true }, { text: ` ${i.name}${i.note ? `, ${i.note}` : ''}` }], body, cw - 12),
+      lines: wrap(i.shown.name
+        ? [{ text: `${amountText(i.qty, i.qty_max, i.shown.unit)} ` }, { text: `${i.shown.name}${i.shown.note ? ',' : ''}`, bold: true }, { text: ` ${i.shown.note ?? ''}` }]
+        : [{ text: `${amountText(i.qty, i.qty_max, i.shown.unit)} ${i.shown.note}` }], body, cw - 12),
       size: body, lead: body * 1.34, gap: 3.5 * k, label: '•', indent: 12 }));
     section('Ingredients', Math.min(90, rows.reduce((a, b) => a + tall(b), 0) / cols));
     let at = 0;
@@ -302,7 +304,7 @@ export async function recipePdf(recipe: PdfRecipe, opts: { servings?: number | n
     yield_text: factor === 1 ? say(recipe.yield_text) : null,
     source_url: publicSource(recipe.source_url),
     notes: say(recipe.notes?.startsWith(NEEDS_PREFIX) ? recipe.notes.replace(/^.*\n*/, '') : recipe.notes),
-    ingredients: recipe.ingredients.map((i) => ({ ...i, qty: i.qty === null ? null : i.qty * factor, qty_max: i.qty_max === null ? null : i.qty_max * factor, name: say(i.name), note: say(i.note), grp: say(i.grp) })),
+    ingredients: recipe.ingredients.map((i) => ({ ...i, qty: i.qty === null ? null : i.qty * factor, qty_max: i.qty_max === null ? null : i.qty_max * factor, shown: { unit: i.shown.unit, name: i.shown.name && say(i.shown.name), note: say(i.shown.note) }, grp: say(i.grp) })),
     steps: recipe.steps.map((s) => ({ text: say(s.text), grp: say(s.grp) })).filter((s) => s.text),
   };
   let photo = null;
