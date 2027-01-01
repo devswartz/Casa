@@ -316,6 +316,32 @@ export function crewBarHtml(members) {
   return `<span class="pcrew" role="img" aria-label="${esc(crewWords(summarize(members)))}">${segs}${more}<span>${esc(crewWords(summarize(members)))}</span></span>`;
 }
 
+// ============================================================== faults ====
+/** The runner's billing-guard codes (runner/src/safety.mjs, session.mjs, runner.mjs). Every other fault is something else. */
+const BILLING_FAULTS = new Set(['api_key_in_use', 'wrong_credential', 'third_party_provider', 'overage_in_use', 'account_mismatch', 'billing_guard', 'billing']);
+/** The start faults (no billing involved): Claude Code never got going. */
+const START_FAULTS = new Set(['preflight_failed', 'preflight_unreadable', 'not_init', 'permission_mode_mismatch', 'worktree_missing']);
+
+/** What a session fault actually was, from casa's "code: detail": {kind, title, text, raw}. */
+export function faultInfo(fault) {
+  const raw = String(fault ?? '');
+  const code = raw.split(':', 1)[0];
+  if (BILLING_FAULTS.has(code)) return { kind: 'billing', title: 'Stopped by the billing guard', text: '', raw };
+  // runner/src/session.mjs launchFailure words it this way.
+  const dir = code === 'preflight_failed' && raw.match(/working directory missing: (.+?) does not exist, so Claude Code/)?.[1];
+  if (dir) return { kind: 'folder', title: 'Folder not found', text: `${dir} was not found. Check its drive is connected on that PC.`, raw };
+  if (START_FAULTS.has(code)) return { kind: 'start', title: 'Couldn\u2019t start', text: 'Claude Code could not start this session.', raw };
+  return { kind: 'stopped', title: 'Session stopped', text: '', raw };
+}
+
+/** The fault box (session header and transcript). Billing and unknown faults show the raw text; start faults fold it away. */
+export function faultHtml(fault) {
+  const f = faultInfo(fault);
+  const raw = f.raw ? `<p>${esc(f.raw)}</p>` : '';
+  const body = f.text ? `<p>${esc(f.text)}</p>${raw && `<details><summary>Technical details</summary>${raw}</details>`}` : raw;
+  return `<div class="cfault"><b>${esc(f.title)}</b>${body}</div>`;
+}
+
 /**
  * What the project is doing right now, as [text, tone]. Order = what matters
  * to Devon: a question, a fault, workers running, a finished team, ready.
@@ -354,7 +380,7 @@ export function activityLine(manager, members = [], machine = '', { notify = fal
   const c = summarize(members);
   const live = members.filter((m) => stateOf(m) === 'working');
   if (manager.pending > 0) return [manager.pending === 1 ? 'Needs your answer' : `${manager.pending} need your answer`, 'wait'];
-  if (manager.status === 'fault') return ['Stopped by the billing guard', 'bad'];
+  if (manager.status === 'fault') return [faultInfo(manager.fault).title, 'bad'];
   if (manager.resume_state) return [resumeWords(manager), manager.resume_state === 'scheduled' ? '' : 'bad'];
   if (notify) return ['Asked you to do something', 'wait'];
   if (manager.activity) return [String(manager.activity), live.length || ['running', 'starting'].includes(manager.status) ? 'run' : ''];

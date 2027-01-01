@@ -327,7 +327,7 @@ test('the fault and offline states are loud, and the composer stands down', () =
   const head = sessionHeadHtml(s, { runners: [] }, false);
   assert.match(head, /Stopped by the billing guard/);
   assert.match(head, /is offline/);
-  assert.match(badge('fault', false), /billing guard.*Runner offline/);
+  assert.match(badge('fault', false), /Stopped.*Runner offline/);
   assert.match(composerHtml({ online: false, status: 'idle' }), /disabled/);
   assert.match(composerHtml({ online: true, status: 'running' }), /data-stop/);
   const slash = composerHtml({ online: true, status: 'idle', commands: [{ name: 'review', description: 'Review' }, { name: 'compact', description: 'c' }], slash: 'rev' });
@@ -413,11 +413,11 @@ test('"See older" toggles: every UI flag the click handler flips is handed to li
 test('homeVerdict: a session fault clears once the session is archived, handed over or superseded by a healthy one', () => {
   const f = { id: 'a', status: 'fault', role: 'manager', runner: 'ct105', project: 'p', created_at: 1 };
   const R = { id: 'ct105', online: true };
-  assert.deepEqual(homeVerdict({ runners: [R], sessions: [f] }), ['bad', '1 billing-guard fault']);
+  assert.deepEqual(homeVerdict({ runners: [R], sessions: [f] }), ['bad', '1 fault']);
   assert.equal(homeVerdict({ runners: [R], sessions: [{ ...f, archived: 1 }] }), null);
   assert.equal(homeVerdict({ runners: [R], sessions: [{ ...f, rotated_to: 'x' }] }), null);
   assert.equal(homeVerdict({ runners: [R], sessions: [f, { ...f, id: 'b', status: 'idle', created_at: 2 }] }), null);
-  assert.deepEqual(homeVerdict({ runners: [R], sessions: [f, { ...f, id: 'b', status: 'idle', created_at: 0 }] }), ['bad', '1 billing-guard fault']);
+  assert.deepEqual(homeVerdict({ runners: [R], sessions: [f, { ...f, id: 'b', status: 'idle', created_at: 0 }] }), ['bad', '1 fault']);
 });
 
 test('an offline manager says "PC asleep" when casa can wake it, "Runner offline" when not', () => {

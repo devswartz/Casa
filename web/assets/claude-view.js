@@ -13,7 +13,7 @@ import { svg } from './icons.js?v=141';
 import { esc } from './parts.js?v=141';
 import { paceCardHtml } from './pace-view.js?v=141';
 import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=141';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=141';
+import { activityLine, faultHtml, faultInfo, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=141';
 import { agoShort, needsHtml } from './needs-view.js?v=141';
 import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=141';
 import { terminalsModel } from './terminals-view.js?v=141';
@@ -27,12 +27,12 @@ const modeLabel = (m) => (MODES.find(([k]) => k === m) || [m, m])[1];
 
 const STATUS = {
   starting: ['Starting', 'run'], running: ['Running', 'run'], waiting: ['Waiting for you', 'wait'],
-  idle: ['Ready', 'ok'], done: ['Done', 'ok'], error: ['Error', 'bad'], fault: ['Stopped: billing guard', 'bad'],
+  idle: ['Ready', 'ok'], done: ['Done', 'ok'], error: ['Error', 'bad'], fault: ['Stopped', 'bad'],
   lost: ['Session ended', 'idle'],
 };
 export function badge(status, online = true, runner = null) {
   const [label, cls] = STATUS[status] || [status, 'idle'];
-  // (fault = a billing guard tripped: an API key, the wrong credential, or paid overage)
+  // (what a fault was is said by faultInfo, team-view.js: not every fault is the billing guard)
   return `<span class="cbadge ${cls}">${esc(label)}</span>${online ? '' : `<span class="cbadge off">${esc(offlineKind(runner).badge)}</span>`}`;
 }
 
@@ -314,7 +314,7 @@ function itemHtml(ev, log, now) {
     case 'limit': return ''; // shown once, under the header (limitNote)
     case 'autoresume': return autoResumeLine(e);
     case 'fault':
-      return `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(e.code)}: ${esc(e.detail)}</p></div>`;
+      return faultHtml(`${e.code}: ${e.detail}`);
     case 'note': return `<div class="cline${e.level === 'error' ? ' bad' : e.level === 'warn' ? ' warn' : ''}">${e.link ? `<a href="#claude/${esc(e.link)}" data-sid="${esc(e.link)}">${esc(e.text)}</a>` : esc(e.text)}${e.doc ? ` · <a href="#claude/handoff/${esc(e.doc)}" data-hdoc="${esc(e.doc)}">Read the handoff</a>` : ''}</div>`;
     case 'handoff': return log.handoffs?.get(e.hid) === ev ? handoffCardHtml(e) : '';
     default: return teamEventHtml(e) ?? '';
@@ -709,7 +709,7 @@ export function newSessionAccountWords(r) {
  *   In terminals  the live ones and the newest few, "All N" to #claude/terminals
  *   Archive     a row to #claude/archive
  *
- * The header says only what is WRONG (a billing-guard fault, no machine
+ * The header says only what is WRONG (a fault, no machine
  * online, a machine offline); a healthy page has no verdict, the sections are
  * the verdict. "+" opens New. `ui.edit` = the Projects section is in Edit
  * (each row offers Archive and archive-ui's Hide project).
@@ -721,12 +721,16 @@ export function homeVerdict(ov) {
   const runners = ov?.runners || [];
   const sessions = ov?.sessions || [];
   // A session fault shows only while it is still true: not once the session is archived, handed over, or
-  // replaced by a newer healthy session of the same project (a billing-guard fault is final for its session).
+  // replaced by a newer healthy session of the same project (a fault is final for its session).
   const live = sessions.filter((s) => !s.parent_id && !s.archived && !s.rotated_to);
   const superseded = (s) => live.some((o) => o !== s && o.status !== 'fault' && o.runner === s.runner && o.project === s.project && o.role === s.role && (o.created_at ?? 0) > (s.created_at ?? 0));
-  const faulted = runners.filter((r) => r.fault).length + live.filter((s) => s.status === 'fault' && !superseded(s)).length;
+  const faults = [
+    ...runners.filter((r) => r.fault).map((r) => `${r.fault.code}: ${r.fault.detail}`),
+    ...live.filter((s) => s.status === 'fault' && !superseded(s)).map((s) => s.fault),
+  ];
   const offline = runners.filter((r) => !r.online);
-  if (faulted) return ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`];
+  const kind = faults.every((f) => faultInfo(f).kind === 'billing') ? 'billing-guard fault' : 'fault';
+  if (faults.length) return ['bad', `${faults.length} ${kind}${faults.length === 1 ? '' : 's'}`];
   if (!runners.length) return ['bad', 'No runners configured'];
   if (offline.length === runners.length) return ['bad', 'No machine is online'];
   if (offline.length) return ['off', offline.map((r) => `${machineName(r, ov)} ${asleep(r) ? 'asleep' : 'offline'}`).join(' and ')];
@@ -1073,7 +1077,7 @@ export function sessionHeadHtml(s, ov, online) {
       <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ` · <em class="coff">${esc(offlineKind(runnerOf(ov, s.runner)).badge)}</em>`}</s></span>
       ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>
     ${resumeBannerHtml(s)}
-    ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
+    ${s.status === 'fault' ? faultHtml(s.fault) : ''}
     ${!online ? `<div class="cwarn">${esc(offlineKind(runnerOf(ov, s.runner), machineOf(ov, s.runner, s.machine)).note)}</div>` : ''}`;
 }
 

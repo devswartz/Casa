@@ -19,7 +19,7 @@ test('the header is slim: back, title, one status line, ⋯. No selects, tokens 
   assert.match(h, /class="cmore" data-ssheet/);
   assert.doesNotMatch(h, /<select|data-handoff|data-archive|cusage|in · /);
   assert.match(sessionHeadHtml({ ...MGR, status: 'waiting' }, OV, true), /cst wait/, 'amber = needs you');
-  assert.match(sessionHeadHtml({ ...MGR, status: 'fault', fault: 'x' }, OV, true), /cst bad[\s\S]*Stopped by the billing guard/, 'a fault stays loud');
+  assert.match(sessionHeadHtml({ ...MGR, status: 'fault', fault: 'x' }, OV, true), /cst bad[\s\S]*Session stopped/, 'a fault stays loud');
   assert.match(sessionHeadHtml(MGR, OV, false), /Runner offline[\s\S]*is offline/);
 });
 
