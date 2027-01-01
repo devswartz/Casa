@@ -24,7 +24,7 @@ Opt-in per viewer per person (`PUT /api/v1/smart-alerts {person, kind:"low_batt"
 Switches on the collar's person (`kind: "pet_left"`, `"pet_alone_out"`), own switch only.
 - **left Home**: collar's newest fix clearly outside Home (fix error counted), a fix inside Home earlier (≤ 45 min before), two outside fixes ≥ 1 min apart, within 20 min of the departure.
 - **left Home without Devon or Vida**: same departure, every phone fresh, not paused, accurate and farther than 75 m (plus both fixes' error); held 3 min before it is said; once per departure. Any phone within 75 m = "with her", no alert.
-- **Fail closed, and say so**: a collar last seen outside that goes stale (>45 min), or a stale/paused/rough phone while nobody fresh is near her, sends "Can't tell where Miley is: collar last seen 1 h 25 min ago 📡" (once per episode, under the without-anybody switch). Collar stale and last seen inside Home: silence.
+- **Fail closed, and say so**: a collar last seen outside that goes stale (>45 min), or a paused/rough phone while nobody fresh is near her, sends "Can't tell where Miley is: collar last seen 1 h 25 min ago 📡" (once per episode, under the without-anybody switch). Collar stale and last seen inside Home: silence. A silent (stale) PHONE is never pushed (Devon, 2027-01-01): if that is all that stands in the way, nothing is sent; the reason stays in the fence verdict.
 - `fenceOf()` in `src/smart-pet.ts` is the pure verdict; `cantTell()` gives the sentence a UI can show.
 
 ## B4 Find Miley (`src/pet-find.ts`)

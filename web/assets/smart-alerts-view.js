@@ -1,6 +1,6 @@
 /*
  * Map → Place alerts → Smart alerts: arriving soon, hasn't left, somewhere
- * new, phone gone quiet (and back online), and late.
+ * new, late, low battery and the dog's fence.
  *
  * Pure HTML from GET /api/v1/smart-alerts (src/smart-alerts-routes.ts) plus
  * its own wiring, mountSmart(), so app.js needs only a route and one call.
@@ -19,7 +19,6 @@ export const OPT_LABEL = {
   eta: (v) => `${v} min away`,
   not_left: (v) => (v[0] === 't' ? `after ${clock(v.slice(1))}` : `after ${v.slice(1)} h there`),
   new_place: (v) => `not visited in ${v} days`,
-  quiet: (v) => (v === '60' ? 'quiet 1 hour' : `quiet ${Number(v) / 60} hours`),
   low_batt: (v) => `at ${v}% or less`,
 };
 
@@ -58,8 +57,7 @@ export function smartHtml(d, note = null) {
         <div class="sa-chips">${places.map((q) => chip(k, 'not_left', q)).join('')}</div></div>`
         : '<p class="usrc">No saved places yet. Add one on the Map.</p>'}
       <div class="pa-row sa-row">${box(k, 'new_place', null, 'Somewhere new')}${select(k, 'new_place', '')}</div>
-      ${d.offline && k in d.offline ? `<div class="pa-row sa-row"><label class="pa-tog"><input type="checkbox" data-sa="${esc(k)}" data-kind="offline"${d.offline[k] ? ' checked' : ''}><span>Phone offline</span></label></div>` : ''}
-      ${d.options?.quiet ? `<div class="pa-row sa-row">${box(k, 'quiet', null, 'Phone gone quiet')}${select(k, 'quiet', '')}</div>` : ''}
+      ${d.offline && k in d.offline ? `<div class="pa-row sa-row"><label class="pa-tog"><input type="checkbox" data-sa="${esc(k)}" data-kind="offline"${d.offline[k] ? ' checked' : ''}><span>Location turned off</span></label></div>` : ''}
       <div class="pa-row sa-row">${box(k, 'late', null, `Not at ${esc(homeName)} by`)}<label class="sa-opt"><span></span><input type="time" data-sopt="late" data-sa="${esc(k)}" value="${esc(optOf(k, 'late') || '22:00')}" aria-label="Not home by"></label></div>
       <div class="pa-row sa-row">${box(k, 'low_batt', null, p.pet ? 'Collar battery low' : 'Battery low')}${select(k, 'low_batt', '')}</div>
       ${p.pet ? `<div class="pa-row sa-row">${box(k, 'pet_left', null, `Left ${esc(homeName)}`)}</div>
@@ -77,8 +75,7 @@ export function smartHtml(d, note = null) {
     <section class="ucard palerts"><h3><b>How these work</b></h3>
       <p class="usrc"><b>Soon</b> is a rough estimate from distance and recent speed, sent once per trip, only while they are clearly driving toward the place.
       <b>Hasn’t left</b> is sent once a day (or once a stay). <b>Somewhere new</b> means stopped 15+ minutes somewhere not visited in the chosen days, and names only the nearest saved place.
-      ${d.offline ? '<b>Phone offline</b> (on unless you turn it off) is sent once when Casa has heard nothing from their phone for 12 hours, or when location was turned off; you hear again when it is back.' : ''}
-      ${d.options?.quiet ? '<b>Phone gone quiet</b> means no location update while they were on the move or away from a saved place; you hear again when it is back.' : ''}
+      ${d.offline ? '<b>Location turned off</b> (on unless you turn it off) is sent once when their phone reports that location was turned off; you hear again when it is back. A phone that is only quiet never sends anything: the Map shows it as offline.' : ''}
       <b>Not home by</b> is sent once that evening. <b>Battery low</b> is sent once per discharge cycle, on a fresh reading and only when not charging; if it comes during quiet hours you hear when they end.
       <b>Left Home</b> and <b>without Devon or Vida</b> (Miley only) need a fresh collar and, for the second, fresh phones: if either is old you hear “can’t tell” rather than a guess.</p>
       <p class="usrc">Nothing is sent from old or fuzzy location data, or while someone has paused sharing. Quiet hours from Place alerts apply${q ? ` (${esc(q.start)} to ${esc(q.end)})` : ' (off now)'}.</p>

@@ -1,7 +1,9 @@
 /**
- * SMART ALERTS for the Map: "Miley is about 5 min from Home 🚗", plus four
- * opt-in "unexpected" nudges: hasn't left, somewhere new, phone gone quiet
- * (and back online), and late.
+ * SMART ALERTS for the Map: "Miley is about 5 min from Home 🚗", plus
+ * opt-in "unexpected" nudges: hasn't left, somewhere new, late, low battery
+ * and the dog's fence. NEVER "a phone has gone silent" (Devon, 2027-01-01):
+ * silence is shown in Casa, not pushed (src/phone-health.ts). Switches and
+ * rows of the removed 'quiet' kind stay in the database and do nothing.
  *
  * OPT-IN, per viewer, per person, per alert (and per place where a place is
  * involved). DEFAULT OFF: no row, no push, and no work. A person nobody has
@@ -22,29 +24,25 @@
  *
  * NEVER ON BAD DATA. Not acting is always fine; acting on a stale or
  * low-accuracy fix is not. Every check below fails closed:
- *  - A PAUSED person (sharing paused) has no location: nothing is evaluated,
- *    and a silence that overlaps a pause is not a silence.
+ *  - A PAUSED person (sharing paused) has no location: nothing is evaluated.
  *  - ARRIVING SOON needs ≥ 3 fresh, accurate fixes, each closer to the place
  *    than the last, a heading that points at it (closing ratio and
  *    cross-track), driving speed, and the same verdict on two different
  *    newest fixes before it fires. Once per trip per place per viewer.
- *  - PHONE GONE QUIET counts the silence only from when casa itself was up to
- *    see it (a casa restart is not everybody's phone going quiet), and only
- *    when they were last moving or not at a saved place.
  *  - Every alert is once per episode per viewer (`smart_alert_fired`,
  *    survives a restart) plus a per-kind cooldown.
  */
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
-import { FUTURE_TOLERANCE_MS, haversineM, liveSpeed, type Place, type TrackPoint } from './people.js';
+import { FUTURE_TOLERANCE_MS, haversineM, type Place, type TrackPoint } from './people.js';
 import { hhmm, inQuiet, type AlertMode, type Observation, type Quiet, type Viewer } from './place-alerts.js';
 import { pickIndex, randomPicker } from './place-alert-text.js';
 import { smartPool, smartText, type SmartKind } from './smart-alert-text.js';
 import { ageText, batteryLow, fenceOf, LOW_BATT_VALUES, PET_DEFAULTS, rearms, silentSince, staleFor, type Fence, type LiveRow, type PetCfg } from './smart-pet.js';
 import { segmentTrips, type StopSeg } from './trips.js';
 
-/** The switchable kinds. 'back' (back online) rides on 'quiet'. */
-export const SMART_KINDS = ['eta', 'not_left', 'new_place', 'quiet', 'late', 'low_batt', 'pet_left', 'pet_alone_out'] as const;
+/** The switchable kinds. */
+export const SMART_KINDS = ['eta', 'not_left', 'new_place', 'late', 'low_batt', 'pet_left', 'pet_alone_out'] as const;
 export type SmartPrefKind = (typeof SMART_KINDS)[number];
 /** Kinds that are set per saved place; the rest are per person. */
 export const PLACE_KINDS: ReadonlySet<SmartPrefKind> = new Set(['eta', 'not_left']);
@@ -54,7 +52,6 @@ export const SMART_OPTIONS: Record<SmartPrefKind, { values: string[]; dflt: stri
   eta: { values: ['3', '5', '10'], dflt: '5' },
   not_left: { values: ['t17:00', 't18:00', 't19:00', 't20:00', 'd2', 'd4', 'd8'], dflt: 't18:00' },
   new_place: { values: ['14', '30', '60'], dflt: '30' },
-  quiet: { values: ['60', '90', '120'], dflt: '60' },
   late: { values: [], dflt: '22:00' },
   /** Percent at or under which the battery alert fires. */
   low_batt: { values: LOW_BATT_VALUES, dflt: '15' },
@@ -70,7 +67,7 @@ export const DEFER_KINDS: ReadonlySet<SmartKind> = new Set(['low_batt']);
 export function normOpt(kind: string, opt: unknown): string | null {
   if (typeof opt !== 'string') return null;
   switch (kind) {
-    case 'eta': case 'new_place': case 'quiet': case 'low_batt':
+    case 'eta': case 'new_place': case 'low_batt':
       return SMART_OPTIONS[kind].values.includes(opt) ? opt : null;
     case 'not_left': {
       if (/^t/.test(opt)) return hhmm(opt.slice(1)) !== null ? opt : null;
@@ -96,8 +93,6 @@ export interface SmartCfg {
   newMinHistoryMs: number;
   /** A saved place nearer than this names the area ("near Home"). */
   nearPlaceM: number;
-  /** Speed at the last fix that counts as "moving" for the quiet alert. */
-  movingMps: number;
   /** Time-of-day alerts fire only within this window after their time (a late restart is not news). */
   clockWindowMs: number;
   /** Per (viewer, person, kind, place): one push per this window, whatever the episode. */
@@ -146,9 +141,8 @@ export const SMART_DEFAULTS: SmartCfg = {
   newRadiusM: 250,
   newMinHistoryMs: 7 * 24 * HOUR,
   nearPlaceM: 15_000,
-  movingMps: 2,
   clockWindowMs: 3 * HOUR,
-  cooldownMs: { eta: 20 * MIN, not_left: 6 * HOUR, new_place: 2 * HOUR, quiet: 2 * HOUR, back: 0, late: 6 * HOUR, low_batt: 0, pet_left: 0, pet_alone_out: 0, pet_unsure: 0 },
+  cooldownMs: { eta: 20 * MIN, not_left: 6 * HOUR, new_place: 2 * HOUR, late: 6 * HOUR, low_batt: 0, pet_left: 0, pet_alone_out: 0, pet_unsure: 0 },
   pet: PET_DEFAULTS,
 };
 
@@ -280,18 +274,6 @@ export function late(obs: Observation, home: Place | null, at: string, now: numb
   return { person: '', kind: 'late', place_id: '', place: home.name, episode: dayKey(now - since * MIN), time: timeLabel };
 }
 
-/**
- * Phone gone quiet: pure. `silentSince` is the newest of the last fix, casa's
- * own start and the end of any pause, so a silence casa did not watch (or one
- * the person asked for) never counts.
- */
-export function quiet(obs: Observation, silentSince: number, lastMoving: boolean, minutes: number, now: number): SmartEvent | null {
-  if (!finite(obs.last_fix_ms) || !finite(silentSince)) return null;
-  if (now - silentSince < minutes * MIN) return null;
-  if (obs.place_id !== null && !lastMoving) return null;
-  return { person: '', kind: 'quiet', place_id: '', place: null, episode: String(obs.last_fix_ms) };
-}
-
 /** The coarse area for "somewhere new": the nearest saved place within reach, or null. */
 export function nearestPlace(places: readonly Place[], lat: number, lon: number, maxM: number): Place | null {
   let best: Place | null = null; let bd = Infinity;
@@ -371,8 +353,6 @@ export interface SmartDeps {
   /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
   pick?: (n: number) => number;
   viewers: () => Viewer[];
-  /** Users never told a phone went quiet or came back (env.phoneAlertsNever). */
-  phoneAlertsNever?: ReadonlySet<string>;
   quietOf: (viewer: string) => Quiet | null;
   push: {
     configured(): boolean;
@@ -403,9 +383,6 @@ export class SmartAlerts {
   private timer: ReturnType<typeof setInterval> | null = null;
   private busy = new Set<string>();
   readonly cfg: SmartCfg;
-  private readonly startedAt: number;
-  /** Last time each person was seen paused: a silence before it is not a silence. */
-  private pausedAt = new Map<string, number>();
   /** ETA hysteresis: person|place → the newest fix that first said "approaching". */
   private approach = new Map<string, { episode: string; fix: number }>();
   /** "Somewhere new" answers, per person and stop, so history is read once per stop. */
@@ -420,7 +397,6 @@ export class SmartAlerts {
   constructor(private readonly deps: SmartDeps) {
     this.cfg = { ...SMART_DEFAULTS, ...(deps.cfg ?? {}), eta: { ...ETA_DEFAULTS, ...(deps.cfg?.eta ?? {}) } };
     this.cfg.pet = { ...PET_DEFAULTS, staleMs: this.cfg.staleMs, ...(deps.cfg?.pet ?? {}) };
-    this.startedAt = this.now();
     this.db = new Database(join(deps.dataDir, 'casa.db'));
     this.db.pragma('journal_mode = WAL');
     this.db.exec(`
@@ -451,11 +427,6 @@ export class SmartAlerts {
 
   private now(): number { return (this.deps.now ?? Date.now)(); }
   get mode(): AlertMode { return this.deps.mode; }
-
-  /** May this user have this kind at all? The one gate for `quiet` and `back`: dispatch(), the switches and the page. */
-  offers(viewer: string, kind: SmartKind): boolean {
-    return !((kind === 'quiet' || kind === 'back') && this.deps.phoneAlertsNever?.has(viewer));
-  }
 
   // ------------------------------------------------------------ prefs ---
   prefs(viewer: string): SmartPrefView[] {
@@ -541,10 +512,11 @@ export class SmartAlerts {
     const now = this.now();
     let paused = false;
     try { paused = this.deps.isPaused?.(person) === true; } catch { paused = true; /* cannot tell: treat as no location */ }
-    if (paused) { this.pausedAt.set(person, now); this.counts.paused += 1; for (const k of this.approach.keys()) if (k.startsWith(`${person}|`)) this.approach.delete(k); return []; }
-    const rows = this.db.prepare('SELECT viewer,kind,place_id FROM smart_alert_on WHERE person=?').all(person) as Array<{ viewer: string; kind: SmartPrefKind; place_id: string }>;
-    const backOwed = this.db.prepare("SELECT 1 FROM smart_alert_fired WHERE person=? AND kind='quiet' AND sent=1 LIMIT 1").get(person);
-    if (rows.length === 0 && !backOwed) return [];
+    if (paused) { this.counts.paused += 1; for (const k of this.approach.keys()) if (k.startsWith(`${person}|`)) this.approach.delete(k); return []; }
+    // A row of a removed kind ('quiet') is left in the database and does nothing.
+    const rows = (this.db.prepare('SELECT viewer,kind,place_id FROM smart_alert_on WHERE person=?').all(person) as Array<{ viewer: string; kind: SmartPrefKind; place_id: string }>)
+      .filter((r) => (SMART_KINDS as readonly string[]).includes(r.kind));
+    if (rows.length === 0) return [];
     const pc = this.deps.people.list().find((p) => p.key === person);
     if (!pc) return [];
     this.busy.add(person);
@@ -556,8 +528,6 @@ export class SmartAlerts {
         const e = await this.dispatch(pc, ev, wanting, now);
         if (e) out.push(e);
       }
-      const back = await this.backOnline(pc, obs, now);
-      if (back) out.push(back);
       return out;
     } finally {
       this.busy.delete(person);
@@ -621,13 +591,6 @@ export class SmartAlerts {
         if (place) add(notLeft(obs, place, opt, now, mod, this.dayKey, this.cfg), r.viewer);
       } else if (r.kind === 'late') {
         add(late(obs, homeOf(places), opt, now, mod, this.dayKey, this.clockOf(opt), this.cfg), r.viewer);
-      } else if (r.kind === 'quiet') {
-        const since = Math.max(obs.last_fix_ms, this.startedAt, this.pausedAt.get(person) ?? 0);
-        if (now - since < Number(opt) * MIN) continue;
-        const before = this.deps.people.track(person, obs.last_fix_ms - 10 * MIN, obs.last_fix_ms + 1, 50).track.slice().reverse();
-        const v = liveSpeed(before, obs.last_fix_ms);
-        const ev = quiet(obs, since, v !== null && v.mps >= this.cfg.movingMps, Number(opt), now);
-        add(ev && { ...ev, time: this.clock(obs.last_fix_ms) }, r.viewer);
       } else if (r.kind === 'low_batt') {
         if (!row) continue;
         const b = batteryLow(row, Number(opt), now, staleFor(row, this.cfg.staleMs));
@@ -671,8 +634,9 @@ export class SmartAlerts {
    * Miley's fence events for one switch. "Left Home" needs a departure the
    * history shows and fires in the first minutes; "without anybody" needs every
    * phone fresh and far, held `aloneDebounceMs`. A collar last seen OUTSIDE
-   * and gone stale, or a phone gone stale while she is out and nobody else is
-   * near, is told as "can't tell" under the without-anybody switch.
+   * and gone stale, or a phone too rough to judge while she is out, is told as
+   * "can't tell" under the without-anybody switch. A silent PHONE is never a
+   * reason to push.
    */
   private petEvents(person: string, kind: 'pet_left' | 'pet_alone_out', f: Fence, live: LiveRow[], home: Place, now: number, add: (ev: SmartEvent) => void): void {
     const base = { person, place_id: '', place: home.name } as const;
@@ -696,8 +660,9 @@ export class SmartAlerts {
     if (f.company.kind === 'alone') {
       const names = live.filter((x) => x.kind === 'person').map((x) => x.name.split(/\s+/)[0] ?? x.key);
       add({ ...base, kind: 'pet_alone_out', episode: `alone-${f.left_ms}`, with: names.join(' or ') });
-    } else {
-      add({ ...base, kind: 'pet_unsure', episode: `phones-${f.left_ms}`, why: f.company.why });
+    } else if (f.company.push) {
+      // Null push: only a silent phone stands in the way, and that is never pushed.
+      add({ ...base, kind: 'pet_unsure', episode: `phones-${f.left_ms}`, why: f.company.push });
     }
   }
 
@@ -739,7 +704,7 @@ export class SmartAlerts {
   }
 
   private async dispatch(pc: { key: string; name: string; visible_to: string[] }, ev: SmartEvent, wanting: string[], now: number): Promise<SmartLogEntry | null> {
-    const fresh = wanting.filter((v) => this.offers(v, ev.kind) && !this.fired(ev, v));
+    const fresh = wanting.filter((v) => !this.fired(ev, v));
     if (fresh.length === 0) return null;
     const { send: allowed, skipped } = smartRecipients(pc.visible_to, this.deps.viewers(), fresh, this.deps.quietOf, this.minuteOfDay(now));
     const send: string[] = [];
@@ -757,23 +722,6 @@ export class SmartAlerts {
     }
     for (const v of send) this.mark(ev, v, true, now);
     return this.deliver(pc, ev, send, skipped, now);
-  }
-
-  /** Back online: to whoever was told this person's phone went quiet, once the phone reports again. */
-  private async backOnline(pc: { key: string; name: string; visible_to: string[] }, obs: Observation, now: number): Promise<SmartLogEntry | null> {
-    const owed = this.db.prepare("SELECT episode, viewer FROM smart_alert_fired WHERE person=? AND kind='quiet' AND sent=1").all(pc.key) as Array<{ episode: string; viewer: string }>;
-    const byEpisode = new Map<string, string[]>();
-    for (const r of owed) if (Number(r.episode) < obs.last_fix_ms) byEpisode.set(r.episode, [...(byEpisode.get(r.episode) ?? []), r.viewer]);
-    let last: SmartLogEntry | null = null;
-    for (const [episode, viewers] of byEpisode) {
-      const ev: SmartEvent = { person: pc.key, kind: 'back', place_id: '', place: null, episode };
-      // Settle the quiet episode whatever happens next, so it is never owed twice.
-      this.db.prepare("UPDATE smart_alert_fired SET sent=2 WHERE person=? AND kind='quiet' AND episode=?").run(pc.key, episode);
-      const still = viewers.filter((v) => this.db.prepare("SELECT 1 FROM smart_alert_on WHERE viewer=? AND person=? AND kind='quiet'").get(v, pc.key));
-      const e = await this.dispatch(pc, ev, still, now);
-      if (e) last = e;
-    }
-    return last;
   }
 
   private async deliver(pc: { key: string; name: string }, ev: SmartEvent, send: string[], skipped: Array<{ user: string; why: SmartSkip }>, now: number): Promise<SmartLogEntry> {

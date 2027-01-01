@@ -13,8 +13,8 @@
  * No fetching and no DOM here, so tools/design can render the real page to a
  * file. The transport, the pointer handling and the <video> live in app.js.
  */
-import { svg } from './icons.js?v=140';
-import { esc } from './parts.js?v=140';
+import { svg } from './icons.js?v=141';
+import { esc } from './parts.js?v=141';
 
 export const SPEEDS = [20, 60, 200, 600];
 

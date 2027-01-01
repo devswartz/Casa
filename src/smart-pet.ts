@@ -12,7 +12,7 @@
  * NEVER ON BAD DATA, and the refusal is SAID, not silent. Every verdict that
  * cannot be made is `unknown` with a reason and a sentence ("collar last seen
  * 22 min ago") the UI and the "can't tell" push use. Unknown is never "out"
- * and never "safe":
+ * and never "safe" (a silent phone is the one reason never PUSHED, only shown):
  *  - a collar or phone fix older than the stale fuse, from the future, with no
  *    position, or coarser than `maxAccuracyM`: unknown;
  *  - a PAUSED person's phone: unknown (a paused phone is not "far away");
@@ -168,31 +168,35 @@ export function sideOfHome(p: { lat: number; lon: number; accuracy: number | nul
 export type Company =
   | { kind: 'with'; who: string[] }
   | { kind: 'alone' }
-  | { kind: 'unknown'; why: string };
+  /** `why` is what the UI says. `push` is what may be pushed: null when a silent phone is all there is to say. */
+  | { kind: 'unknown'; why: string; push: string | null };
 
 /** Is anybody's phone with the collar? Pure; see the file header for every refusal. */
 export function companyOf(collar: LiveRow, phones: readonly LiveRow[], now: number, cfg: PetCfg): Company {
-  if (phones.length === 0) return { kind: 'unknown', why: 'no phones to compare' };
+  if (phones.length === 0) return { kind: 'unknown', why: 'no phones to compare', push: 'no phones to compare' };
   const near: string[] = [];
   let unknown: string | null = null;
+  let push: string | null = null;
   let far = 0;
+  const cant = (why: string) => { unknown ??= why; push ??= why; };
   for (const ph of phones) {
     const first = ph.name.split(/\s+/)[0] ?? ph.key;
-    if (ph.paused) { unknown ??= `${first} is not sharing location`; continue; }
+    if (ph.paused) { cant(`${first} is not sharing location`); continue; }
     if (!fresh(ph, now, cfg.staleMs)) {
       unknown ??= finite(ph.last_ms) ? `${first}'s phone last seen ${ageText(now - ph.last_ms)}` : `no location for ${first}`;
       continue;
     }
-    if (!finite(ph.accuracy) || ph.accuracy > cfg.maxAccuracyM) { unknown ??= `${first}'s phone location is too rough`; continue; }
+    if (!finite(ph.accuracy) || ph.accuracy > cfg.maxAccuracyM) { cant(`${first}'s phone location is too rough`); continue; }
     const d = haversineM(ph.lat!, ph.lon!, collar.lat!, collar.lon!);
     const err = ph.accuracy + (collar.accuracy ?? 0);
     if (d <= cfg.withM) near.push(first);
     else if (d - err > cfg.withM) far += 1;
-    else unknown ??= `${first}'s phone is about as close as the readings can tell`;
+    else cant(`${first}'s phone is about as close as the readings can tell`);
   }
   if (near.length) return { kind: 'with', who: near };
-  if (unknown) return { kind: 'unknown', why: unknown };
-  return far === phones.length ? { kind: 'alone' } : { kind: 'unknown', why: 'no phones to compare' };
+  // Silent phones never set `push`: silence alone is shown, not pushed.
+  if (unknown) return { kind: 'unknown', why: unknown, push };
+  return far === phones.length ? { kind: 'alone' } : { kind: 'unknown', why: 'no phones to compare', push: 'no phones to compare' };
 }
 
 export type Fence =

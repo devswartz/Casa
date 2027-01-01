@@ -28,6 +28,12 @@
  * "Vida's location is turned off"). Every technical state, cause and probe
  * result stays in `health()` (GET /api/v1/health) and the log.
  *
+ * SILENCE IS NEVER PUSHED (Devon, 2027-01-01): a phone that stays in one place
+ * can be silent for many hours, and that is no reason to nag anybody. No
+ * recipient, no length of silence: it is shown inside Casa only. The one push
+ * from here is the phone's own report that location is not Always, and the
+ * "back online" that follows it.
+ *
  * FAIL CLOSED. "Offline" needs one of:
  *  - the phone's own last report says location permission is not Always;
  *  - nothing at all heard from the phone for SILENT_MS (12 h), AND the
@@ -48,26 +54,17 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 
 /**
- * HOW LONG A PHONE MUST BE SILENT BEFORE ANYBODY IS TOLD: 12 h, one number for
- * everyone and every push here (Devon, 2026-12-30: "why I keep getting phone
- * offline notifications").
+ * HOW LONG A PHONE MUST BE SILENT BEFORE CASA CALLS IT OFFLINE: 12 h (Devon,
+ * 2026-12-30). Shown on the Map, never pushed (see the header).
  *
  * Until then two unanswered probes were enough, about 2 h for a phone not at a
- * saved place, and the owner was told after 3 h. But iOS delays silent pushes
- * and the app's own uploads can wait for hours, so healthy phones were called
- * offline, answered late, were called back online, and it began again: 7 false
- * or unprovable alerts in a week. Measured 2026-12-11 to 2026-12-30 on both
- * phones: 25 silences over 2 h, the longest 10.1 h, none over 12 h.
+ * saved place. But iOS delays silent pushes and the app's own uploads can wait
+ * for hours, so healthy phones were called offline, answered late, and it began
+ * again. Measured 2026-12-11 to 2026-12-30 on both phones: 25 silences over
+ * 2 h, the longest 10.1 h, none over 12 h.
  *
  * The same length as the Map's held fuse (HELD_MAX_MS, src/people.ts). A phone
- * that is not held already looks old on the Map after `staleMs`, so a shorter
- * silence is visible there; it is just not pushed.
- *
- * Two pushes use it, each once per silence:
- *  - to the OTHERS: offline, on the evidence in judge();
- *  - to the PERSON THEMSELF (2026-12-07, docs/investigations/
- *    devon-ha-tracker-unavailable-2026-12-07.md): silence alone, no probes, so
- *    it also works for a build that cannot answer them. They can fix it.
+ * that is not held already looks old on the Map after `staleMs`.
  */
 export const SILENT_MS = 12 * HOUR;
 
@@ -126,7 +123,7 @@ export interface PhoneHealthCfg {
   /** On demand: only after this much silence, and this long since the last probe. */
   demandSilenceMs: number;
   demandGapMs: number;
-  /** Nobody is told a phone is offline or silent before this much silence. See SILENT_MS. */
+  /** A phone is not called offline before this much silence. See SILENT_MS. */
   silentMs: number;
   /** Keep-up check-in cadence while held (0 = off). See KEEP_UP_MS. */
   keepUpMs: number;
@@ -386,21 +383,11 @@ export interface PhoneHealthDeps {
     sendToUser(user: string, payload: unknown, opts?: { pushType?: 'alert' | 'background'; priority?: 5 | 10 }): Promise<{ sent: number; failed: number; pruned: number; errors: string[] }>;
   };
   viewers: () => Viewer[];
-  /** Users never told any of this, whatever their switches say (env.phoneAlertsNever). */
+  /** Users never pushed anything from here, whatever their switches say (env.phoneAlertsNever). */
   never?: ReadonlySet<string>;
   quietOf: (viewer: string) => Quiet | null;
   log: (m: string) => void;
   now?: () => number;
-}
-
-/** Pure: is the person's own phone silent long enough to tell them? */
-export function selfSilentDue(i: {
-  now: number; casa: boolean; paused: boolean;
-  last_contact_ms: number | null; last_fix_ms: number | null; cfg: PhoneHealthCfg;
-}): boolean {
-  if (!i.casa || i.paused) return false;
-  const heard = heardMs(i);
-  return Number.isFinite(heard) && i.now - heard >= i.cfg.silentMs; // never set up: nothing went silent
 }
 
 const firstName = (n: string) => String(n ?? '').trim().split(/\s+/)[0] || String(n ?? '');
@@ -410,7 +397,7 @@ export class PhoneHealth {
   readonly cfg: PhoneHealthCfg;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sending = new Set<string>();
-  readonly counts = { probes_sent: 0, probes_failed: 0, probes_answered: 0, keepups_sent: 0, keepups_answered: 0, alerts_sent: 0, alerts_would_send: 0, alerts_failed: 0, alerts_deferred: 0, back_sent: 0, self_sent: 0 };
+  readonly counts = { probes_sent: 0, probes_failed: 0, probes_answered: 0, keepups_sent: 0, keepups_answered: 0, alerts_sent: 0, alerts_would_send: 0, alerts_failed: 0, alerts_deferred: 0, back_sent: 0 };
   last_error: string | null = null;
 
   constructor(private readonly deps: PhoneHealthDeps) {
@@ -426,24 +413,20 @@ export class PhoneHealth {
       CREATE TABLE IF NOT EXISTS phone_probe (
         person TEXT PRIMARY KEY, state TEXT NOT NULL
       );
-      -- The offline alert switch, per viewer per person. DEFAULT ON: a row is
+      -- The location-off alert switch, per viewer per person. DEFAULT ON: a row is
       -- written only when a viewer turns it off (on = 0) or back on.
       CREATE TABLE IF NOT EXISTS phone_offline_pref (
         viewer TEXT NOT NULL, person TEXT NOT NULL, on_ INTEGER NOT NULL,
         PRIMARY KEY (viewer, person)
       );
-      -- Once per episode (episode = last contact ms when it went offline).
+      -- Once per episode (episode = 'loc-' + ms of the first bad report).
+      -- Rows 'off-…' are from the silence alert removed 2027-01-01: settled
+      -- without a push.
       -- sent: 1 told, 2 settled (back told or not owed).
       CREATE TABLE IF NOT EXISTS phone_offline_fired (
         person TEXT NOT NULL, episode TEXT NOT NULL, viewer TEXT NOT NULL,
         sent INTEGER NOT NULL, at_ms INTEGER NOT NULL,
         PRIMARY KEY (person, episode, viewer)
-      );
-      -- "Casa hasn't heard from your phone", told to the person themself.
-      -- One row per person: the silence (last contact ms) it was told for,
-      -- and when it was last told. A new contact makes a new silence.
-      CREATE TABLE IF NOT EXISTS phone_silent_told (
-        person TEXT PRIMARY KEY, silence_ms INTEGER NOT NULL, told_ms INTEGER NOT NULL
       );
     `);
   }
@@ -652,7 +635,7 @@ export class PhoneHealth {
   /** May this user be told about phones at all? False beats every switch, and hides them. */
   mayTell(viewer: string): boolean { return !this.deps.never?.has(viewer); }
 
-  /** The one gate every push here passes: the offline alert, its "back online" and the person's own. */
+  /** The one gate every push here passes: the location-off alert and its "back online". */
   alertOn(viewer: string, person: string): boolean {
     if (!this.mayTell(viewer)) return false;
     const r = this.db.prepare('SELECT on_ FROM phone_offline_pref WHERE viewer=? AND person=?').get(viewer, person) as { on_: number } | undefined;
@@ -689,7 +672,10 @@ export class PhoneHealth {
     return null;
   }
 
-  /** Offline alert (once per episode, deferred through quiet hours) and its "back online". */
+  /**
+   * "Location is turned off" (once per episode, deferred through quiet hours)
+   * and its "back online". Silence is never pushed, nor followed up.
+   */
   private async alerts(pc: { key: string; name: string; visible_to: string[] }, j: Judgement, now: number): Promise<void> {
     if (this.deps.mode === 'off') return;
     const first = firstName(pc.name);
@@ -697,17 +683,17 @@ export class PhoneHealth {
     if (!j.offline) {
       for (const o of owed) {
         this.db.prepare('UPDATE phone_offline_fired SET sent=2 WHERE person=? AND episode=? AND viewer=?').run(pc.key, o.episode, o.viewer);
-        // Paused is not "back": settle silently.
-        if (j.state === 'paused' || !this.alertOn(o.viewer, pc.key)) continue;
+        // Settle silently: a silence (no push about it, before or after), a
+        // pause (not "back"), or a switch turned off.
+        if (!o.episode.startsWith('loc-') || j.state === 'paused' || !this.alertOn(o.viewer, pc.key)) continue;
         if (await this.push(o.viewer, `${first}'s phone is back online`, pc) === null) this.counts.back_sent += 1;
       }
       return;
     }
-    const episode = `${j.state === 'location_off' ? 'loc' : 'off'}-${j.since_ms ?? 0}`;
+    if (j.state !== 'location_off') return;
+    const episode = `loc-${j.since_ms ?? 0}`;
     const mod = this.minuteOfDay(now);
-    const title = j.state === 'location_off'
-      ? `${first}'s location is turned off.`
-      : `Casa hasn't heard from ${first}'s phone since ${this.sinceWord(j.since_ms!, now)}.`;
+    const title = `${first}'s location is turned off.`;
     for (const v of this.audience(pc)) {
       const done = this.db.prepare('SELECT 1 FROM phone_offline_fired WHERE person=? AND episode=? AND viewer=?').get(pc.key, episode, v.user);
       if (done) continue;
@@ -716,43 +702,6 @@ export class PhoneHealth {
       this.db.prepare('INSERT OR IGNORE INTO phone_offline_fired (person,episode,viewer,sent,at_ms) VALUES (?,?,?,1,?)').run(pc.key, episode, v.user, now);
       if (await this.push(v.user, title, pc) === null) this.counts.alerts_sent += 1;
     }
-  }
-
-  /**
-   * "Casa hasn't heard from your phone since …", to the person themself (see
-   * SILENT_MS), once per silence. Honours their own switch for themself (phone_offline_pref
-   * viewer = person, default on), quiet hours (deferred, not dropped) and the
-   * alert mode. Settles the moment the phone is heard from.
-   */
-  private async selfSilent(pc: { key: string }, i: JudgeInput): Promise<void> {
-    if (this.deps.mode === 'off') return;
-    const heard = heardMs(i);
-    if (!selfSilentDue(i) || this.selfTold(pc.key, heard) !== null) return;
-    if (!this.alertOn(pc.key, pc.key)) return;
-    if (inQuiet(this.deps.quietOf(pc.key), this.minuteOfDay(i.now))) { this.counts.alerts_deferred += 1; return; }
-    // Marked before the send: a failing APNs must not turn into a push a minute.
-    this.db.prepare('INSERT INTO phone_silent_told (person,silence_ms,told_ms) VALUES (?,?,?) ON CONFLICT(person) DO UPDATE SET silence_ms=excluded.silence_ms, told_ms=excluded.told_ms')
-      .run(pc.key, heard, i.now);
-    const title = `Casa hasn't heard from your phone since ${this.sinceWord(heard, i.now)}. Open CasaHub to fix it.`;
-    if (this.deps.mode === 'dry-run') {
-      this.counts.alerts_would_send += 1;
-      this.deps.log(`phone-health DRY RUN: would push to ${pc.key}: "${title}"`);
-      return;
-    }
-    const payload = { aps: { alert: { title }, sound: 'default', 'thread-id': `phone-self-${pc.key}` }, casa: { kind: 'phone_silent' }, casa_url: 'casa://map' };
-    const r = await this.deps.push.sendToUser(pc.key, payload);
-    if (r.sent > 0) { this.counts.self_sent += 1; this.deps.log(`phone-health: told ${pc.key} their phone is silent: "${title}"`); }
-    else {
-      this.counts.alerts_failed += 1;
-      this.last_error = `${pc.key} (self): ${r.errors.join('; ') || 'no push device'}`.slice(0, 300);
-      this.deps.log(`phone-health: silent-phone push to ${pc.key} FAILED: ${this.last_error}`);
-    }
-  }
-
-  /** When the person was last told their own phone is silent (this silence), for health(). */
-  private selfTold(person: string, heard: number | null): number | null {
-    const row = this.db.prepare('SELECT silence_ms, told_ms FROM phone_silent_told WHERE person=?').get(person) as { silence_ms: number; told_ms: number } | undefined;
-    return row && heard !== null && row.silence_ms === heard ? row.told_ms : null;
   }
 
   // ------------------------------------------------------------- loop ---
@@ -764,7 +713,6 @@ export class PhoneHealth {
         if (probeDue(i, i.held)) { await this.sendProbe(pc.key, true); i = this.input(pc.key)!; }
         else if (keepUpDue(i, i.held)) { await this.sendProbe(pc.key, false, true); i = this.input(pc.key)!; }
         await this.alerts(pc, judge(i), i.now);
-        await this.selfSilent(pc, i);
       } catch (err) {
         this.last_error = `${pc.key}: ${(err as Error).message}`;
         this.deps.log(`phone-health: tick for ${pc.key} failed: ${(err as Error).message}`);
@@ -793,7 +741,7 @@ export class PhoneHealth {
       return {
         person: pc.key, state: j.state, offline: j.offline, since_ms: j.since_ms, reasons: j.reasons,
         needs_update: j.needs_update, last_contact_ms: i.last_contact_ms, last_fix_ms: i.last_fix_ms,
-        held: i.held, self_told_ms: this.selfTold(pc.key, heardMs(i)),
+        held: i.held,
         last_checkin_ms: i.probe.last_checkin_ms, confirmed_ms: this.confirmedAt(pc.key),
         keep_up_due: keepUpDue(i, i.held), saving_power: savingPower(i.health, this.cfg),
         probe: { ...i.probe, day: i.probe.day.length, keep_day: i.probe.keep_day.length },

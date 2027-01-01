@@ -1,6 +1,6 @@
 /**
  * THE WORDS FOR SMART ALERTS: "arriving soon", "hasn't left", "somewhere
- * new", "phone gone quiet" / "back online", and "late".
+ * new", "late", low battery and the dog's fence.
  *
  * EDIT HERE. Every template lives in SMART_TEMPLATES below; the engine
  * (src/smart-alerts.ts) never builds a sentence itself. Rules every template
@@ -8,8 +8,7 @@
  *
  *  - Short: a lock-screen title, ≤ ~45 characters with a typical name.
  *  - Family-friendly and CALM. These are nudges, not alarms: nothing says
- *    "missing", "danger", "worried" or "emergency". A quiet phone is usually
- *    a flat battery or a dead zone, and the words say so.
+ *    "missing", "danger", "worried" or "emergency".
  *  - Names only: `{who}` the person, `{place}` a SAVED place's name, `{area}`
  *    an unsaved spot's area as a phrase ("in Oshkosh, WI", "near Oshkosh,
  *    WI": named on the server from its built-in town list), `{min}`
@@ -24,7 +23,7 @@
  * about one event, so a household sees one message, not three.
  */
 
-export type SmartKind = 'eta' | 'not_left' | 'new_place' | 'quiet' | 'back' | 'late'
+export type SmartKind = 'eta' | 'not_left' | 'new_place' | 'late'
   | 'low_batt' | 'pet_left' | 'pet_alone_out' | 'pet_unsure';
 
 /** Pool keys: a kind, or a wording variant of one. */
@@ -86,26 +85,6 @@ export const SMART_TEMPLATES: Record<PoolKey, Pool> = {
     ],
     self: [
       'You stopped somewhere new near {place} 🧭',
-    ],
-  },
-  quiet: {
-    others: [
-      '{who}\'s phone has gone quiet for a bit 🔕',
-      'No updates from {who}\'s phone lately 📵',
-      '{who}\'s phone is taking a nap 😴',
-    ],
-    self: [
-      'Your phone hasn\'t shared a location in a while 🔕',
-    ],
-  },
-  back: {
-    others: [
-      '{who}\'s phone is back online 📶',
-      'And we\'re back! {who}\'s phone checked in 👋',
-      '{who} is back on the map 📍',
-    ],
-    self: [
-      'Your phone is back online 📶',
     ],
   },
   late: {
@@ -182,8 +161,6 @@ export const SMART_BODIES: Record<SmartKind, string> = {
   eta: 'Arriving soon · estimate from recent speed',
   not_left: 'Hasn\'t left',
   new_place: 'A place not visited recently',
-  quiet: 'Last update {time} · often just a flat battery or no signal',
-  back: 'Location updates have resumed',
   late: 'Not home yet',
   low_batt: 'Low battery · last update {time}',
   pet_left: 'Collar outside {place}',

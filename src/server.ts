@@ -246,7 +246,7 @@ const driveSummaries = new DriveSummaries({
   push,
   log: (m) => app.log.info(m),
 });
-/* Smart alerts (arriving soon, hasn't left, somewhere new, phone gone quiet,
+/* Smart alerts (arriving soon, hasn't left, somewhere new,
    late): opt-in, default off, same mode/quiet hours/permission as place
    alerts. A paused person has no location. See src/smart-alerts.ts. */
 const smartAlerts = new SmartAlerts({
@@ -255,7 +255,6 @@ const smartAlerts = new SmartAlerts({
   tz: env.tz,
   cfg: { staleMs: env.locationStaleSec * 1000 },
   people,
-  phoneAlertsNever: env.phoneAlertsNever,
   /* The real pause store (people.ts): honours expiry to the millisecond. */
   isPaused: (person) => people.isPaused(person),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
@@ -266,7 +265,8 @@ const smartAlerts = new SmartAlerts({
 
 /* Phone health (docs/heartbeat.md): health with every contact, a SPARSE silent
    check-in probe only after hours of silence, and the one evidence-based
-   "phone is offline" judgement plus its alert (default on per viewer). And
+   "phone is offline" judgement, shown on the Map and never pushed. Its only
+   alert is "location is turned off" (default on per viewer). And
    the KEEP-UP: while someone is held at a place, a check-in every
    CASA_KEEP_UP_MIN (20) so the map can say "Still there at 9:40 AM" instead
    of going stale on a parked, healthy phone (KEEP_UP_MS). */

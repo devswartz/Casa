@@ -288,16 +288,28 @@ test('engine pet_alone_out: walking-with then lagging phone resets the debounce 
   assert.equal(r.sent.length, 0);
 });
 
-test('engine pet_alone_out: a stale phone is "can\'t tell", never "alone"; a stale collar last seen outside says so, once', async () => {
+test('engine pet_alone_out: a silent phone pushes nothing however long; a rough one and a stale collar still say "can\'t tell", once', async () => {
+  for (const quiet of [HOUR, 12 * HOUR, 24 * HOUR, 48 * HOUR]) {
+    const r = rig(); r.smart.setOn('devon', 'miley', 'pet_alone_out', null, true);
+    leave(r, { phones: 'none' });
+    r.pts.devon.push(fix(NOON - MIN, at(0)));
+    r.pts.vida.push(fix(NOON - quiet, at(0)));                      // Vida's phone is silent
+    await r.smart.observe('miley');
+    r.clock.now += 4 * MIN; r.pts.miley.push(fix(r.clock.now - 5_000, at(530))); r.pts.devon.push(fix(r.clock.now - 5_000, at(0)));
+    await r.smart.observe('miley');
+    assert.equal(r.sent.length, 0, `silent ${quiet / HOUR} h`);
+  }
+  // Positive control: the same walk with Vida's phone reporting, but too roughly to judge.
   const r = rig(); r.smart.setOn('devon', 'miley', 'pet_alone_out', null, true);
   leave(r, { phones: 'none' });
+  const rough = (ts) => ({ ...fix(ts, at(0)), accuracy: 5000 });
   r.pts.devon.push(fix(NOON - MIN, at(0)));
-  r.pts.vida.push(fix(NOON - 60 * MIN, at(0)));                     // Vida's phone is an hour old
+  r.pts.vida.push(rough(NOON - MIN));
   await r.smart.observe('miley');
-  r.clock.now += 4 * MIN; r.pts.miley.push(fix(r.clock.now - 5_000, at(530))); r.pts.devon.push(fix(r.clock.now - 5_000, at(0)));
+  r.clock.now += 4 * MIN; r.pts.miley.push(fix(r.clock.now - 5_000, at(530))); r.pts.devon.push(fix(r.clock.now - 5_000, at(0))); r.pts.vida.push(rough(r.clock.now - 5_000));
   await r.smart.observe('miley');
   assert.equal(r.sent.length, 1);
-  assert.match(r.sent[0].title, /^Can't tell where Miley is: Vida's phone last seen 1 h 4 min ago/);
+  assert.match(r.sent[0].title, /^Can't tell where Miley is: Vida's phone location is too rough/);
   assert.doesNotMatch(r.sent[0].title, /without/);
 
   const s = rig(); s.smart.setOn('devon', 'miley', 'pet_alone_out', null, true);

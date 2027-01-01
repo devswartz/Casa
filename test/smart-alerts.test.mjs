@@ -1,6 +1,6 @@
 /*
  * Smart alerts (src/smart-alerts.ts): arriving soon, hasn't left, somewhere
- * new, phone gone quiet / back online, late.
+ * new, late. A silent phone is never pushed.
  *
  * Asserted, each in both directions (a filter handed nothing returns nothing
  * and looks like a filter that works):
@@ -119,7 +119,7 @@ process.on('exit', () => { for (const d of dirs) { try { rmSync(d, { recursive: 
  * way the visit machine reports (place of the newest fix; the stretch began at
  * `since` unless set). `pick: () => 0` takes each pool's first line.
  */
-function rig({ mode = 'live', now, viewers, quiet = {}, paused = new Set(), cfg, never } = {}) {
+function rig({ mode = 'live', now, viewers, quiet = {}, paused = new Set(), cfg } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'casa-smart-'));
   dirs.push(dir);
   const pts = { devon: [], vida: [], miley: [] };
@@ -141,7 +141,7 @@ function rig({ mode = 'live', now, viewers, quiet = {}, paused = new Set(), cfg,
     dataDir: dir, mode, tz: 'America/Chicago', people, cfg,
     isPaused: (k) => paused.has(k),
     viewers: () => viewers ?? [{ user: 'devon', role: 'admin', surfaceAllowed: true }, { user: 'vida', role: 'member', surfaceAllowed: true }],
-    phoneAlertsNever: never, quietOf: (v) => quiet[v] ?? null,
+    quietOf: (v) => quiet[v] ?? null,
     push: { configured: () => true, sendToUser: async (user, payload) => { sent.push({ user, payload }); return { sent: 1, failed: 0, pruned: 0, errors: [] }; } },
     log: (m) => logs.push(m),
     now: () => clock.now,
@@ -314,15 +314,6 @@ test('late: not home by the time, on a fresh fix, within the window; wraps midni
   assert.equal(e.episode, dayKey(now - 45 * MIN));
 });
 
-test('phone gone quiet: only while moving or away, counted from when casa could see it', () => {
-  const now = 100 * DAY;
-  assert.ok(quiet(obsAt(null, 0, now - 70 * MIN), now - 70 * MIN, false, 60, now), 'away, silent 70 min');
-  assert.equal(quiet(obsAt(null, 0, now - 70 * MIN), now - 30 * MIN, false, 60, now), null, 'casa only saw 30 of them');
-  assert.equal(quiet(obsAt('home', 0, now - 5 * HOUR), now - 5 * HOUR, false, 60, now), null, 'asleep at home: normal');
-  assert.ok(quiet(obsAt('home', 0, now - 70 * MIN), now - 70 * MIN, true, 60, now), 'last seen moving');
-  assert.equal(quiet(obsAt(null, 0, now - 50 * MIN), now - 50 * MIN, false, 60, now), null);
-});
-
 test('somewhere new: the stop, the history check, and "unknown" when history is too short', () => {
   const now = 200 * DAY;
   const spot = at(HOME, 3000, 4000);
@@ -370,40 +361,26 @@ test("engine: hasn't left fires once that day at the chosen time; late fires onc
   assert.equal(h.sent.length, 0);
 });
 
-test('engine: phone gone quiet then back online, once each; a casa restart is not a silence; paused is not a silence', async () => {
-  const r = rig({ now: NOON });
-  r.smart.setOn('devon', 'vida', 'quiet', null, true);
-  // Moving away from home, last fix at NOON.
-  for (const f of drive(HOME, { north0: 3000, dn: 450, n: 4, end: NOON })) r.pts.vida.push({ ...f, speed: 15 });
-  r.clock.now = NOON + 50 * MIN; await r.smart.observe('vida');
-  assert.equal(r.sent.length, 0, '50 min: not yet');
-  r.clock.now = NOON + 65 * MIN; await r.smart.observe('vida');
-  r.clock.now = NOON + 80 * MIN; await r.smart.observe('vida');
-  assert.deepEqual(titles(r), ["devon: Vida's phone has gone quiet for a bit 🔕"]);
-  assert.match(r.sent[0].payload.aps.alert.body, /^Last update 12(:00)? PM/);
-  r.pts.vida.push({ ts: NOON + 90 * MIN, ...at(HOME, 9000), accuracy: 10 });
-  r.clock.now = NOON + 91 * MIN; await r.smart.observe('vida');
-  r.clock.now = NOON + 92 * MIN; await r.smart.observe('vida');
-  assert.deepEqual(titles(r).slice(1), ["devon: Vida's phone is back online 📶"]);
-
-  // A casa that starts mid-silence counts only from its own start.
-  const late0 = rig({ now: NOON + 3 * HOUR });
-  late0.smart.setOn('devon', 'vida', 'quiet', null, true);
-  late0.pts.vida.push({ ts: NOON, ...at(HOME, 9000), accuracy: 10 });
-  await late0.smart.observe('vida');
-  assert.equal(late0.sent.length, 0, 'casa just started; it did not watch those three hours');
-  late0.clock.now += 61 * MIN; await late0.smart.observe('vida');
-  assert.equal(late0.sent.length, 1, 'control: after watching an hour itself, it does tell');
-
-  // Paused for the silence, then unpaused: the clock restarts at unpause.
-  const p = rig({ now: NOON });
-  p.smart.setOn('devon', 'vida', 'quiet', null, true);
-  p.pts.vida.push({ ts: NOON, ...at(HOME, 9000), accuracy: 10 });
-  p.paused.add('vida');
-  p.clock.now = NOON + 2 * HOUR; await p.smart.observe('vida');
-  p.paused.delete('vida');
-  p.clock.now += MIN; await p.smart.observe('vida');
-  assert.equal(p.sent.length, 0);
+test("engine: a silent phone sends nothing however long, even with a 'quiet' switch left over; another switch still sends", async () => {
+  for (const h of [12, 24, 48]) {
+    const r = rig({ now: NOON });
+    const db = new Database(join(r.dir, 'casa.db'));
+    db.prepare("INSERT INTO smart_alert_on VALUES ('devon','vida','quiet','',?)").run(NOON);
+    // A "gone quiet" told before the kind was removed: no "back online" either.
+    db.prepare("INSERT INTO smart_alert_fired VALUES ('vida','quiet','',?,'devon',1,?)").run(String(NOON - HOUR), NOON);
+    // Moving away from home, last fix at NOON, then nothing.
+    for (const f of drive(HOME, { north0: 3000, dn: 450, n: 4, end: NOON })) r.pts.vida.push({ ...f, speed: 15 });
+    for (let t = 1; t <= h; t++) { r.clock.now = NOON + t * HOUR; await r.smart.observe('vida'); }
+    assert.deepEqual(r.sent, [], `${h} h`);
+    r.pts.vida.push({ ts: r.clock.now, ...at(HOME, 9000), accuracy: 10 });
+    await r.smart.observe('vida');
+    assert.deepEqual(r.sent, [], 'no back online');
+    // Positive control, same rig: a switch that does exist sends.
+    r.smart.setOn('devon', 'vida', 'eta', 'home', true);
+    await driveHome(r, { t0: r.clock.now + HOUR });
+    assert.equal(r.sent.length, 1, titles(r).join(' | '));
+    db.close();
+  }
 });
 
 test('engine: somewhere new fires once for a 15-min stop at a spot unvisited in N days, naming only the nearest saved place', async () => {
@@ -450,17 +427,18 @@ test('prefs: default off, round-trip, options validated', () => {
   assert.deepEqual(r.smart.prefs('devon'), []);
   assert.equal(r.smart.optOf('devon', 'vida', 'eta'), '5');
   r.smart.setOn('devon', 'vida', 'eta', 'home', true);
-  r.smart.setOn('devon', 'vida', 'quiet', null, true);
-  r.smart.setOpt('devon', 'vida', 'quiet', '90');
-  assert.deepEqual(r.smart.prefs('devon'), [{ person: 'vida', kind: 'eta', place_id: 'home' }, { person: 'vida', kind: 'quiet', place_id: null }]);
-  assert.deepEqual(r.smart.opts('devon'), { vida: { quiet: '90' } });
+  r.smart.setOn('devon', 'vida', 'new_place', null, true);
+  r.smart.setOpt('devon', 'vida', 'new_place', '60');
+  assert.deepEqual(r.smart.prefs('devon'), [{ person: 'vida', kind: 'eta', place_id: 'home' }, { person: 'vida', kind: 'new_place', place_id: null }]);
+  assert.deepEqual(r.smart.opts('devon'), { vida: { new_place: '60' } });
   assert.deepEqual(r.smart.prefs('vida'), [], 'one viewer\'s switches are theirs');
   r.smart.setOn('devon', 'vida', 'eta', 'home', false);
-  assert.deepEqual(r.smart.prefs('devon').map((p) => p.kind), ['quiet']);
-  for (const [k, ok, bad] of [['eta', '10', '7'], ['not_left', 'd4', 'd40'], ['not_left', 't18:30', 't25:00'], ['new_place', '30', '365'], ['quiet', '120', '5'], ['late', '21:45', '9pm']]) {
+  assert.deepEqual(r.smart.prefs('devon').map((p) => p.kind), ['new_place']);
+  for (const [k, ok, bad] of [['eta', '10', '7'], ['not_left', 'd4', 'd40'], ['not_left', 't18:30', 't25:00'], ['new_place', '30', '365'], ['late', '21:45', '9pm']]) {
     assert.equal(normOpt(k, ok), ok); assert.equal(normOpt(k, bad), null, `${k} ${bad}`);
   }
   assert.equal(normOpt('nope', '5'), null);
+  assert.equal(normOpt('quiet', '60'), null, 'removed kind');
 });
 
 test('words: calm, names only, deterministic with a seeded picker, self in the second person', () => {
@@ -499,7 +477,7 @@ test('API: own settings only; a person the role cannot see is a 404; bad bodies 
   assert.deepEqual(res.json().people.map((p) => [p.key, p.self]), [['devon', false], ['vida', true]], 'Vida sees her own Map settings, and only who she can see');
   assert.equal(res.json().home, 'home');
   assert.deepEqual(res.json().on, []);
-  res = await vida.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'miley', kind: 'quiet', on: true } });
+  res = await vida.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'miley', kind: 'late', on: true } });
   assert.equal(res.statusCode, 404, 'cannot subscribe to someone she cannot see');
   res = await vida.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'vida', kind: 'eta', place_id: 'mars', on: true } });
   assert.equal(res.statusCode, 404);
@@ -509,6 +487,8 @@ test('API: own settings only; a person the role cannot see is a 404; bad bodies 
   assert.equal(res.statusCode, 400);
   res = await vida.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'vida', kind: 'teleport', on: true } });
   assert.equal(res.statusCode, 400);
+  res = await vida.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'vida', kind: 'quiet', on: true } });
+  assert.equal(res.statusCode, 400, 'no "gone quiet" switch any more');
   res = await devon.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'miley', kind: 'eta', place_id: 'home', on: true, opt: '10' } });
   assert.equal(res.statusCode, 200);
   assert.deepEqual(res.json().on, [{ person: 'miley', kind: 'eta', place_id: 'home' }]);
@@ -518,39 +498,21 @@ test('API: own settings only; a person the role cannot see is a 404; bad bodies 
   assert.deepEqual(res.json().on, [], 'never sees Devon\'s switches');
   const closed = mk({ user: 'devon', role: 'admin', device: null }, false);
   assert.equal((await closed.inject({ method: 'GET', url: '/api/v1/smart-alerts' })).statusCode, 404);
-  assert.equal((await closed.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'vida', kind: 'quiet', on: true } })).statusCode, 404);
+  assert.equal((await closed.inject({ method: 'PUT', url: '/api/v1/smart-alerts', payload: { person: 'vida', kind: 'late', on: true } })).statusCode, 404);
 });
 
-test('never list: no phone gone quiet / back online for that user, no such switches; the rest of their alerts unchanged', async () => {
+test('never list: no location switch for that user; their other alerts unchanged; nobody is offered "gone quiet"', async () => {
   const never = new Set(['vida']);
-  const silence = async (r) => {
-    for (const f of drive(HOME, { north0: 3000, dn: 450, n: 4, end: NOON })) r.pts.devon.push({ ...f, speed: 15 });
-    r.clock.now = NOON + 65 * MIN; await r.smart.observe('devon');
-  };
-  const back = async (r) => {
-    r.pts.devon.push({ ts: NOON + 90 * MIN, ...at(HOME, 9000), accuracy: 10 });
-    r.clock.now = NOON + 91 * MIN; await r.smart.observe('devon');
-  };
-  // Control: without the list Vida is told both.
-  const c = rig({ now: NOON }); c.smart.setOn('vida', 'devon', 'quiet', null, true);
-  await silence(c); await back(c);
-  assert.deepEqual(c.sent.map((s) => s.user), ['vida', 'vida']);
-  // On it, with the switch on: neither.
-  const n = rig({ now: NOON, never }); n.smart.setOn('vida', 'devon', 'quiet', null, true);
-  await silence(n); await back(n);
-  assert.deepEqual(n.sent, []);
-  // Told before it was set, back after: settled, not sent.
-  const o = rig({ now: NOON, never }); o.smart.setOn('vida', 'devon', 'quiet', null, true);
-  const db = new Database(join(o.dir, 'casa.db'));
-  db.prepare("INSERT INTO smart_alert_fired VALUES ('devon','quiet','',?,'vida',1,?)").run(String(NOON), NOON);
-  await back(o);
-  assert.deepEqual(o.sent, []);
-  assert.equal(db.prepare('SELECT sent FROM smart_alert_fired').get().sent, 2);
+  const r = rig({ now: NOON });
+  // Vida's smart alerts still go.
+  r.smart.setOn('vida', 'devon', 'eta', 'home', true);
+  await driveHome(r, { person: 'devon' });
+  assert.deepEqual(r.sent.map((s) => s.user), ['vida']);
+  // A switch of the removed kind left in the database is not shown.
+  const db = new Database(join(r.dir, 'casa.db'));
+  db.prepare("INSERT INTO smart_alert_on VALUES ('vida','devon','quiet','',?)").run(NOON);
+  db.prepare("INSERT INTO smart_alert_on VALUES ('devon','vida','quiet','',?)").run(NOON);
   db.close();
-  // Vida's other alerts still go.
-  const e = rig({ now: NOON, never }); e.smart.setOn('vida', 'devon', 'eta', 'home', true);
-  await driveHome(e, { person: 'devon' });
-  assert.deepEqual(e.sent.map((s) => s.user), ['vida']);
 
   // Routes and page: Vida has no such switch, and cannot set one; Devon keeps both.
   const Fastify = (await import('fastify')).default;
@@ -562,7 +524,7 @@ test('never list: no phone gone quiet / back online for that user, no such switc
   const mk = (user, role) => {
     const app = Fastify();
     app.addHook('preHandler', (req, _rep, done) => { req.principal = { user, role, device: null }; done(); });
-    registerSmartAlertRoutes(app, { smart: n.smart, people, audit: { log() {} }, surfaceAllowed: () => true, quietOf: () => null, devicesFor: () => 1, offline });
+    registerSmartAlertRoutes(app, { smart: r.smart, people, audit: { log() {} }, surfaceAllowed: () => true, quietOf: () => null, devicesFor: () => 1, offline });
     return app;
   };
   const url = '/api/v1/smart-alerts';
@@ -570,19 +532,20 @@ test('never list: no phone gone quiet / back online for that user, no such switc
   const v = (await vida.inject({ method: 'GET', url })).json();
   assert.equal('offline' in v, false);
   assert.equal('quiet' in v.options, false);
-  assert.deepEqual(v.on, [], 'the switch left on is not shown as on');
+  assert.deepEqual(v.on, [{ person: 'devon', kind: 'eta', place_id: 'home' }], 'the switch left on is not shown as on');
   const vh = smartHtml(v);
-  assert.doesNotMatch(vh, /data-kind="(offline|quiet)"|Phone offline|gone quiet/);
+  assert.doesNotMatch(vh, /data-kind="(offline|quiet)"|Location turned off|Phone offline|gone quiet/);
   assert.match(vh, /data-kind="low_batt"/);
-  for (const kind of ['offline', 'quiet']) assert.equal((await vida.inject({ method: 'PUT', url, payload: { person: 'devon', kind, on: true } })).statusCode, 403);
+  assert.equal((await vida.inject({ method: 'PUT', url, payload: { person: 'devon', kind: 'offline', on: true } })).statusCode, 403);
   assert.deepEqual(set, []);
   const dh = smartHtml((await devon.inject({ method: 'GET', url })).json());
-  assert.match(dh, /data-kind="offline"/); assert.match(dh, /data-kind="quiet"/);
+  assert.match(dh, /data-kind="offline"[^>]*><span>Location turned off</);
+  assert.doesNotMatch(dh, /data-kind="quiet"|Phone offline|gone quiet|12 hours/);
   assert.equal((await devon.inject({ method: 'PUT', url, payload: { person: 'vida', kind: 'offline', on: false } })).statusCode, 200);
   assert.deepEqual(set, [['devon', 'vida', false]]);
 });
 
-test('the setting: Vida unless told otherwise, and both senders are wired to it', async () => {
+test('the setting: Vida unless told otherwise, and the sender is wired to it', async () => {
   const { execFileSync } = await import('node:child_process');
   const read = (v) => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e',
     "const { env } = await import('./dist/config.js'); console.log(JSON.stringify([...env.phoneAlertsNever]));"],
@@ -591,7 +554,6 @@ test('the setting: Vida unless told otherwise, and both senders are wired to it'
   assert.deepEqual(read('a, b'), ['a', 'b']);
   assert.deepEqual(read('none'), ['none']);
   const src = readFileSync(join(here, '..', 'src', 'server.ts'), 'utf8');
-  assert.match(src, /phoneAlertsNever: env\.phoneAlertsNever/);
   assert.match(src, /never: env\.phoneAlertsNever/);
 });
 
@@ -600,15 +562,15 @@ test('the setting: Vida unless told otherwise, and both senders are wired to it'
 test('page: every switch starts off, You last, choices rendered, problems shown; Place alerts links to it', async () => {
   const { smartHtml, OPT_LABEL } = await import('../web/assets/smart-alerts-view.js');
   const { alertsHtml } = await import('../web/assets/alerts-view.js');
-  const options = { eta: { values: ['3', '5', '10'], dflt: '5' }, not_left: { values: ['t18:00', 'd4'], dflt: 't18:00' }, new_place: { values: ['14', '30'], dflt: '30' }, quiet: { values: ['60', '120'], dflt: '60' }, late: { values: [], dflt: '22:00' }, low_batt: { values: ['10', '15', '20'], dflt: '15' } };
+  const options = { eta: { values: ['3', '5', '10'], dflt: '5' }, not_left: { values: ['t18:00', 'd4'], dflt: 't18:00' }, new_place: { values: ['14', '30'], dflt: '30' }, late: { values: [], dflt: '22:00' }, low_batt: { values: ['10', '15', '20'], dflt: '15' } };
   const base = { mode: 'live', devices: 1, me: 'vida', people: [{ key: 'vida', name: 'Vida', self: true }, { key: 'devon', name: 'Devon', self: false }],
     places: [{ id: 'home', name: 'Home' }, { id: 'work', name: 'Work' }], home: 'home', on: [], opts: {}, options, quiet: null };
   const h = smartHtml(base);
-  // Per person: 2 places × 2 + new, quiet, late, battery = 8.
-  assert.equal((h.match(/type="checkbox"/g) || []).length, 16);
+  // Per person: 2 places × 2 + new, late, battery = 7.
+  assert.equal((h.match(/type="checkbox"/g) || []).length, 14);
   // A pet (the collar) also gets "left Home" and "without Devon or Vida".
   const pet = smartHtml({ ...base, people: [{ key: 'miley', name: 'Miley', self: false, pet: true }] });
-  assert.equal((pet.match(/type="checkbox"/g) || []).length, 10);
+  assert.equal((pet.match(/type="checkbox"/g) || []).length, 9);
   assert.match(pet, /Collar battery low/); assert.match(pet, /without Devon or Vida/);
   assert.doesNotMatch(h, /without Devon or Vida<\/span>/, 'people do not get the dog switches');
   assert.equal((h.match(/ checked/g) || []).length, 0, 'default off');
@@ -616,7 +578,7 @@ test('page: every switch starts off, You last, choices rendered, problems shown;
   assert.match(h, /<option value="5" selected>5 min away<\/option>/);
   assert.match(h, /Not at Home by/);
   assert.match(h, /value="22:00"/);
-  const on = smartHtml({ ...base, on: [{ person: 'devon', kind: 'eta', place_id: 'home' }, { person: 'devon', kind: 'quiet', place_id: null }], opts: { devon: { eta: '10' } } });
+  const on = smartHtml({ ...base, on: [{ person: 'devon', kind: 'eta', place_id: 'home' }, { person: 'devon', kind: 'late', place_id: null }], opts: { devon: { eta: '10' } } });
   assert.equal((on.match(/ checked/g) || []).length, 2);
   assert.match(on, /<option value="10" selected>/);
   assert.match(smartHtml({ ...base, mode: 'dry-run' }), /Dry run/);
@@ -624,9 +586,10 @@ test('page: every switch starts off, You last, choices rendered, problems shown;
   assert.match(smartHtml({ error: 'HTTP 500' }), /Could not load smart alerts/);
   assert.doesNotMatch(h, /Dry run|no phone registered/);
   assert.equal(OPT_LABEL.not_left('t17:30'), 'after 5:30 PM');
-  assert.equal(OPT_LABEL.quiet('120'), 'quiet 2 hours');
+  assert.equal(OPT_LABEL.quiet, undefined);
   const pa = alertsHtml({ mode: 'live', devices: 1, people: [], places: [], prefs: [], quiet: null, status: null });
   assert.match(pa, /data-smart[^>]*>.*Smart alerts/);
+  assert.doesNotMatch(pa, /gone quiet/);
 });
 
 test('wiring: server constructs, feeds, starts, reports and routes it; the web app routes #map/smart', () => {

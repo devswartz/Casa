@@ -64,11 +64,12 @@ alerts for phones that were fine. In 7 days casa sent 7 offline pushes; 3 were
 proven wrong by data the phone uploaded later, the other 4 phones answered by
 themselves hours later. iOS delays silent pushes, and the app's uploads can
 wait for hours, so an unanswered probe is not proof. Each late answer also sent
-"back online" and started a new episode. Measured over 2026-12-11 to
+"back online" and started a new episode. (Since 2027-01-01 silence is not pushed
+at all, see "The alert"; 12 h is now only when casa calls a phone offline.) Measured over 2026-12-11 to
 2026-12-30, both phones together: 25 silences over 2 h, 17 over 3 h, the
 longest 10.1 h, none over 12 h. 12 h is also the Map's own held fuse. The cost:
-a phone that really dies is pushed after 12 h, not 2 h. It is visible sooner on
-the Map: a phone not held at a place looks old after 45 min.
+a phone that really dies is shown as offline after 12 h, not 2 h. It is visible
+sooner on the Map: a phone not held at a place looks old after 45 min.
 
 These are **never** offline:
 
@@ -217,35 +218,44 @@ The probe is a self-heal, not just a question.
 
 ## The alert
 
-The alert is "Casa hasn't heard from Vida's phone since yesterday at 3:12 PM."
-(12 h, see above) or "Vida's location is turned off." (at once); when it clears: "Vida's phone is back online".
+**Silence is never pushed** (Devon, 2027-01-01). A phone that stays in one place
+can be silent for many hours, and nagging about it is not wanted. This holds for
+every recipient (the person themself included) and every length of silence, and
+nothing replaces it: no reminder, no "back online". The fault stays visible in
+casa: the Map greys the pin and says since when the phone has not been heard
+from, and `/api/v1/health` lists it. The silent probes carry on.
+
+The one phone-health push is "Vida's location is turned off." (at once, the
+phone's own word); when it clears: "Vida's phone is back online".
 
 - **Per viewer, per person, default ON.** The switch is in Smart alerts as
-  "Phone offline" (`PUT /api/v1/smart-alerts {person, kind:"offline", on}`;
-  stored in `phone_offline_pref`, where a row exists only once someone turns
-  it off).
-- **The person themself** gets a different one, "Casa hasn't heard from your
-  phone since yesterday at 3:12 PM. Open CasaHub to fix it.", after the same
-  12 h of silence. It needs no probes, so it also covers old builds. Once per
-  silence, no reminders (it was 3 h, with a reminder every 24 h, until
-  2026-12-30).
+  "Location turned off" (`PUT /api/v1/smart-alerts {person, kind:"offline", on}`;
+  the API kind and the table `phone_offline_pref` keep their old names; a row
+  exists only once someone turns it off).
+- **The person themself** is not told.
 - **Some people are never told** (Devon, 2026-12-30: Vida). A user listed in
   `CASA_PHONE_ALERTS_NEVER` (default `vida`; `none` = nobody) never gets the
-  offline, location-off or back-online push, the "Casa hasn't heard from your
-  phone" one about their own phone, or the smart alerts "Phone gone quiet" /
-  back online. It beats every switch, their page does not show those switches,
-  and a "back online" they were still owed is settled without a push. Enforced
-  in `PhoneHealth.alertOn()` and `SmartAlerts.offers()`. Everything else they
-  get is unchanged.
-- **Once per episode.** The episode is the last contact, or the first bad
-  report for location off. It survives restarts (`phone_offline_fired`).
+  location-off or back-online push. It beats every switch, their page does not
+  show the switch, and a "back online" they were still owed is settled without a
+  push. Enforced in `PhoneHealth.alertOn()`. Everything else they get is
+  unchanged.
+- **Once per episode.** The episode is dated from the first bad report. It
+  survives restarts (`phone_offline_fired`).
 - **Quiet hours defer it.** It is not marked during quiet hours, and is sent
   when they end if still true.
-- **Back online:** sent once to whoever was told. A pause settles the episode
-  silently.
+- **Back online:** sent once to whoever was told about location off. A pause
+  settles the episode silently.
 - **Same mode** as place and smart alerts (`CASA_PLACE_ALERTS`: live / dry-run
   / off), the same permission rule (the `people` surface plus `visible_to`)
   and the same APNs channel.
+
+**Removed on 2027-01-01**: the "Casa hasn't heard from X's phone since ..." push
+to others and its "back online", the same push to the person about their own
+phone, the opt-in smart alert "Phone gone quiet" / back online, and the dog's
+"Can't tell where Miley is: Vida's phone last seen ..." (`docs/pet-find.md`). What they
+left in the database stays and is inert: `phone_silent_told`, the `off-` rows of
+`phone_offline_fired` (an owed "back online" is settled without a push) and any
+`quiet` switch in `smart_alert_on` / `smart_alert_opt`.
 
 ## Old builds (1.0.1 and earlier)
 
@@ -306,7 +316,6 @@ Code paths: `CollectorController.start()` → `rearm()` → `startMonitorLoop()`
 | backoff cap | 12 h |
 | answer grace | 10 min |
 | offline after | 12 h of silence and 2 unanswered scheduled probes (4 with Low Power Mode / BAR off) |
-| the person's own push after | 12 h of silence |
 | daily cap | 10 probes |
 | on demand | 30 min silence, 30 min gap |
 | keep-up while held | 20 min (`CASA_KEEP_UP_MIN`), 60 min saving power, stop after 2 unanswered, 80 a day (a full day at 20 min is 72) |
