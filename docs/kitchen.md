@@ -1,6 +1,6 @@
 # Kitchen: recipes, shopping and meal plan
 
-The Kitchen page (More → Kitchen, route `#kitchen`) is the household cookbook,
+The Kitchen page (its own tab, route `#kitchen`) is the household cookbook,
 shopping list and week plan. The concept comes from Devon's Heartwood/larder
 cooking app (larder-server is the reference for the data model and import
 approach). This is a deliberately small first build inside casa, not a port.
@@ -109,7 +109,9 @@ URL import:
    `via: 'claude'`.
 
 Photo import sends the image (≤ 5 MB after an optional resize) to Claude
-vision with the same output schema. `via: 'claude-vision'`.
+vision with the same output schema. `via: 'claude-vision'`. The page itself
+sends photos and files to `/import/file` (see Adding a recipe); `/import/photo`
+is what the iOS share extension and Shortcuts use.
 
 Claude calls go through the Anthropic API with casa's existing key pattern:
 `ANTHROPIC_API_KEY` (the same env var `src/chat.ts` uses; it lives only in
@@ -131,10 +133,28 @@ plain reason the page shows as is:
 
 ## Adding a recipe (Kitchen → Recipes → **Add recipe**, `#kitchen/add`)
 
-One page for every way in: a box for **a link or the recipe text**, a
-**Photo or screenshot** picker (a screenshot can also be pasted straight into
-the page), **Type it in**, and Crouton on the Recipes page. Whatever comes in
-becomes a draft in the editor; nothing is saved until Save. The code is
+The button is on the heading row of the Recipes tab. The page is one card: a box
+for **a link or the recipe text**, one **Photo or file** button and one submit,
+**Read recipe**. A chosen file shows as attached (thumbnail or name, removable)
+and waits for the submit; a pasted or shared screenshot is attached the same way.
+
+- **Box**: a link (also with a few words around it) is read as a link; a link
+  with the recipe's text under it is read as that text, with the link as source.
+- **File**: recognised by its bytes, not its name (`src/kitchen-file.ts`), up to
+  20 MB. Photos; PDFs; plain text. A PDF with text is read as text (up to 20
+  pages); a scan, or one whose text holds no recipe, is read as pictures (up to
+  8 pages). Word, RTF and other files, a locked, damaged or blank PDF: a plain
+  reason.
+- **Both**: the file is read together with what was typed; a link in the box
+  becomes the source.
+- **Crouton**: a `.zip` or one or more `.crumb` files open the import preview on
+  this page (Crouton import below). Anything in the box is kept for after.
+- **Failure**: text and file stay, the reason shows, and the same button tries
+  again. After a refused link the page's text can be pasted under it. **Fill it
+  in myself** opens the editor with the link and text (text in Notes, which hold
+  4,000 characters); Cancel there comes back with everything kept.
+
+Whatever comes in becomes a draft in the editor; nothing is saved until Save. The code is
 `src/kitchen-add.ts` (chain, pasted text, duplicates, share) on top of the
 import above; tests in `test/kitchen-add.test.mjs` use fakes only.
 
@@ -181,8 +201,8 @@ in (d):
   into the same box. `POST /import/text {text, url}`: page source with recipe
   JSON-LD is read for free, anything else goes to Claude (`via: claude-text`).
   The link is kept as the source.
-- **a screenshot or photo**: `POST /import/photo?url=<link>` (Claude vision);
-  the link is kept as the source.
+- **a screenshot or photo**: attached with the link still in the box
+  (`POST /import/file`, Claude vision); the link is kept as the source.
 
 Nothing here pretends to be a person: no stealth plugins, no CAPTCHA solving,
 no paid scraping service. Headless Chromium keeps its own User-Agent, so sites
@@ -505,7 +525,7 @@ mirror table already held those 96 ticked items as history (recorded
 ## API (all under `/api/v1/kitchen`)
 
 `GET /api/v1/me` carries `kitchen: true|false` (the same gate as these
-routes); the More page shows the Kitchen link only when it is true.
+routes); the Kitchen tab shows only when it is true.
 
 | Method | Path | Does |
 |---|---|---|
@@ -521,6 +541,7 @@ routes); the More page shows the Kitchen link only when it is true.
 | GET | `/photos/:file` | serve a stored photo |
 | POST | `/import/url` | `{url}` → draft through the fallback chain (Adding a recipe); a failure carries `attempts` and `manual`; drafts carry `duplicates`, `suggested_title` |
 | POST | `/import/photo` | raw image body (≤ 12 MB) → draft; `?url=` keeps the page it shows as the source |
+| POST | `/import/file` | `multipart/form-data`: `file` (photo, PDF or text, ≤ 20 MB), optional `text` and `url` → draft |
 | POST | `/import/text` | `{text, url?}` pasted text or page source → draft |
 | POST | `/recipes/:id/fill` | `{draft}` fill only the empty parts; 409 when nothing to fill |
 | GET | `/shopping` | the list (open first, by category; checked last), each row with `item_name`, `store_name`, `product_label`, `est_price`, `unit_price`, `price_age_days`, `match_info`; plus `stores`, `totals` per store and the `mirror` status |
@@ -580,8 +601,8 @@ routes); the More page shows the Kitchen link only when it is true.
 
 ## Crouton import
 
-Kitchen → Recipes → **From Crouton** takes a Crouton export (the `.zip`, or
-one or more `.crumb` files) and imports its recipes. Code: `src/kitchen-crouton.ts`
+**Photo or file** on the Add recipe page takes a Crouton export (the `.zip`, or
+one or more `.crumb` files), shows a preview there and imports its recipes. Code: `src/kitchen-crouton.ts`
 (pure parser, zip reader, staging), routes in `src/kitchen-routes.ts`, tests
 `test/kitchen-crouton.test.mjs` (synthetic fixtures only; never commit real
 recipes or photos).

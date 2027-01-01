@@ -20,7 +20,8 @@ import {
 
 export type RecipeLlmInput =
   | { kind: 'text'; text: string; url: string | null }
-  | { kind: 'image'; data: string; media_type: 'image/jpeg' };
+  /** `more`: further pages of the same recipe; `note`: what the person typed along with it. */
+  | { kind: 'image'; data: string; media_type: 'image/jpeg'; more?: string[]; note?: string };
 
 /** Returns the model's JSON (RECIPE_SCHEMA) or throws a KitchenError with the reason. */
 export type RecipeLlm = (input: RecipeLlmInput) => Promise<unknown>;
@@ -56,7 +57,7 @@ export const RECIPE_SCHEMA = {
   },
 } as const;
 
-const SYSTEM = `You extract a single cooking recipe from the material you are given (web page text or a photo of a recipe) into the JSON schema.
+const SYSTEM = `You extract a single cooking recipe from the material you are given (web page text, a document's text, or photos of a recipe) into the JSON schema.
 Rules:
 - Copy ingredient lines and steps faithfully, in order, as written (keep quantities and units exactly; do not convert or invent). One ingredient per entry; one step per entry. "group" is a section heading such as "For the sauce", else null.
 - Ignore everything that is not the recipe: stories, ads, comments, navigation, other recipes.
@@ -73,8 +74,8 @@ export function claudeRecipeLlm(opts: { apiKey: string; model: string; client?: 
     const content: Anthropic.ContentBlockParam[] = input.kind === 'text'
       ? [{ type: 'text', text: `Web page${input.url ? ` (${input.url})` : ''}:\n\n<page>\n${input.text}\n</page>\n\nExtract the recipe.` }]
       : [
-        { type: 'image', source: { type: 'base64', media_type: input.media_type, data: input.data } },
-        { type: 'text', text: 'This is a photo of a recipe (a cookbook page, a card or a screen). Extract the recipe.' },
+        ...[input.data, ...(input.more ?? [])].map((data): Anthropic.ContentBlockParam => ({ type: 'image', source: { type: 'base64', media_type: input.media_type, data } })),
+        { type: 'text', text: `${input.more?.length ? 'These are the pages of one document with a recipe, in order.' : 'This is a photo of a recipe (a cookbook page, a card or a screen).'}${input.note ? ` The person who added it also typed this, which belongs to the recipe:\n\n<typed>\n${input.note}\n</typed>\n\n` : ' '}Extract the recipe.` },
       ];
     let msg: Anthropic.Message;
     try {

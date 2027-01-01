@@ -1,4 +1,4 @@
-/* More -> Kitchen (web/assets/kitchen-view.js). Phone first: every target is at
+/* Kitchen (web/assets/kitchen-view.js). Phone first: every target is at
    least 44px. Same language as TV and the Library: dark glass cards over the
    photograph, rounded type. Colours are tokens so a second theme is one block. */
 #view-kitchen{
@@ -12,6 +12,9 @@
 #view-kitchen button:disabled{cursor:default;opacity:.5}
 #view-kitchen :focus-visible{outline:2.5px solid var(--k-acc);outline-offset:3px}
 #view-kitchen .dhd{margin-bottom:0}
+#view-kitchen .khd{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px}
+#view-kitchen .back+.khd{min-height:0}
+#view-kitchen .khd .kbtn{flex:none;white-space:nowrap}
 #view-kitchen .dhd .back{min-height:44px;min-width:60px;margin-top:-6px;display:inline-flex;align-items:center;gap:2px}
 #view-kitchen .dhd .back svg{width:22px;height:22px}
 #view-kitchen h4{margin:12px 2px 8px;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2);font-weight:700}
@@ -23,7 +26,7 @@
 #view-kitchen svg{width:20px;height:20px;flex:none}
 
 /* ---- tabs: a segmented pill */
-#view-kitchen .ktabs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:4px;border-radius:999px;background:var(--k-card);
+#view-kitchen .ktabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;padding:4px;border-radius:999px;background:var(--k-card);
   box-shadow:inset 0 0 0 .75px var(--k-line);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px)}
 #view-kitchen .kt{min-height:44px;border-radius:999px;display:flex;align-items:center;justify-content:center;gap:6px;font-weight:600;font-size:14.5px;color:var(--ink-2)}
 #view-kitchen .kt.on{background:rgba(255,255,255,.14);color:var(--ink);box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
@@ -65,11 +68,9 @@
 #view-kitchen input::placeholder,#view-kitchen textarea::placeholder{color:var(--mute)}
 
 /* ---- recipes list */
-#view-kitchen .kimport form{flex-wrap:nowrap}
-#view-kitchen .kimport input[type=url]{flex:1}
 #view-kitchen .krow.small .kbtn{min-height:40px;font-size:13.5px}
 #view-kitchen .ksearch{position:relative;display:flex;align-items:center}
-#view-kitchen .ksearch svg{position:absolute;left:13px;color:var(--mute);pointer-events:none}
+#view-kitchen .ksearch svg{position:absolute;z-index:1;left:13px;color:var(--mute);pointer-events:none}
 #view-kitchen .ksearch input{padding-left:42px;border-radius:999px;background:var(--k-card);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px)}
 #view-kitchen .kchips{display:flex;gap:7px;overflow-x:auto;scrollbar-width:none;padding:1px}
 #view-kitchen .kchips::-webkit-scrollbar{display:none}
@@ -204,10 +205,10 @@
 #view-kitchen .rcl-a{flex:none;font-variant-numeric:tabular-nums}
 #view-kitchen .rcat{margin-top:4px;min-height:36px;padding:6px 10px;font-size:14px}
 #view-kitchen .kbtn.dis{opacity:.5;pointer-events:none}
-@media (max-width:400px){
-  #view-kitchen .kt{font-size:13px;gap:4px}
-  #view-kitchen .kt svg{display:none}
-}
+/* Four labels with icons need 415px of bar: a phone shows the labels alone. */
+@media (max-width:460px){#view-kitchen .kt svg{display:none}}
+@media (max-width:400px){#view-kitchen .kt{font-size:13px}}
+@media (max-width:350px){#view-kitchen .kt{font-size:12px}}
 /* The Money tab's Receipts block (moneyReceiptsHtml) */
 #view-money .rx-add{display:inline-flex;align-items:center;gap:4px;min-height:36px;padding:0 12px;border-radius:999px;cursor:pointer;
   background:rgba(255,255,255,.1);color:var(--ink);letter-spacing:0;text-transform:none;font-size:12.5px;font-weight:620}
@@ -266,7 +267,8 @@
 #view-kitchen .kstore-moves .krow{flex-wrap:wrap;gap:6px;align-items:center;margin-top:6px}
 #view-kitchen .kstore-moves .klbl{font-size:12.5px;color:var(--mute);font-weight:600;min-width:58px}
 #view-kitchen .kalexa{margin:2px 4px 10px;font-size:13px;line-height:1.4}
-#view-kitchen .kcrouton{margin-top:10px;padding:12px 14px;border-radius:16px;background:rgba(127,127,127,.1);font-size:14px;line-height:1.4}
+#view-kitchen .kcrouton{font-size:14px;line-height:1.4}
+#view-kitchen .kcrouton .krow.small .kbtn{min-height:44px}
 #view-kitchen .kcrouton p{margin:0 0 6px}
 #view-kitchen .kcrouton ul{margin:6px 0;padding-left:18px;max-height:220px;overflow:auto}
 #view-kitchen .kcrouton details{margin:4px 0 8px}
@@ -287,8 +289,24 @@
 #view-kitchen .kneeds p{margin:0 0 8px}
 #view-kitchen .kcrouton .kcrouton-photo{margin:6px 0}
 
-/* Add recipe (#kitchen/add): one box for a link or text, a photo, and the reasons when a link failed. */
-#view-kitchen .kimport .kadd-go{min-height:46px;font-size:15.5px}
+/* Add recipe (#kitchen/add): one box, one photo or file, one submit, and the reasons when it failed. */
+#view-kitchen .kadd-acts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+#view-kitchen .kadd-acts .kbtn{position:relative;padding:0 10px;white-space:nowrap}
+@media (max-width:350px){#view-kitchen .kadd-acts .kbtn{font-size:13px;padding:0 6px}}
+#view-kitchen .kadd-acts .kbtn.off{opacity:.5;pointer-events:none}
+#view-kitchen .kadd-acts .kbtn:focus-within{outline:2.5px solid var(--k-acc);outline-offset:3px}
+#view-kitchen .kadd-acts .kbtn.pri:focus-within:not(:focus-visible){outline:0}
+#view-kitchen input.kpick{position:absolute;inset:0;width:100%;height:100%;min-height:0;padding:0;opacity:0;pointer-events:none}
+#view-kitchen .kfile{display:flex;align-items:center;gap:10px;margin-top:10px;padding:6px 6px 6px 10px;border-radius:13px;background:var(--k-fill)}
+#view-kitchen .kfile img{width:44px;height:44px;border-radius:9px;object-fit:cover;flex:none}
+#view-kitchen .kfile>svg{width:26px;height:26px;color:var(--ink-2)}
+#view-kitchen .kfile>div{flex:1;min-width:0}
+#view-kitchen .kfile b,#view-kitchen .kfile small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#view-kitchen .kfile b{font-size:14.5px;font-weight:600}
+#view-kitchen .kfile small{font-size:12.5px;color:var(--mute)}
+#view-kitchen .kaddr .kerr p{margin:0 0 6px}
+#view-kitchen .kaddr .kerr p:last-child{margin-bottom:0}
+#view-kitchen .kaddr .kerr .kbtn{min-height:44px;margin-left:0;color:var(--ink)}
 #view-kitchen .khint{margin:8px 0 0;font-size:13px;color:var(--mute);line-height:1.4;align-self:center}
 #view-kitchen .kaddr h3{margin:0 0 4px;font-size:17px}
 #view-kitchen .kaddr .knote,#view-kitchen .kaddr .kerr{margin-top:12px}

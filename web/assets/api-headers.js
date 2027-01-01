@@ -12,7 +12,8 @@ export function apiHeaders(method, opts = {}) {
   // else's page riding the cookie. The server demands it on every
   // state-changing request; see the preHandler in src/server.ts.
   if (method !== 'GET' && method !== 'HEAD') h.set('X-Casa', '1');
-  // JSON unless the caller named its own type (a photo upload sends image bytes).
-  if (opts.body && !h.has('content-type')) h.set('Content-Type', 'application/json');
+  // JSON unless the caller named its own type (a photo upload sends image bytes);
+  // a form with a file gets its type, with its boundary, from fetch itself.
+  if (opts.body && !(opts.body instanceof FormData) && !h.has('content-type')) h.set('Content-Type', 'application/json');
   return h;
 }

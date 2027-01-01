@@ -6,7 +6,7 @@
 //  2. Pasted recipe text sat on "Reading the text…" for minutes although the server
 //     answered in 6 s: a second `function editHtml` (the shopping item editor) hoisted
 //     over the recipe editor, so drawing the draft threw and the spinner stayed. The
-//     page is driven below through a small fake DOM, plus deadlines and Try again.
+//     page is driven below through a small fake DOM, plus deadlines; the submit button is the retry.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -165,7 +165,7 @@ test('page: pasted text that the server reads opens the editor (it used to stay 
   assert.match(p.host.innerHTML, /Refrigerate overnight/);
 });
 
-test('page: a request past its deadline stops with the reason and Try again, which works', async () => {
+test('page: a request past its deadline stops with the reason, keeps the text, and the same button tries again', async () => {
   const saved = ADD_DEADLINE_S.text;
   ADD_DEADLINE_S.text = 0.05;
   try {
@@ -176,22 +176,25 @@ test('page: a request past its deadline stops with the reason and Try again, whi
       : Promise.resolve(ok({ draft, via: 'claude-text', warnings: [], attempts: [], duplicates: [] }))));
     await p.submitText(fx('cheesecake.txt'));
     assert.match(p.host.innerHTML, /took longer than 0.05 seconds, so casa stopped waiting/);
-    assert.match(p.host.innerHTML, /data-add-retry/);
+    assert.match(p.host.innerHTML, /<textarea[^>]*>[^<]*2 pounds cream cheese/, 'nothing typed is lost');
     assert.doesNotMatch(p.host.innerHTML, /Reading the text…/);
-    await p.click('[data-add-retry]');
-    await new Promise((r) => setTimeout(r, 10));
+    await p.submitText(fx('cheesecake.txt'));
     assert.equal(n, 2);
     assert.match(p.host.innerHTML, /Save recipe/);
   } finally { ADD_DEADLINE_S.text = saved; }
 });
 
-test('page: a server error shows with Try again; "not a recipe" (422) has no Try again', async () => {
+test('page: a failure shows why, keeps the text and offers to fill it in by hand', async () => {
   const p = fakePage(async () => new Response(JSON.stringify({ error: 'Claude could not read the recipe: the Anthropic API timed out.' }), { status: 502 }));
   await p.submitText(fx('cheesecake.txt'));
-  assert.match(p.host.innerHTML, /the Anthropic API timed out/); assert.match(p.host.innerHTML, /data-add-retry/);
+  assert.match(p.host.innerHTML, /the Anthropic API timed out/); assert.match(p.host.innerHTML, /data-add-self/); assert.match(p.host.innerHTML, /type="submit" class="kbtn pri">Read recipe/);
   const q = fakePage(async () => new Response(JSON.stringify({ error: 'That is too little text to hold a recipe.' }), { status: 422 }));
   await q.submitText('2 eggs and some words, not enough');
-  assert.match(q.host.innerHTML, /too little text/); assert.doesNotMatch(q.host.innerHTML, /data-add-retry/);
+  assert.match(q.host.innerHTML, /too little text/); assert.match(q.host.innerHTML, /2 eggs and some words, not enough<\/textarea>/);
+  await q.click('[data-add-self]');
+  assert.match(q.host.innerHTML, /Save recipe/); assert.match(q.host.innerHTML, /2 eggs and some words, not enough/, 'the editor starts with what was typed');
+  await q.click('[data-cancel]');
+  assert.match(q.host.innerHTML, /data-add-in/); assert.match(q.host.innerHTML, /2 eggs and some words, not enough<\/textarea>/, 'Cancel comes back to it');
 });
 
 test('web assets: no file declares the same function twice at one level (a later one silently replaces the first)', () => {

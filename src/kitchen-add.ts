@@ -485,15 +485,20 @@ export async function importLink(raw: unknown, deps: LinkDeps): Promise<LinkResu
 
 /* -------------------------------------------------------- pasted text */
 
-const looksHtml = (s: string) => /<(html|body|div|article|script|p|li)\b/i.test(s);
+export const looksHtml = (s: string) => /<(html|body|div|article|script|p|li)\b/i.test(s);
+
+/** A person's link as the recipe's source (checked; a Facebook reel by its plain address). */
+export function sourceLink(raw: string): string {
+  const u = checkUrl(raw);
+  return socialKind(u) === 'facebook' ? canonicalFacebookUrl(u) : u.toString();
+}
 
 /**
  * d) Text a person pasted (the page they could open, a message, a caption).
  * Pasted page source with recipe data is read for free; anything else goes to Claude.
  */
 export async function importFromText(raw: unknown, deps: { llm: RecipeLlm | null; url?: unknown; llmTimeoutMs?: number }): Promise<LinkResult> {
-  const srcUrl = typeof deps.url === 'string' && deps.url.trim() ? checkUrl(deps.url) : null;
-  const src = srcUrl ? (socialKind(srcUrl) === 'facebook' ? canonicalFacebookUrl(srcUrl) : srcUrl.toString()) : null;
+  const src = typeof deps.url === 'string' && deps.url.trim() ? sourceLink(deps.url) : null;
   let text = typeof raw === 'string' ? raw.trim() : '';
   if (!text) throw new KitchenError(400, 'Paste the recipe text first.');
   if (looksHtml(text)) {

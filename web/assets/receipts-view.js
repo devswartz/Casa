@@ -16,8 +16,8 @@
  * "Could not read" with casa's reason and a Retry; nothing turns into an
  * empty receipt quietly.
  */
-import { esc } from './parts.js?v=144';
-import { svg } from './icons.js?v=144';
+import { esc } from './parts.js?v=145';
+import { svg } from './icons.js?v=145';
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -620,8 +620,8 @@ export function createReceipts({ call, json, say, paint, go, ask }) {
       else { paint(); loadList(); }
     },
     html(parts) { return parts[2] ? oneHtml() : listHtml(); },
-    back(parts) { return parts[2] ? 'kitchen/receipts' : 'apps'; },
-    backLabel(parts) { return parts[2] ? 'Receipts' : 'More'; },
+    back() { return 'kitchen/receipts'; },
+    backLabel(parts) { return parts[2] ? 'Receipts' : ''; },
     onClick, onSubmit, onChange, onInput,
     upload,
   };

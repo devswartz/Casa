@@ -10,6 +10,7 @@ import type { Audit } from './audit.js';
 import { CATEGORIES, Kitchen, KitchenError, cleanRecipe, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, rotateStoredPhoto, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
 import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, contentHash, croutonKey, ensureDir, knownRecipes, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
+import { FILE_MAX, fileForm, importFromFile } from './kitchen-file.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
 import { ImportFailed, duplicateReason, findDuplicates, formFields, importFromText, importLink, recipeRows, shareRedirect, suggestTitle, withDeadline, type BrowserFetch, type SocialReader } from './kitchen-add.js';
 import { mergeMissing } from './kitchen-crouton.js';
@@ -202,6 +203,21 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       const src = typeof req.query?.url === 'string' && /^https?:\/\//i.test(req.query.url) ? req.query.url.slice(0, 2000) : null;
       if (src) { out.draft.source_url = src; out.draft.source_type = 'url'; }
       log(p, 'POST /api/v1/kitchen/import/photo', out.draft.title, { via: out.via });
+      return { ...out, ...dupes(out.draft.title, out.draft.source_url) };
+    }));
+  });
+
+  /** The Add recipe form with a file: multipart `file` (photo, PDF or text) plus the typed `text` and `url`. */
+  app.register(async (sub) => {
+    // Room for the form around the largest file; a bigger body gets the same plain reason.
+    const bodyLimit = FILE_MAX + 3 * 1024 * 1024;
+    sub.addContentTypeParser('multipart/form-data', { parseAs: 'buffer', bodyLimit }, (_req, body, done) => done(null, body));
+    sub.setErrorHandler((e: any, _req, reply) => (e?.statusCode === 413 ? reply.code(413).send({ error: `That file is too large (over ${FILE_MAX / 1048576} MB).` }) : reply.send(e)));
+    sub.post('/api/v1/kitchen/import/file', { bodyLimit }, guard(async (req, _reply, p) => {
+      if (!Buffer.isBuffer(req.body)) throw new KitchenError(400, 'Choose a photo or file first.');
+      const f = await fileForm(req.body, String(req.headers['content-type'] ?? ''));
+      const { kind, ...out } = await importFromFile(f.file, { llm: deps.llm(), text: f.text, url: f.url });
+      log(p, 'POST /api/v1/kitchen/import/file', out.draft.title, { via: out.via, kind, bytes: f.file.length });
       return { ...out, ...dupes(out.draft.title, out.draft.source_url) };
     }));
   });

@@ -1,15 +1,17 @@
 /*
- * More -> Kitchen (#kitchen): the household's recipes, shopping list and week
+ * Kitchen (#kitchen, its own tab): the household's recipes, shopping list and week
  * plan. One shared set for Devon and Vida; favourites are each person's own.
  * Design and API: docs/kitchen.md. Server: src/kitchen-routes.ts.
  *
- *   #kitchen              recipes (search, favourites, tags, import, new)
+ *   #kitchen              recipes (search, favourites, tags) and Add recipe
  *   #kitchen/r/<id>       one recipe (scale servings, pick ingredients for the
  *                         list in a sheet (kitchen-pick.js), plan it)
- *   #kitchen/edit/<id>    edit; #kitchen/edit/new a new one (or an imported draft)
+ *   #kitchen/edit/<id>    edit; #kitchen/edit/new the draft Add recipe read
  *   #kitchen/add[?url=&text=&title=&photo=1|image=<id>&share=<id>]
- *                         Add recipe: paste a link or text, pick or paste a
- *                         photo/screenshot. The share sheet (manifest
+ *                         Add recipe: one box for a link or text, one photo
+ *                         or file (image, PDF, text, or a Crouton export,
+ *                         which shows its import preview here), one submit.
+ *                         The share sheet (manifest
  *                         share_target → /share/kitchen) and Shortcuts land
  *                         here with the shared link, which is read at once.
  *                         The CasaHub share extension adds image=<id>: the
@@ -32,12 +34,12 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=144';
-import { svg } from './icons.js?v=144';
-import { createReceipts } from './receipts-view.js?v=144';
-import { openLightbox } from './kitchen-lightbox.js?v=144';
-import { openPicker } from './kitchen-pick.js?v=144';
-import { createShare } from './kitchen-share.js?v=144';
+import { esc } from './parts.js?v=145';
+import { svg } from './icons.js?v=145';
+import { createReceipts } from './receipts-view.js?v=145';
+import { openLightbox } from './kitchen-lightbox.js?v=145';
+import { openPicker } from './kitchen-pick.js?v=145';
+import { createShare } from './kitchen-share.js?v=145';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -126,7 +128,7 @@ const addDays = (iso, n) => { const d = new Date(`${iso}T12:00:00Z`); d.setUTCDa
 const mins = (m) => (!m ? '' : m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}` : `${m} min`);
 const hue = (s) => { let h = 0; for (const c of String(s || '')) h = (h * 31 + c.codePointAt(0)) % 360; return h; };
 /** Seconds an add request may take before the page stops waiting (a link may go through a browser and yt-dlp). */
-export const ADD_DEADLINE_S = { text: 90, photo: 90, link: 150 };
+export const ADD_DEADLINE_S = { text: 90, link: 150, file: 150 };
 const photoUrl = (f) => `/api/v1/kitchen/photos/${encodeURIComponent(f)}`;
 
 function art(r, cls = 'kc-art') {
@@ -220,12 +222,35 @@ export function matchChoices(i) {
 
 const TABS = [['', 'Recipes', 'menu_book'], ['shop', 'Shopping', 'shopping_cart'], ['plan', 'Plan', 'schedule'], ['receipts', 'Receipts', 'description']];
 
+/** Add recipe, empty: what was typed, the attached files, and how the last try went. */
+const freshAdd = () => ({ text: '', files: [], thumb: null, busy: null, err: null, attempts: [], manual: false, link: null, lost: false });
+const NOTES_MAX = 4000;
+const FILE_MAX = 20 * 1024 * 1024;
+const CROUTON_MAX = 300 * 1024 * 1024;
+const ACCEPT = 'image/*,application/pdf,text/plain,text/html,text/markdown,application/zip,.pdf,.txt,.md,.html,.zip,.crumb';
+const isCrouton = (f) => /\.(zip|crumb)$/i.test(f.name || '') || /zip/.test(f.type || '');
+const size = (n) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+
+/**
+ * What the add box holds. A link alone (or with a few words around it) is a link
+ * to read; a link with the recipe's text under it is that text, with the link as
+ * its source; anything else is text.
+ */
+export function boxInput(raw) {
+  const v = String(raw || '').trim();
+  const url = /https?:\/\/\S+/i.exec(v)?.[0];
+  if (!url) return { link: null, text: v };
+  const rest = v.replace(url, '').trim();
+  if (rest.length < 40) return { link: url, text: '' };
+  return v.startsWith(url) ? { link: url, text: rest } : { link: null, text: v };
+}
+
 export function createKitchen({ host, api, go, confirm: ask }) {
   const S = {
     on: false, route: 'kitchen', tab: '', note: null,
     recipes: null, tags: [], q: '', tag: '', fav: false, listErr: null,
     recipe: null, recipeErr: null, want: null,
-    draft: null, draftVia: null, draftWarn: [], draftDup: null, dupAsk: null, add: { busy: null, err: null, attempts: [], manual: false, link: null, lost: false }, importing: false, importErr: null, crouton: null, croutonResult: null, rb: null, pick: {}, acceptSane: false, cmp: null, saving: false,
+    draft: null, draftVia: null, draftWarn: [], draftDup: null, dupAsk: null, add: freshAdd(), importing: false, importErr: null, crouton: null, croutonResult: null, rb: null, pick: {}, acceptSane: false, cmp: null, saving: false,
     shop: null, shopErr: null, editItem: null,
     store: '', manage: false, detail: null, detailErr: null, hist: null,
     week: mondayOf(todayIso()), plan: null, planErr: null, adding: null,
@@ -256,20 +281,22 @@ export function createKitchen({ host, api, go, confirm: ask }) {
   function head() {
     const tabs = TABS.map(([k, label, ic]) => `<button type="button" class="kt${S.tab === k ? ' on' : ''}" data-go="kitchen${k ? '/' + k : ''}" aria-pressed="${S.tab === k}">${svg(ic)}<span>${label}</span></button>`).join('');
     const [, a] = S.route.split('/');
-    const back = a === 'r' || a === 'edit' || a === 'add' ? 'Recipes' : a === 'receipts' ? RX.backLabel(S.route.split('/')) : 'More';
-    return `<div class="dhd"><button class="back" data-back type="button">${svg('chevron_left')}<span>${back}</span></button><h2>Kitchen</h2></div>
+    const back = a === 'r' || a === 'edit' || a === 'add' ? 'Recipes' : a === 'receipts' ? RX.backLabel(S.route.split('/')) : '';
+    return `<div class="dhd">${back ? `<button class="back" data-back type="button">${svg('chevron_left')}<span>${back}</span></button>` : ''}
+        <div class="khd"><h2>Kitchen</h2>${S.route === 'kitchen' ? `<button type="button" class="kbtn pri" data-go="kitchen/add">${svg('add')}<span>Add recipe</span></button>` : ''}</div></div>
       <nav class="ktabs" aria-label="Kitchen">${tabs}</nav>
       ${S.note ? `<p class="knote${S.note.bad ? ' bad' : ''}" role="${S.note.bad ? 'alert' : 'status'}">${esc(S.note.text)}</p>` : ''}`;
   }
 
   /** The Crouton preview ("N recipes, M new, K already in Kitchen") and, after Import, what happened. */
   function croutonHtml() {
+    const kept = S.add.text.trim() ? '<p class="khint">The link or text you entered is kept for after this.</p>' : '';
     if (S.croutonResult) {
       const r = S.croutonResult;
-      return `<div class="kcrouton" role="status"><p><b>Imported ${r.imported}</b> new recipe${r.imported === 1 ? '' : 's'}${r.existing ? `; ${r.existing} already in Kitchen` : ''}${r.duplicate ? `; ${r.duplicate} repeated in the file` : ''}.</p>
+      return `<div class="kcard kaddr kcrouton" role="status"><h3>Crouton import</h3><p><b>Imported ${r.imported}</b> new recipe${r.imported === 1 ? '' : 's'}${r.existing ? `; ${r.existing} already in Kitchen` : ''}${r.duplicate ? `; ${r.duplicate} repeated in the file` : ''}.</p>
         ${r.failed.length ? `<p class="kerr" role="alert">${r.failed.length} could not be imported:</p><ul>${r.failed.map((f) => `<li>${esc(f.title)}: ${esc(f.reason)}</li>`).join('')}</ul>` : ''}
         ${r.warnings.length ? `<details><summary>${r.warnings.length} note${r.warnings.length === 1 ? '' : 's'}</summary><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
-        <button type="button" class="kbtn ghost" data-crouton-close>Done</button></div>`;
+        ${kept}<div class="krow end"><button type="button" class="kbtn pri" data-crouton-close>Done</button></div></div>`;
     }
     const c = S.crouton;
     if (!c) return '';
@@ -291,7 +318,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
         ${x.state === 'done' ? `<div class="krow small"><button type="button" class="kbtn ghost" data-crouton-compare="${esc(i.file)}">Compare</button>
           <label class="kchk"><input type="checkbox" data-crouton-pick="${esc(i.file)}"${p ? ' checked' : ''}> Use rebuilt</label></div>` : ''}</li>`;
     }).join('') : '';
-    return `<div class="kcrouton"><p><b>${m.recipes} recipe${m.recipes === 1 ? '' : 's'}</b>: ${m.new} new, ${m.existing} already in Kitchen${m.duplicate ? `, ${m.duplicate} repeated in the file (skipped)` : ''}${m.failed ? `, ${m.failed} cannot be imported` : ''}. ${m.with_photo} new with a photo.</p>
+    return `<div class="kcard kaddr kcrouton"><h3>Crouton import</h3><p><b>${m.recipes} recipe${m.recipes === 1 ? '' : 's'}</b>: ${m.new} new, ${m.existing} already in Kitchen${m.duplicate ? `, ${m.duplicate} repeated in the file (skipped)` : ''}${m.failed ? `, ${m.failed} cannot be imported` : ''}. ${m.with_photo} new with a photo.</p>
       ${fromPhoto.length ? `<div class="kcrouton-photo"><p><b>${fromPhoto.length}</b> ${fromPhoto.length === 1 ? 'has' : 'have'} no recipe text and will be read from ${fromPhoto.length === 1 ? 'its' : 'their'} photo when imported (a picture of the dish is imported as it is and marked “needs a recipe”):</p>
         <ul>${fromPhoto.map((i) => `<li>${esc(i.title)}: ${esc(i.photo_fill.length === 2 ? 'no text; will read from photo' : `no ${i.photo_fill[0]}; will read ${i.photo_fill[0]} from photo`)}${by(i.file)?.filled?.length ? ` · rebuilt: filled ${esc(by(i.file).filled.join(' and '))} from the photo` : ''}</li>`).join('')}</ul></div>` : ''}
       ${odd.length ? `<details${m.failed ? ' open' : ''}><summary>Details</summary><ul>${odd.map((i) => `<li>${esc(i.title)}: ${esc(i.status === 'failed' ? i.reason : i.status === 'existing' ? 'already in Kitchen' : i.status === 'duplicate' ? 'repeated in the file' : i.warnings.join(' '))}</li>`).join('')}</ul></details>` : ''}
@@ -302,8 +329,8 @@ export function createKitchen({ host, api, go, confirm: ask }) {
         <label class="kchk"><input type="checkbox" data-crouton-sane${S.acceptSane ? ' checked' : ''}> Use rebuilt where the counts look right (${saneN})</label>
         <ul class="kcrows">${rows}</ul>` : ''}
       ${cmpHtml()}
-      <div class="krow small"><button type="button" class="kbtn pri" data-crouton-go${m.new && !S.importing && !busy ? '' : ' disabled'}>${S.importing ? 'Importing…' : m.new ? `Import ${m.new} new${pickN || (S.acceptSane && saneN) ? ' (some rebuilt)' : ''}` : 'Nothing new to import'}</button>
-        <button type="button" class="kbtn ghost" data-crouton-close>Cancel</button></div></div>`;
+      ${S.importErr ? `<p class="kerr" role="alert">${esc(S.importErr)}</p>` : ''}${kept}
+      <div class="krow end"><button type="button" class="kbtn ghost" data-crouton-close${S.importing ? ' disabled' : ''}>Cancel</button><button type="button" class="kbtn pri" data-crouton-go${m.new && !S.importing && !busy ? '' : ' disabled'}>${S.importing ? 'Importing…' : m.new ? `Import ${m.new} new${pickN || (S.acceptSane && saneN) ? ' (some rebuilt)' : ''}` : 'Nothing new to import'}</button></div></div>`;
   }
 
   /** The original Crouton recipe and the rebuilt one, side by side. */
@@ -327,7 +354,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
   async function pollRebuild() {
     const c = S.crouton;
     if (!c) return;
-    try { S.rb = await call(`/api/v1/kitchen/import/crouton/${c.session}/rebuild`); } catch (e) { S.importErr = e.message; return; }
+    try { S.rb = await call(`/api/v1/kitchen/import/crouton/${c.session}/rebuild`); } catch (e) { S.importErr = e.message; paint(); return; }
     paint();
     if (S.rb.progress.running + S.rb.progress.queued > 0) setTimeout(pollRebuild, 1500);
   }
@@ -336,25 +363,16 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     const chips = [`<button type="button" class="kchip${!S.fav && !S.tag ? ' on' : ''}" data-filter="">All</button>`,
       `<button type="button" class="kchip${S.fav ? ' on' : ''}" data-filter="fav">★ Favourites</button>`,
       ...S.tags.map((t) => `<button type="button" class="kchip${S.tag === t ? ' on' : ''}" data-filter="tag:${esc(t)}">${esc(t)}</button>`)].join('');
-    const imp = `<div class="kcard kimport">
-        <div class="krow"><button type="button" class="kbtn pri kadd-go" data-go="kitchen/add">${svg('add')}<span>Add recipe</span></button>
-          <span class="khint">a link, text, or a photo or screenshot</span></div>
-        <div class="krow small"><label class="kbtn ghost">${svg('folder')}<span>From Crouton</span><input type="file" accept=".zip,.crumb,application/zip" multiple data-import-crouton hidden></label>
-          <button type="button" class="kbtn ghost" data-go="kitchen/edit/new">${svg('add')}<span>Type one in</span></button></div>
-        ${croutonHtml()}
-        ${S.importErr ? `<p class="kerr" role="alert">${esc(S.importErr)}</p>` : ''}
-      </div>`;
     let list;
     if (S.listErr) list = `<p class="kerr" role="alert">Recipes could not load: ${esc(S.listErr)} <button type="button" class="kbtn ghost" data-reload>Try again</button></p>`;
     else if (!S.recipes) list = '<p class="empty">loading…</p>';
-    else if (!S.recipes.length) list = `<p class="empty">${S.q || S.fav || S.tag ? 'Nothing matches.' : 'No recipes yet. Add one from a link, text or a photo, or type one in.'}</p>`;
+    else if (!S.recipes.length) list = S.q || S.fav || S.tag ? '<p class="empty">Nothing matches.</p>' : '<div class="kcard"><p class="empty">No recipes yet. Tap Add recipe to add one from a link, text, a photo or a file.</p></div>';
     else {
       list = `<div class="kgrid">${S.recipes.map((r) => `<button type="button" class="kc" data-go="kitchen/r/${r.id}">${art(r)}
         <span class="kc-t">${esc(r.title)}${r.fav ? ' <i class="kstar" aria-label="favourite">★</i>' : ''}</span>
         <span class="kc-m">${[r.total_min ? mins(r.total_min) : '', r.servings ? `serves ${fmtQty(r.servings)}` : ''].filter(Boolean).join(' · ') || '&nbsp;'}</span></button>`).join('')}</div>`;
     }
-    return `${imp}
-      <div class="ksearch">${svg('search')}<input type="search" data-q value="${esc(S.q)}" placeholder="Search title, tag or ingredient" aria-label="Search recipes"></div>
+    return `<div class="ksearch">${svg('search')}<input type="search" data-q value="${esc(S.q)}" placeholder="Search title, tag or ingredient" aria-label="Search recipes"></div>
       <div class="kchips">${chips}</div>${list}`;
   }
 
@@ -417,30 +435,31 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       </div></article>`;
   }
 
-  /** Add recipe: one box for a link or text, a photo/screenshot, and (after a failed link) every reason plus the manual ways in. */
+  /** Add recipe: one box for a link or text, one photo or file, one submit; after a failure, why, and the ways on. */
   function addHtml() {
-    const A = S.add;
-    const busy = A.busy ? `<p class="knote" role="status">${esc(A.busy)}</p>` : '';
-    const fail = A.err ? `<div class="kerr kadd-fail" role="alert"><p><b>${esc(A.err)}</b></p>
-        ${A.retry ? '<div class="krow small"><button type="button" class="kbtn" data-add-retry>Try again</button></div>' : ''}
-        ${A.attempts.length > 1 || (A.attempts.length && A.attempts[0].error !== A.err) ? `<ol class="kattempts">${A.attempts.map((x) => `<li><b>${esc(x.label)}</b>: ${esc(x.error)}</li>`).join('')}</ol>` : ''}
-        ${A.manual ? `<p>You can still add it: ${A.link ? `<a href="${esc(A.link)}" target="_blank" rel="noopener noreferrer">open the page</a>, ` : ''}select all of its text and paste it in the box above, or take a screenshot of the recipe and add it as a photo.${A.link ? ' The link is kept as the source.' : ''}</p>` : ''}
+    if (S.crouton || S.croutonResult) return croutonHtml();
+    const A = S.add, off = A.busy ? ' disabled' : '', n = A.files.length;
+    const f = A.files[0];
+    const file = n ? `<div class="kfile">${A.thumb ? `<img src="${esc(A.thumb)}" alt="">` : svg('description')}
+          <div><b>${esc(n > 1 ? `${n} Crouton files` : f.name || 'Photo')}</b><small>${size(A.files.reduce((t, x) => t + x.size, 0))}${n === 1 && isCrouton(f) ? ' · Crouton export' : ''}</small></div>
+          <button type="button" class="kround" data-add-remove aria-label="Remove ${n > 1 ? 'the files' : 'the file'}"${off}>${svg('close')}</button></div>` : '';
+    const fail = A.err ? `<div class="kerr" role="alert"><p><b>${esc(A.err)}</b></p>
+        ${A.attempts.length > 1 || (A.attempts.length && !A.err.includes(A.attempts[0].error)) ? `<ol class="kattempts">${A.attempts.map((x) => `<li><b>${esc(x.label)}</b>: ${esc(x.error)}</li>`).join('')}</ol>` : ''}
+        ${A.manual ? `<p>${A.link ? `<a href="${esc(A.link)}" target="_blank" rel="noopener noreferrer">Open the page</a>, copy its text and paste it under the link, or add a screenshot of the recipe.` : 'Paste the text above, or add a screenshot of the recipe.'}</p>` : ''}
+        ${A.tried ? '<div class="krow"><button type="button" class="kbtn" data-add-self>Fill it in myself</button></div>' : ''}
       </div>` : '';
-    return `<div class="kcard kaddr">
+    return `<form data-add-in class="kcard kaddr">
         <h3>Add a recipe</h3>
-        ${A.lost ? '<p class="kerr" role="alert">The shared picture did not come through (casa\'s offline helper was not ready). Pick it again below.</p>' : ''}
-        <form data-add-in class="kadd-form">
-          <label class="kfield"><span>${A.link && A.manual ? 'Paste the page text here' : 'Paste a link or the recipe text'}</span>
-            <textarea name="input" rows="${A.link && A.manual ? 8 : 3}" placeholder="https://…  or the ingredients and steps" aria-label="Recipe link or text"></textarea></label>
-          <div class="krow end"><button type="submit" class="kbtn pri"${A.busy ? ' disabled' : ''}>${A.busy ? 'Reading…' : 'Read it'}</button></div>
-        </form>
-        <div class="krow small">
-          <label class="kbtn ghost">${svg('photo_library')}<span>Photo or screenshot</span><input type="file" accept="image/*" data-add-photo hidden></label>
-          <button type="button" class="kbtn ghost" data-go="kitchen/edit/new">${svg('add')}<span>Type it in</span></button>
+        ${A.lost ? '<p class="kerr" role="alert">The shared picture did not come through (casa\'s offline helper was not ready). Add it again with Photo or file.</p>' : ''}
+        <label class="kfield"><span>Link or recipe text</span>
+          <textarea name="input" rows="${A.text.length > 200 || A.manual ? 8 : 4}" placeholder="Paste a link, or the ingredients and steps"${A.busy ? ' readonly' : ''}>${esc(A.text)}</textarea></label>
+        ${file}
+        <div class="kadd-acts">
+          <label class="kbtn${A.busy ? ' off' : ''}">${svg('attach_file')}<span>${n ? 'Change file' : 'Photo or file'}</span><input type="file" accept="${ACCEPT}" multiple data-add-file class="kpick"${off}></label>
+          <button type="submit" class="kbtn pri"${off}>${A.busy ? 'Reading…' : 'Read recipe'}</button>
         </div>
-        <p class="khint">You can also paste a screenshot straight into this page, or share a link to Casa from your phone.</p>
-        ${busy}${fail}
-      </div>`;
+        ${A.busy ? `<p class="knote" role="status">${esc(A.busy)}</p>` : fail || '<p class="khint">Photos, PDFs, text files and Crouton exports work.</p>'}
+      </form>`;
   }
 
   /** The draft repeats a recipe: what is there, and the ways on. */
@@ -460,7 +479,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
   function editHtml() {
     const d = S.draft;
     if (!d) return '<p class="empty">loading…</p>';
-    const via = S.draftVia === 'json-ld' ? 'Imported from the page\'s recipe data.' : S.draftVia === 'claude' || S.draftVia === 'claude-browser' ? 'Read by Claude from the page.' : S.draftVia === 'claude-vision' ? 'Read by Claude from the photo.' : '';
+    const via = S.draftVia === 'json-ld' ? 'Imported from the page\'s recipe data.' : ''; // the other readers say so in their own warning
     const warn = [via, ...(S.draftWarn || [])].filter(Boolean);
     const v = (x) => esc(x ?? '');
     return `${dupHtml()}<form class="kedit" data-edit>
@@ -689,12 +708,8 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     }
     // Keep what is being typed in the add box across a repaint.
     const typed = el().querySelector('[data-add] textarea')?.value ?? '';
-    const addTyped = el().querySelector('[data-add-in] textarea')?.value ?? '';
-    const url = el().querySelector('[data-import-url] input')?.value ?? '';
     el().innerHTML = `<div class="kwrap">${head()}${body}</div>`;
     const ta = el().querySelector('[data-add] textarea'); if (ta && typed) ta.value = typed;
-    const at = el().querySelector('[data-add-in] textarea'); if (at && addTyped) at.value = addTyped;
-    const ui = el().querySelector('[data-import-url] input'); if (ui && url) ui.value = url;
     if (focus !== null) { const q = el().querySelector('[data-q]'); q?.focus(); try { q?.setSelectionRange(focus, focus); } catch { /* type=search */ } }
     void b;
   }
@@ -763,13 +778,14 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       // A share or a Shortcut: read what came, once (the query is dropped so a reload does not repeat it).
       if ([...params.keys()].length) {
         try { history.replaceState(history.state, '', '#kitchen/add'); } catch { /* not in a browser */ }
-        S.add = { busy: null, err: null, attempts: [], manual: false, link: null, lost: params.get('photo') === 'lost' };
+        resetAdd(); if (!S.importing) closeCrouton();
+        S.add.lost = params.get('photo') === 'lost';
         const { link, text } = sharedInput({ url: params.get('url') || '', text: params.get('text') || '', title: params.get('title') || '' });
+        S.add.text = link || text;
         paint();
-        if (params.get('image')) void nativePhoto(params.get('image'), link);
-        else if (params.get('photo') === '1') void sharedPhoto(link);
-        else if (link) void addLink(link);
-        else if (text) void addText(text, null);
+        if (params.get('image')) void nativePhoto(params.get('image'));
+        else if (params.get('photo') === '1') void sharedPhoto();
+        else if (S.add.text) void submitAdd();
       } else paint();
     }
     else { paint(); loadRecipes(); }
@@ -779,43 +795,100 @@ export function createKitchen({ host, api, go, confirm: ask }) {
 
   /** A draft arrived: to the editor, with what it may repeat. */
   function toEditor(d) {
-    S.draft = d.draft; S.draftVia = d.via; S.draftWarn = d.warnings || [];
+    S.draft = d.draft; S.draftVia = d.via; S.draftWarn = d.warnings || []; S.draftSelf = false;
     S.draftDup = d.duplicates?.length ? { duplicates: d.duplicates, suggested_title: d.suggested_title } : null; S.dupAsk = null;
-    S.add = { busy: null, err: null, attempts: [], manual: false, link: null, lost: false };
+    resetAdd();
     go('kitchen/edit/new');
   }
-  function addFailed(e, link, retry) {
-    S.add = { ...S.add, busy: null, err: e.message, attempts: e.data?.attempts || [], manual: !!e.data?.manual || (!!link && e.status !== 400), link: link || S.add.link, retry: e.status === 400 || e.status === 422 ? null : retry };
+  /** Nothing entered is lost: the text and file stay, and the same button tries again. */
+  function addFailed(e, link) {
+    const manual = !!e.data?.manual || (!!link && e.status !== 400);
+    // Room under the link for the page's text, which then keeps the link as its source.
+    if (manual && link && S.add.text.trim() === link) S.add.text = `${link}\n\n`;
+    S.add = { ...S.add, busy: null, err: e.message, attempts: e.data?.attempts || [], manual, link, tried: true };
     paint();
+  }
+  const addBusy = (busy) => { S.add = { ...S.add, busy, err: null, attempts: [], manual: false, link: null, tried: false }; paint(); };
+  const addSay = (err) => { S.add = { ...S.add, busy: null, err, attempts: [], manual: false, tried: false }; paint(); };
+  function dropFiles() {
+    if (S.add.thumb) URL.revokeObjectURL(S.add.thumb);
+    S.add.files = []; S.add.thumb = null;
+  }
+  let addRun = 0; // a read still going when the page is cleared must not land in the next one
+  function resetAdd() { addRun++; dropFiles(); S.add = freshAdd(); }
+  function closeCrouton() {
+    if (S.crouton) call(`/api/v1/kitchen/import/crouton/${S.crouton.session}`, { method: 'DELETE' }).catch(() => {});
+    S.crouton = null; S.croutonResult = null; S.rb = null; S.pick = {}; S.acceptSane = false; S.cmp = null; S.importErr = null;
+  }
+  /** Attach what was picked or pasted: one photo or file, or any number of Crouton files. True when it was taken. */
+  function attach(files) {
+    if (S.add.busy || !files.length) return false;
+    const crouton = files.every(isCrouton);
+    if (files.length > 1 && !crouton) { addSay('Add one photo or file at a time. Only Crouton exports can be several at once.'); return false; }
+    const big = files.find((f) => f.size > (crouton ? CROUTON_MAX : FILE_MAX));
+    if (big) { addSay(`${big.name || 'That file'} is too large (${size(big.size)}; the most is ${(crouton ? CROUTON_MAX : FILE_MAX) / 1024 / 1024} MB).`); return false; }
+    dropFiles();
+    S.add = { ...S.add, files, thumb: /^image\//.test(files[0].type) ? URL.createObjectURL(files[0]) : null, err: null, attempts: [], lost: false };
+    paint();
+    return true;
+  }
+  /** The one submit: a Crouton export to its preview; a file with whatever is in the box; else the link or text. */
+  async function submitAdd() {
+    const A = S.add;
+    if (A.busy) return;
+    const { link, text } = boxInput(A.text);
+    if (A.files.length && A.files.every(isCrouton)) { await readCrouton(A.files); return; }
+    if (A.files.length) {
+      const body = new FormData();
+      // With a file, everything typed goes along: a few words next to a link count too.
+      const words = link ? A.text.replace(link, '').trim() : text;
+      if (words) body.set('text', words);
+      if (link) body.set('url', link);
+      body.set('file', A.files[0], A.files[0].name || 'photo.jpg');
+      addBusy(/^image\//.test(A.files[0].type) ? 'Reading the photo…' : 'Reading the file…');
+      await addCall('/api/v1/kitchen/import/file', { method: 'POST', body }, ADD_DEADLINE_S.file, link);
+    } else if (text) {
+      addBusy('Reading the text…');
+      await addCall('/api/v1/kitchen/import/text', json('POST', { text, url: link || undefined }), ADD_DEADLINE_S.text, link);
+    } else if (link) {
+      addBusy('Reading the link… (a page that refuses readers takes a little longer)');
+      await addCall('/api/v1/kitchen/import/url', json('POST', { url: link }), ADD_DEADLINE_S.link, link);
+    } else addSay('Paste a link or the recipe text, or add a photo or file first.');
   }
   /**
    * One add request with a deadline (ADD_DEADLINE_S): past it the request is
-   * stopped and the reason shows with Try again, never an endless "Reading…".
+   * stopped and the reason shows, never an endless "Reading…".
    */
-  async function addCall(path, opts, secs, link, retry) {
-    const ctl = new AbortController();
+  async function addCall(path, opts, secs, link) {
+    const ctl = new AbortController(), run = addRun;
     const t = setTimeout(() => ctl.abort(), secs * 1000);
-    try { toEditor(await call(path, { ...opts, signal: ctl.signal })); } catch (e) {
-      addFailed(ctl.signal.aborted ? Object.assign(new Error(`Reading it took longer than ${secs} seconds, so casa stopped waiting. Try again, or paste the text or add a photo instead.`), { status: 504 }) : e, link, retry);
+    try {
+      const d = await call(path, { ...opts, signal: ctl.signal });
+      if (run === addRun) toEditor(d);
+    } catch (e) {
+      if (run === addRun) addFailed(ctl.signal.aborted ? new Error(`Reading it took longer than ${secs} seconds, so casa stopped waiting. Try again, or add it another way.`) : e, link);
     } finally { clearTimeout(t); }
   }
-  async function addLink(url) {
-    S.add = { ...S.add, busy: 'Reading the link… (a page that refuses readers takes a little longer)', err: null, attempts: [], link: url, retry: null }; paint();
-    await addCall('/api/v1/kitchen/import/url', json('POST', { url }), ADD_DEADLINE_S.link, url, () => addLink(url));
-  }
-  async function addText(text, url) {
-    S.add = { ...S.add, busy: 'Reading the text…', err: null, attempts: [], retry: null }; paint();
-    await addCall('/api/v1/kitchen/import/text', json('POST', { text, url: url || undefined }), ADD_DEADLINE_S.text, url, () => addText(text, url));
-  }
-  async function addPhoto(file, url) {
-    S.add = { ...S.add, busy: 'Reading the picture…', err: null, attempts: [], retry: null }; paint();
-    const q = url ? `?url=${encodeURIComponent(url)}` : '';
-    await addCall(`/api/v1/kitchen/import/photo${q}`, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file }, ADD_DEADLINE_S.photo, url, () => addPhoto(file, url));
+  /** Crouton files → one import preview (docs/kitchen.md "Crouton import"). The box is left for after. */
+  async function readCrouton(files) {
+    closeCrouton();
+    addBusy('Reading the Crouton export…');
+    let d = null;
+    try {
+      for (const file of files) {
+        const q = new URLSearchParams({ name: file.name });
+        if (d) q.set('session', d.session);
+        d = await call(`/api/v1/kitchen/import/crouton?${q}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      }
+    } catch (e) { addSay(e.message); return; }
+    dropFiles();
+    S.add.busy = null; S.crouton = d;
+    paint();
   }
   /** A photo shared through the CasaHub share extension: the app hands it over its `casa` bridge. */
-  async function nativePhoto(id, link) {
+  async function nativePhoto(id) {
     const bridge = globalThis.webkit?.messageHandlers?.casa;
-    if (!bridge) { S.add = { ...S.add, lost: true }; paint(); if (link) void addLink(link); return; }
+    if (!bridge) { await lostPhoto(); return; }
     S.add = { ...S.add, busy: 'Getting the shared photo…' }; paint();
     const got = await new Promise((resolve) => {
       const done = (v) => { clearTimeout(t); removeEventListener('casa:sharedimage', on); resolve(v); };
@@ -825,21 +898,26 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       try { bridge.postMessage({ type: 'sharedImage', id }); } catch (e) { done({ id, error: String(e?.message || e) }); }
     });
     if (!got.base64) {
-      S.add = { ...S.add, busy: null, err: `The shared photo could not be read: ${got.error || 'the app sent nothing'}. Pick it again below.`, attempts: [] };
-      paint();
+      addSay(`The shared photo could not be read: ${got.error || 'the app sent nothing'}. Add it again with Photo or file.`);
       return;
     }
     const bytes = Uint8Array.from(atob(got.base64), (c) => c.charCodeAt(0));
-    await addPhoto(new File([bytes], 'shared.jpg', { type: got.type || 'image/jpeg' }), link);
+    S.add.busy = null;
+    if (attach([new File([bytes], 'Shared photo.jpg', { type: got.type || 'image/jpeg' })])) await submitAdd();
   }
 
   /** A picture shared into casa: the service worker kept it in the share inbox (web/sw.js). */
-  async function sharedPhoto(link) {
+  /** The shared picture is gone: say so, and still read the link that came with it. */
+  async function lostPhoto() {
+    S.add.lost = true; paint();
+    if (S.add.text) await submitAdd();
+  }
+  async function sharedPhoto() {
     let res = null;
     try { const c = await caches.open('share-inbox'); res = await c.match('/share/kitchen/photo'); if (res) await c.delete('/share/kitchen/photo'); } catch { res = null; }
-    if (!res) { S.add = { ...S.add, lost: true }; paint(); if (link) void addLink(link); return; }
+    if (!res) { await lostPhoto(); return; }
     const blob = await res.blob();
-    await addPhoto(new File([blob], 'shared', { type: blob.type || 'image/jpeg' }), link);
+    if (attach([new File([blob], 'Shared photo.jpg', { type: blob.type || 'image/jpeg' })])) await submitAdd();
   }
 
   /* ----------------------------------------------------------- events */
@@ -852,16 +930,28 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       // Explicit targets, not history.back(): a link straight to a recipe must not leave casa.
       const [, a, b] = S.route.split('/');
       S.note = null;
-      go(a === 'receipts' ? RX.back(S.route.split('/')) : a === 'edit' && b !== 'new' ? `kitchen/r/${b}` : a === 'r' || a === 'edit' ? 'kitchen' : 'apps');
+      go(a === 'receipts' ? RX.back(S.route.split('/')) : a === 'edit' && b !== 'new' ? `kitchen/r/${b}` : 'kitchen');
       return;
     }
     const g = t.closest('[data-go]');
-    if (g) { S.note = null; if (g.dataset.go === 'kitchen/edit/new') { S.draft = { title: '', ingredients: [], steps: [], tags: [] }; S.draftVia = null; S.draftWarn = []; } go(g.dataset.go); return; }
+    if (g) { S.note = null; go(g.dataset.go); return; }
     if (t.closest('[data-reload]')) { route(S.route); return; }
-    if (t.closest('[data-add-retry]') && S.add.retry && !S.add.busy) { void S.add.retry(); return; }
+    if (t.closest('[data-add-remove]') && !S.add.busy) { dropFiles(); S.add = { ...S.add, err: null, attempts: [] }; paint(); return; }
+    if (t.closest('[data-add-self]') && !S.add.busy) {
+      // The editor with what was entered; the add page keeps it too until the recipe is saved.
+      const { link, text } = boxInput(S.add.text);
+      S.draft = { title: '', ingredients: [], steps: [], tags: [], source_url: link, source_type: link ? 'url' : 'manual', notes: text.slice(0, NOTES_MAX) };
+      S.draftVia = null; S.draftDup = null; S.dupAsk = null;
+      S.draftWarn = [...(text ? [`Your text is in Notes below: move the ingredients and steps into their boxes.${text.length > NOTES_MAX ? ` Notes hold ${NOTES_MAX} characters, so the end of it is left out.` : ''}`] : []),
+        ...(S.add.files.length ? ['Your file is still on the Add a recipe page until you save.'] : [])];
+      S.draftSelf = true;
+      go('kitchen/edit/new'); return;
+    }
     if (t.closest('[data-crouton-close]')) {
-      if (S.crouton) call(`/api/v1/kitchen/import/crouton/${S.crouton.session}`, { method: 'DELETE' }).catch(() => {});
-      S.crouton = null; S.croutonResult = null; S.rb = null; S.pick = {}; S.acceptSane = false; S.cmp = null; paint(); return;
+      const done = !!S.croutonResult && !S.add.text.trim();
+      closeCrouton();
+      if (done) go('kitchen'); else paint();
+      return;
     }
     if (t.closest('[data-crouton-rebuild]') && S.crouton) {
       try {
@@ -883,7 +973,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       try {
         S.croutonResult = await call(`/api/v1/kitchen/import/crouton/${S.crouton.session}/commit`, json('POST', { choices: S.pick, accept_sane: S.acceptSane }));
         S.rb = null; S.pick = {}; S.acceptSane = false; S.cmp = null;
-        S.crouton = null; S.recipes = null; route(S.route);
+        S.crouton = null; S.recipes = null;
       } catch (e) { S.importErr = e.message; }
       S.importing = false; paint();
       return;
@@ -965,7 +1055,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     if (df && S.draft) {
       try {
         const d = await call(`/api/v1/kitchen/recipes/${df.dataset.dupFill}/fill`, json('POST', { draft: { ...S.draft, ...draftBody() } }));
-        S.recipe = d.recipe; S.draft = null; S.draftDup = null; S.dupAsk = null; S.recipes = null;
+        S.recipe = d.recipe; S.draft = null; if (S.draftSelf) { S.draftSelf = false; resetAdd(); } S.draftDup = null; S.dupAsk = null; S.recipes = null;
         S.note = { text: `Filled in its ${d.filled.length ? d.filled.join(' and ') : 'missing details'}.${d.warnings?.length ? ` ${d.warnings.join(' ')}` : ''}`, bad: !!d.warnings?.length, carry: true };
         go(`kitchen/r/${d.recipe.id}`);
       } catch (e) { say(e.message, true); }
@@ -973,7 +1063,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     }
     const ds = t.closest('[data-dup-save]');
     if (ds && S.draft) { await saveDraft(ds.dataset.dupSave ? { title: ds.dataset.dupSave } : {}, 'allow'); return; }
-    if (t.closest('[data-cancel]')) { const id = S.draft?.id; S.draft = null; go(id ? `kitchen/r/${id}` : 'kitchen'); return; }
+    if (t.closest('[data-cancel]')) { const id = S.draft?.id, self = S.draftSelf; S.draft = null; S.draftSelf = false; go(id ? `kitchen/r/${id}` : self ? 'kitchen/add' : 'kitchen'); return; }
     const ck = t.closest('[data-check]');
     if (ck && S.shop) {
       const id = Number(ck.dataset.check);
@@ -1074,7 +1164,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     S.saving = true; paint();
     try {
       const d = await call(id ? `/api/v1/kitchen/recipes/${id}` : '/api/v1/kitchen/recipes', json(id ? 'PUT' : 'POST', body));
-      S.recipe = d.recipe; S.draft = null; S.draftDup = null; S.dupAsk = null; S.recipes = null; S.want = null;
+      S.recipe = d.recipe; S.draft = null; if (S.draftSelf) { S.draftSelf = false; resetAdd(); } S.draftDup = null; S.dupAsk = null; S.recipes = null; S.want = null;
       S.note = d.warnings?.length ? { text: d.warnings.join(' '), bad: true } : { text: 'Saved.', bad: false };
       S.saving = false;
       go(`kitchen/r/${d.recipe.id}`);
@@ -1090,23 +1180,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     const f = ev.target;
     ev.preventDefault();
     if (S.route.startsWith('kitchen/receipts') && await RX.onSubmit(ev)) return;
-    if (f.matches('[data-import-url]')) {
-      S.importing = true; S.importErr = null; paint();
-      try {
-        const d = await call('/api/v1/kitchen/import/url', json('POST', { url: f.url.value }));
-        S.draft = d.draft; S.draftVia = d.via; S.draftWarn = d.warnings || [];
-        go('kitchen/edit/new');
-      } catch (e) { S.importErr = e.message; }
-      S.importing = false; paint();
-      return;
-    }
-    if (f.matches('[data-add-in]')) {
-      const v = String(f.input.value || '').trim();
-      if (!v) return;
-      if (isLink(v)) await addLink(v);
-      else await addText(v, S.add.manual ? S.add.link : null);
-      return;
-    }
+    if (f.matches('[data-add-in]')) { S.add.text = f.input.value; await submitAdd(); return; }
     if (f.matches('[data-edit]')) { await saveDraft({}, 'ask'); return; }
     if (f.matches('[data-add]')) {
       const text = f.text.value.trim();
@@ -1156,39 +1230,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     if (S.route.startsWith('kitchen/receipts') && await RX.onChange(ev)) return;
     if (t.matches('[data-crouton-pick]')) { S.pick[t.dataset.croutonPick] = t.checked ? 'rebuilt' : 'original'; paint(); return; }
     if (t.matches('[data-crouton-sane]')) { S.acceptSane = t.checked; paint(); return; }
-    if (t.matches('[data-import-crouton]') && t.files?.length) {
-      const files = [...t.files];
-      t.value = '';
-      S.importing = true; S.importErr = null; S.croutonResult = null; S.crouton = null; S.rb = null; S.pick = {}; S.cmp = null; paint();
-      try {
-        let d = null;
-        for (const file of files) {
-          const q = new URLSearchParams({ name: file.name });
-          if (d) q.set('session', d.session);
-          d = await call(`/api/v1/kitchen/import/crouton?${q}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
-        }
-        S.crouton = d;
-      } catch (e) { S.importErr = e.message; }
-      S.importing = false; paint();
-      return;
-    }
-    if (t.matches('[data-add-photo]') && t.files?.[0]) {
-      const file = t.files[0];
-      t.value = '';
-      await addPhoto(file, S.add.manual ? S.add.link : null);
-      return;
-    }
-    if (t.matches('[data-import-photo]') && t.files?.[0]) {
-      const file = t.files[0];
-      S.importing = true; S.importErr = null; paint();
-      try {
-        const d = await call('/api/v1/kitchen/import/photo', { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
-        S.draft = d.draft; S.draftVia = d.via; S.draftWarn = d.warnings || [];
-        go('kitchen/edit/new');
-      } catch (e) { S.importErr = e.message; }
-      S.importing = false; paint();
-      return;
-    }
+    if (t.matches('[data-add-file]')) { const files = [...(t.files || [])]; t.value = ''; attach(files); return; }
     if (t.matches('[data-photo]') && t.files?.[0] && S.recipe) {
       const file = t.files[0];
       say('Uploading the photo…');
@@ -1202,6 +1244,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
   function onInput(ev) {
     const t = ev.target;
     if (S.route.startsWith('kitchen/receipts') && RX.onInput(ev)) return;
+    if (t.matches('[data-add-in] textarea')) { S.add.text = t.value; return; }
     if (t.matches('[data-q]')) {
       S.q = t.value;
       clearTimeout(qTimer);
@@ -1216,14 +1259,14 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     if (ev.key === 'Enter' && !ev.shiftKey && ev.target.matches('[data-add] textarea')) { ev.preventDefault(); ev.target.form.requestSubmit(); }
   }
 
-  /** A screenshot pasted on the Add page is read like a picked photo. */
+  /** A screenshot pasted on the Add page is attached like a picked photo. */
   function onPaste(ev) {
-    if (!S.route.startsWith('kitchen/add') || S.add.busy) return;
+    if (!S.route.startsWith('kitchen/add') || S.add.busy || S.crouton || S.croutonResult) return;
     const item = [...(ev.clipboardData?.items || [])].find((i) => i.kind === 'file' && i.type.startsWith('image/'));
     const file = item?.getAsFile();
     if (!file) return;
     ev.preventDefault();
-    void addPhoto(file, S.add.manual ? S.add.link : null);
+    attach([file]);
   }
 
   let wired = null;

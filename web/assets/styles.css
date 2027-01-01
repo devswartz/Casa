@@ -318,6 +318,15 @@ body[data-view="money"]{--ground:158 58%}
 .pdots .dot.bad{color:hsl(6 80% 76%);background:hsl(6 80% 50% / .16)}
 .pdots .dot.bad::before{background:hsl(6 80% 60%)}
 
+/* --- under the iPhone's clock (statusbar.js) ---------------------------
+   Only the tabs whose heading scrolls with the page; the others (Claude, Docs,
+   Movies, Books, Map…) have their own bar up there. */
+#sbar{display:none;position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);z-index:8;pointer-events:none;
+  background:rgba(8,10,15,.92);backdrop-filter:blur(18px) saturate(1.4);-webkit-backdrop-filter:blur(18px) saturate(1.4);
+  opacity:0;transition:opacity .15s}
+#sbar.on{opacity:1}
+body:is([data-view=kitchen],[data-view=cameras],[data-view=lab],[data-view=money],[data-view=apps],[data-view=tv],[data-view=alerts],[data-view=smart],[data-view=fun]):not(.md-on) #sbar{display:block}
+
 /* --- a detail page ----------------------------------------------------- */
 .dhd{margin:0 2px 14px}
 .dhd .back{display:inline-flex;align-items:center;gap:2px;margin:0 0 10px -6px;padding:4px 8px 4px 2px;
