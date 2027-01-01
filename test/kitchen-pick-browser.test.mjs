@@ -1,7 +1,7 @@
 /*
  * "Add to shopping list" on a recipe, in a real browser (headless Chromium, phone and desktop) against a
  * mocked API: the button only opens the picker (nothing posted, nothing ticked), Cancel / Escape / outside
- * close it, Add selected (N) posts just the ticked lines, an error stays in the sheet with the ticks kept.
+ * close it, what is on the list already says so without being ticked (or the sheet says it could not be read), Add selected (N) posts just the ticked lines, an error stays in the sheet with the ticks kept.
  * Needs a browser: see browser.mjs.
  */
 import { test } from 'node:test';
@@ -17,13 +17,17 @@ async function boot() {
   const ing = (raw, qty, unit, name, grp = null, note = null) => ({ raw, qty, qty_max: null, unit, name, note, grp, shown: { unit, name, note } });
   const recipe = { id: 7, title: 'Cake', servings: 4, tags: [], fav: false, created_by: 'devon', updated_by: 'devon', photo: null, steps: [{ text: 'Bake.', grp: null }],
     ingredients: [ing('2 cups flour', 2, 'cup', 'flour'), ing('2 eggs', 2, null, 'eggs', null, 'beaten'), ...Array.from({ length: 22 }, (_, i) => ing(`1 tsp <b>spice</b> ${i}`, 1, 'tsp', `<b>spice</b> ${i}`, 'Topping'))] };
-  const st = { posts: [], fail: null };
+  const st = { posts: [], fail: null, listFail: null };
   const srv = createServer((q, s) => {
     const [u] = q.url.split('?');
     const j = (o, c = 200) => { s.writeHead(c, { 'content-type': 'application/json' }); s.end(JSON.stringify(o)); };
     if (u === '/api/v1/me') return j({ user: 'devon', name: 'Devon', role: 'admin', surfaces: [], kitchen: true });
     if (u === '/api/v1/rooms') return j({ rooms: [] });
     if (u === '/api/v1/kitchen/recipes/7') return j({ recipe });
+    if (u === '/api/v1/kitchen/recipes/7/on-list') return st.listFail ? j({ error: st.listFail }, 500) : j({ on_list: [
+      { index: 0, raw: '2 cups flour', rows: [{ qty: 2, unit: 'lb', store: 'Costco' }, { qty: null, unit: null, store: '<i>Aldi</i>' }] },
+      { index: 1, raw: '2 eggs', rows: [{ qty: null, unit: null, store: null }] },
+      { index: 2, raw: 'an older text of this line', rows: [{ qty: 1, unit: 'tsp', store: null }] }] });
     if (u === '/api/v1/kitchen/shopping/from-recipe') {
       const c = []; q.on('data', (d) => c.push(d)); q.on('end', () => {
         const b = JSON.parse(Buffer.concat(c).toString()); st.posts.push(b);
@@ -61,6 +65,11 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
       assert.equal(await ticked.count(), 0, 'nothing preselected');
       assert.equal(await add.textContent(), 'Add selected (0)'); assert.ok(await add.isDisabled());
       assert.match(await sheet.textContent(), /2 ½ cups flour/); assert.match(await sheet.textContent(), /<b>spice<\/b> 0/, 'escaped');
+      // On the list already: said, not ticked; a line that reads differently by now is not marked.
+      await page.locator('.kon:visible').first().waitFor();
+      assert.deepEqual(await page.locator('.kon:visible').allTextContents(), ['On your list: 2 lb, Costco + <i>Aldi</i>', 'On your list']);
+      assert.equal(await ticked.count(), 0, 'a mark ticks nothing');
+      assert.ok(await page.locator('.kpick-note').isHidden());
       if (process.env.CASA_SHOT) await page.screenshot({ path: `${process.env.CASA_SHOT}-${label}.png` });
 
       // The long list scrolls inside; the buttons stay on screen and are big enough for a thumb.
@@ -79,8 +88,13 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
       await page.evaluate(() => { location.hash = '#kitchen/r/7'; });
       assert.equal(st.posts.length, 0, 'nothing is added until confirmed');
 
-      // Select all / none.
+      // The list cannot be read: no marks, and it says so; picking still works.
+      st.listFail = 'The list is locked.';
       await open();
+      await page.locator('.kpick-note:has-text("Could not check your shopping list, so nothing is marked as on it: The list is locked.")').waitFor();
+      assert.equal(await page.locator('.kon:visible').count(), 0);
+
+      // Select all / none.
       await tap('[data-pick-all]'); assert.equal(await add.textContent(), 'Add selected (24)');
       await tap('[data-pick-all]'); assert.equal(await ticked.count(), 0);
 

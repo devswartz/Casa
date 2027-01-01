@@ -267,6 +267,17 @@ export function shownLine(line: Ingredient): ShownLine {
   return { unit: null, name: null, note: i.qty === null ? i.raw : parseLead(i.raw) };
 }
 
+/** A recipe line as it goes on the shopping list. A pan's size is not an amount ("9-inch pie plate"), unless someone filled the fields in differently. */
+function toBuy<T extends Ingredient>(line: T): T {
+  const i = readable(line), was = parseIngredientLine(i.raw), l = parseListLine(i.raw);
+  return l.name !== was.name && was.name === i.name && was.qty === i.qty && was.unit === i.unit ? { ...i, name: l.name, qty: l.qty, qty_max: l.qty_max, unit: l.unit } : i;
+}
+
+/** What a line is the same thing as: two lines are one thing when they share a key. The catalogue's `keysOf` adds its item (aliases). */
+export type ItemKeys = (name: string, unit: string | null, itemId?: number | null) => string[];
+/** No key for a line without a name ("(", "1/2"): two of those are not the same thing. */
+export const plainKeys: ItemKeys = (name, unit) => [nameKey(plainLine({ name, unit }).name)].filter(Boolean);
+
 /* ---------------------------------------------------------------- scaling */
 
 export function scaleIngredients<T extends { qty: number | null; qty_max: number | null }>(list: T[], factor: number): T[] {
@@ -731,7 +742,8 @@ export class Kitchen {
 
   /* recipes */
 
-  listRecipes(user: string, opts: { q?: string; tag?: string; fav?: boolean } = {}) {
+  /** `q` finds its words in the title, tags and ingredient names, or the recipes that use that item under another wording (`keysOf`). */
+  listRecipes(user: string, opts: { q?: string; tag?: string; fav?: boolean } = {}, keysOf: ItemKeys = plainKeys) {
     const rows = this.db.prepare(`
       SELECT r.id, r.title, r.tags, r.photo, r.servings, r.total_min, r.prep_min, r.cook_min, r.source_type,
              r.created_by, r.updated_at, (f.user IS NOT NULL) AS fav,
@@ -740,16 +752,42 @@ export class Kitchen {
       ORDER BY lower(r.title)`).all(user) as any[];
     const words = String(opts.q ?? '').toLowerCase().split(/\s+/).filter(Boolean);
     const tag = String(opts.tag ?? '').toLowerCase().trim();
+    const using = words.length ? this.recipesUsing(String(opts.q), keysOf) : null;
     return rows
       .map((r) => ({ ...r, tags: JSON.parse(r.tags) as string[], fav: !!r.fav }))
       .filter((r) => !opts.fav || r.fav)
       .filter((r) => !tag || r.tags.includes(tag))
       .filter((r) => {
-        if (!words.length) return true;
+        if (!using || using.has(r.id)) return true;
         const hay = `${r.title} ${r.tags.join(' ')} ${r.ing ?? ''}`.toLowerCase();
         return words.every((w) => hay.includes(w));
       })
       .map(({ ing: _ing, ...r }) => r);
+  }
+
+  private recipesUsing(text: string, keysOf: ItemKeys): Set<number> {
+    const want = new Set(keysOf(text, null));
+    const seen = new Map<string, boolean>();
+    const out = new Set<number>();
+    for (const row of this.db.prepare('SELECT recipe_id, raw, qty, qty_max, unit, name, note FROM kitchen_ingredients').all() as Array<Ingredient & { recipe_id: number }>) {
+      const i = toBuy(row), k = `${i.unit}|${i.name}`;
+      if (!seen.has(k)) seen.set(k, keysOf(i.name, i.unit).some((x) => want.has(x)));
+      if (seen.get(k)) out.add(row.recipe_id);
+    }
+    return out;
+  }
+
+  /** A recipe's ingredients that are on the shopping list, not ticked off, each with its rows there. Null: no such recipe. */
+  onList(id: number, user: string, keysOf: ItemKeys = plainKeys) {
+    const r = this.getRecipe(id, user);
+    if (!r) return null;
+    const open = this.shopping().filter((x) => !x.checked)
+      .map((x) => { const row = x as ShoppingItem & { item_id?: number | null; store_id?: number | null }; return { row, keys: keysOf(row.name, row.unit, row.item_id) }; });
+    return (r.ingredients as Ingredient[]).flatMap((line, index) => {
+      const i = toBuy(line), keys = keysOf(i.name, i.unit);
+      const rows = open.filter((o) => o.keys.some((k) => keys.includes(k))).map(({ row }) => ({ qty: row.qty, unit: row.unit, store_id: row.store_id ?? null }));
+      return rows.length ? [{ index, raw: line.raw, rows }] : [];
+    });
   }
 
   markCrouton(key: string, recipeId: number): void {
@@ -973,12 +1011,7 @@ export class Kitchen {
       const want = new Set(pick.map((p) => p.index));
       chosen = chosen.filter((_, n) => want.has(n));
     }
-    chosen = chosen.map(readable);
-    // A pan's size is not an amount ("9-inch pie plate"), unless someone filled the fields in differently.
-    chosen = chosen.map((i) => {
-      const was = parseIngredientLine(i.raw); const l = parseListLine(i.raw);
-      return l.name !== was.name && was.name === i.name && was.qty === i.qty && was.unit === i.unit ? { ...i, name: l.name, qty: l.qty, qty_max: l.qty_max, unit: l.unit } : i;
-    });
+    chosen = chosen.map(toBuy);
     const factor = servings && r.servings ? servings / r.servings : 1;
     const lines = scaleIngredients<Ingredient>(chosen, factor).map((i) => ({ name: i.name, qty: i.qty_max ?? i.qty, unit: i.unit, note: null }));
     return this.addToShopping(lines, user, { recipe_id: r.id, title: r.title });

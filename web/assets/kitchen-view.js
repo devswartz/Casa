@@ -34,12 +34,12 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=148';
-import { svg } from './icons.js?v=148';
-import { createReceipts } from './receipts-view.js?v=148';
-import { openLightbox } from './kitchen-lightbox.js?v=148';
-import { openPicker, lineHtml } from './kitchen-pick.js?v=148';
-import { createShare } from './kitchen-share.js?v=148';
+import { esc } from './parts.js?v=149';
+import { svg } from './icons.js?v=149';
+import { createReceipts } from './receipts-view.js?v=149';
+import { openLightbox } from './kitchen-lightbox.js?v=149';
+import { openPicker, lineHtml } from './kitchen-pick.js?v=149';
+import { createShare } from './kitchen-share.js?v=149';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -1023,6 +1023,9 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       S.note = null; paint();
       picker = openPicker({
         rows: (r.ingredients || []).map((i, index) => ({ index, raw: i.raw, grp: i.grp || null, line: shownHtml(i, f) })),
+        marks: call(`/api/v1/kitchen/recipes/${r.id}/on-list`).then((d) => Object.fromEntries(d.on_list
+          .filter((o) => r.ingredients[o.index]?.raw === o.raw)
+          .map((o) => [o.index, ['On your list', o.rows.map((x) => [amount(x.qty, null, x.unit), x.store].filter(Boolean).join(', ')).filter(Boolean).join(' + ')].filter(Boolean).join(': ')]))),
         onAdd: async (rows) => {
           try {
             const d = await call('/api/v1/kitchen/shopping/from-recipe', json('POST', { recipe_id: r.id, servings: want, ingredients: rows.map(({ index, raw }) => ({ index, raw })) }));

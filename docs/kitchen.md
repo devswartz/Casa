@@ -414,7 +414,20 @@ servings shown, each with a checkbox. Most are usually at home already, so
 the list as always; Cancel, Escape or a tap outside closes it. If adding fails
 the sheet stays open with the reason and the selection kept.
 
+An ingredient that is on the list already, not ticked off, says so in small quiet
+text ("On your list: 2 lb, Costco"). It can still be ticked. If the list cannot be
+read, nothing is marked and the sheet says so.
+
 The Plan's "Add this week's ingredients to the list" still adds everything.
+
+## The same item in search and in the picker
+
+Recipe search and the "On your list" mark ask one question: is this the same item?
+Two lines are when they share a key (`keysOf`): the key of their plain name (the
+rules of "One plain name"), or the same catalogue item, so an alias counts.
+"chicken breast" finds "boneless skinless chicken breasts" but not chicken broth;
+"green onions" finds "scallions" only if the catalogue has that alias. Search
+still finds everything the words themselves are in. Claude is never asked here.
 
 ## Sharing a recipe (a PDF to text or print)
 
@@ -624,7 +637,8 @@ routes); the Kitchen tab shows only when it is true.
 
 | Method | Path | Does |
 |---|---|---|
-| GET | `/recipes?q=&tag=&fav=1` | list (id, title, tags, photo, servings, times, favourite); `q` searches title, tags and ingredient names |
+| GET | `/recipes?q=&tag=&fav=1` | list (id, title, tags, photo, servings, times, favourite); `q` searches title, tags and ingredient names, and also finds the recipes that use that item under another wording (see "The same item in search and in the picker") |
+| GET | `/recipes/:id/on-list` | which of its ingredients are on the shopping list, not ticked off: `{on_list: [{index, raw, rows: [{qty, unit, store}]}]}` |
 | GET | `/recipes/:id` | full recipe with ingredients (`shown`: see "A recipe line on the page") and steps |
 | POST | `/recipes` | create (body = recipe; ingredients may be raw lines or structured); `on_duplicate: "ask"` → 409 `{duplicates, suggested_title}` instead of repeating one |
 | GET | `/recipes/:id/pdf` | the recipe as a PDF file; `?servings=N` scales it; `X-Casa-Left-Out` names what is missing |

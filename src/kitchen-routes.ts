@@ -72,13 +72,22 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
 
   app.get('/api/v1/kitchen/recipes', guard(async (req, _reply, p) => {
     const q = req.query ?? {};
-    return { recipes: kitchen.listRecipes(p.user, { q: q.q, tag: q.tag, fav: q.fav === '1' || q.fav === 'true' }), tags: kitchen.tags() };
+    return { recipes: kitchen.listRecipes(p.user, { q: q.q, tag: q.tag, fav: q.fav === '1' || q.fav === 'true' }, deps.catalog?.keysOf), tags: kitchen.tags() };
   }));
 
   app.get('/api/v1/kitchen/recipes/:id', guard(async (req, reply, p) => {
     const id = idOf(req.params.id);
     const r = id && kitchen.getRecipe(id, p.user);
     return r ? { recipe: r } : notFound(reply);
+  }));
+
+  /** Which of its ingredients are already on the shopping list (the picker's "On your list"). */
+  app.get('/api/v1/kitchen/recipes/:id/on-list', guard(async (req, reply, p) => {
+    const id = idOf(req.params.id);
+    const on = id ? kitchen.onList(id, p.user, deps.catalog?.keysOf) : null;
+    if (!on) return notFound(reply);
+    const store = new Map((deps.catalog?.stores() ?? []).map((s) => [s.id, s.name]));
+    return { on_list: on.map((o) => ({ ...o, rows: o.rows.map(({ store_id, ...r }) => ({ ...r, store: (store_id && store.get(store_id)) || null })) })) };
   }));
 
   /** The recipe as a PDF file to send (the page's Share), at `servings` if given. What it had to leave out is in X-Casa-Left-Out. */

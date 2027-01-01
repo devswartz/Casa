@@ -348,6 +348,9 @@
 .kpick .kamt{color:var(--k-acc)}
 .kpick b{font-weight:680}
 .kpick small{color:var(--mute)}
+.kpick .kon{display:block;font-size:13px}
+.kpick .kon[hidden]{display:none}
+.kpick .kpick-note{margin:0 18px 6px;color:var(--warn);font-size:14px;line-height:1.4;flex:none}
 .kpick .kpick-err{margin:8px 18px 0;padding:11px 14px;border-radius:16px;background:rgba(255,120,100,.14);color:var(--warn);font-size:14px;line-height:1.4;flex:none}
 .kpick footer{display:flex;gap:10px;flex:none;padding:12px 18px calc(12px + env(safe-area-inset-bottom));border-top:.75px solid rgba(255,255,255,.1)}
 .kpick footer button{text-align:center;min-height:48px;border-radius:999px;font-weight:650;font-size:15px;padding:0 18px;background:rgba(255,255,255,.11)}

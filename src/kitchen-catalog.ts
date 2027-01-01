@@ -20,7 +20,7 @@
  */
 import { LlmSpend, type Tokens } from './llm-spend.js';
 import type Database from 'better-sqlite3';
-import { CATEGORIES, KitchenError, categoryFor, joinNotes, mergeQty, nameKey, parseListLine, plainLine, plainName, type ShoppingItem } from './kitchen.js';
+import { CATEGORIES, KitchenError, categoryFor, joinNotes, mergeQty, nameKey, parseListLine, plainKeys, plainLine, plainName, type ItemKeys, type ShoppingItem } from './kitchen.js';
 import type { LineMatcher, PriceSink } from './receipts.js';
 import { sizedGoods } from './kitchen-names.js';
 import { formatCents, formatUnitPrice, packFrom, parsePackSize, toBase, unitPriceMicro, convertUnitPrice, type PackDim } from './kitchen-pack.js';
@@ -457,6 +457,13 @@ export class KitchenCatalog {
     }
     return { state: 'unmatched', candidates, attrs };
   }
+
+  /** `plainKeys` plus the catalogue item (a list row's own, else what resolve() is sure of), so an alias is the same thing. */
+  keysOf: ItemKeys = (name, unit, itemId) => {
+    const r = itemId ? null : this.resolve(name, unit);
+    const item = itemId || (r?.state === 'exact' ? r.item_id : null);
+    return [...plainKeys(name, unit), ...(item ? [`item:${item}`] : [])];
+  };
 
   /* ------------------------------------------- receipts (docs/receipts.md) */
 
