@@ -34,12 +34,12 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=145';
-import { svg } from './icons.js?v=145';
-import { createReceipts } from './receipts-view.js?v=145';
-import { openLightbox } from './kitchen-lightbox.js?v=145';
-import { openPicker } from './kitchen-pick.js?v=145';
-import { createShare } from './kitchen-share.js?v=145';
+import { esc } from './parts.js?v=146';
+import { svg } from './icons.js?v=146';
+import { createReceipts } from './receipts-view.js?v=146';
+import { openLightbox } from './kitchen-lightbox.js?v=146';
+import { openPicker } from './kitchen-pick.js?v=146';
+import { createShare } from './kitchen-share.js?v=146';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -168,12 +168,12 @@ export function isSpellingVariant(a, b) {
   return editDistance(x, y) <= (short >= 7 ? 2 : 1);
 }
 
-/** A list row as shown: brackets, note and catalogue name that only respell the name are left out. */
+/** A list row as shown, with a capital first letter: brackets, note and catalogue name that only respell the name are left out. */
 export function shownItem(i) {
   const raw = String(i.name || '');
   const name = raw.replace(/\s*\(([^()]*)\)/g, (all, inside, at) => (isSpellingVariant(raw.slice(0, at).replace(/\([^()]*\)/g, ''), inside) ? '' : all)).trim();
   const extra = (s) => (s && !isSpellingVariant(name, s) ? s : null);
-  return { name, note: extra(i.note), itemName: extra(i.item_name) };
+  return { name: name.charAt(0).toUpperCase() + name.slice(1), note: extra(i.note), itemName: extra(i.item_name) };
 }
 
 /** Open rows of one item (same catalogue item, or same name) on several store lists: one group each, in order. */
@@ -602,7 +602,9 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     } else if (!needsMatch(i)) offers = '<p class="empty sm">Kept as typed: no catalogue item, so no prices.</p>';
     const hist = S.hist?.id === i.id ? (S.hist.err ? `<p class="kerr" role="alert">${esc(S.hist.err)}</p>`
       : `<ul class="khist">${S.hist.list.map((e) => `<li><small>${esc(ago(e.at))}</small> ${esc(e.actor)} ${esc(EVENT[e.kind] || e.kind)}${e.origin && e.kind === 'added' ? ` <small>(${esc(e.origin)})</small>` : ''}</li>`).join('') || '<li class="empty">nothing yet</li>'}</ul>`) : '';
-    return `<div class="kitem-more">${pick}${offers}
+    const typed = i.item_id ? i.match_info?.typed : null;
+    const as = typed ? `<p class="sm"><small>Added as “${esc(typed)}”.</small> <button type="button" class="klink" data-match="${i.id}" data-free>Not the same? Keep as typed</button></p>` : '';
+    return `<div class="kitem-more">${as}${pick}${offers}
       <div class="krow end"><button type="button" class="klink" data-hist="${i.id}">${S.hist?.id === i.id ? 'Hide history' : 'History'}</button></div>${hist}</div>`;
   }
 

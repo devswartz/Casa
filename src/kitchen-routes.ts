@@ -618,6 +618,9 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
         if (b[k] !== undefined && (it as any)[k] !== (before as any)[k]) cat.event(id!, p.user, 'ui', k === 'qty' || k === 'unit' ? 'qty' : 'edited', { field: k, from: (before as any)[k], to: (it as any)[k] });
       }
       if (b.name !== undefined && it.name !== before.name) cat.rematch(id!, p.user);
+    }
+    // Renamed to something already on that list, the row went into the one there.
+    if (cat && kitchen.getItem(id!)) {
       if (b.store_id !== undefined) cat.setStore(id!, b.store_id, p.user);
       if (b.product_id !== undefined) cat.setProduct(id!, b.product_id, p.user);
       if (b.checked === false && before.checked) cat.assign(id!);

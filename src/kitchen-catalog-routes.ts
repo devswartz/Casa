@@ -62,8 +62,9 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
 
   app.patch(`${K}/items/:id`, guard(async (req, _reply, p) => {
     const id = need(req.params.id, 'item');
-    const it = cat.patchItem(id, req.body ?? {});
+    const it = cat.patchItem(id, req.body ?? {}, p.user);
     if (req.body?.density_g_per_ml !== undefined || req.body?.dimension !== undefined) cat.reassignItem(id);
+    if (req.body?.name !== undefined) d.changed();
     log(p, `PATCH ${K}/items/:id`, `${id} ${it.name}`, req.body ?? {});
     return itemDetail(id);
   }));
@@ -78,8 +79,9 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
   app.post(`${K}/items/:id/merge`, guard(async (req, _reply, p) => {
     const id = need(req.params.id, 'item');
     const into = need(req.body?.into, 'item');
-    const it = cat.mergeItems(id, into);
+    const it = cat.mergeItems(id, into, p.user);
     cat.reassignItem(into);
+    d.changed();
     log(p, `POST ${K}/items/:id/merge`, `${id} → ${into}`);
     return itemDetail(it.id);
   }));

@@ -12,6 +12,9 @@
 import Database from 'better-sqlite3';
 import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { joinNotes, nameKey, plainLine, plainName, sizeFirst } from './kitchen-names.js';
+
+export { joinNotes, nameKey, plainLine, plainName };
 
 export class KitchenError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -185,29 +188,13 @@ export function parseIngredientLine(line: string): Ingredient {
   const parts = s.split(',').map((x) => x.trim());
   let name = parts.shift() ?? '';
   while (parts.length && isDescriptorsOnly(name) && parts[0]) name = `${name} ${parts.shift()}`;
-  const rest = parts.filter(Boolean).join(', ');
-  if (rest) notes.push(rest);
+  notes.push(...parts.filter(Boolean));
   name = name.replace(/\s+/g, ' ').trim();
   const taste = /\s+(to taste|as needed|for serving|optional)$/i.exec(name);
   if (taste && taste.index > 0) { notes.unshift(taste[1]!.toLowerCase()); name = name.slice(0, taste.index).trim(); }
   if (!name) { name = raw; qty = null; qtyMax = null; unit = null; notes.length = 0; }
-  return { raw, qty, qty_max: qtyMax, unit, name, note: notes.filter(Boolean).join(', ') || null };
-}
-
-/** Name key for merging: lower case, no punctuation, simple singular. "Tomatoes" = "tomato". */
-export function nameKey(name: string): string {
-  const words = String(name ?? '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim().split(' ');
-  const sing = (w: string) => {
-    if (w.length <= 3) return w;
-    if (/ies$/.test(w)) return w.slice(0, -3) + 'y';
-    if (/(oes|ches|shes|sses|xes)$/.test(w)) return w.slice(0, -2);
-    if (/[^s]s$/.test(w)) return w.slice(0, -1);
-    return w;
-  };
-  // Size and freshness words do not make a different thing to buy.
-  const filler = new Set(['large', 'small', 'medium', 'extra', 'fresh', 'ripe', 'big']);
-  const kept = words.filter((w, i) => !(filler.has(w) && i < words.length - 1));
-  return kept.map(sing).join(' ');
+  const sized = sizeFirst(name, notes.filter(Boolean));
+  return { raw, qty, qty_max: qtyMax, unit, name: sized.name, note: sized.notes.join(', ') || null };
 }
 
 /* ---------------------------------------------------------------- scaling */
@@ -254,9 +241,12 @@ export function mergeQty(have: ListLine, add: ListLine): { qty: number | null; u
   return { qty: round3(have.qty + c), unit: have.unit };
 }
 
+/** What a line counts of what: "3 garlic cloves" and "2 cloves garlic, minced" are both cloves of garlic. */
+const amount = (l: ListLine) => { const p = plainLine(l); return { key: nameKey(p.name), qty: p.qty, unit: p.unit }; };
+
 /**
  * Plan of how additions land on a list: each addition either updates an open
- * item (same name key, compatible unit) or becomes a new one. Additions in
+ * item (same plain name, compatible unit) or becomes a new one. Additions in
  * the same batch merge with each other too. Checked items never take merges.
  */
 export function mergeIntoList(existing: ListLine[], additions: ListLine[]): {
@@ -266,16 +256,16 @@ export function mergeIntoList(existing: ListLine[], additions: ListLine[]): {
 } {
   const pool: Array<ListLine & { key: string; ref: number | { insert: number } }> = existing
     .filter((e) => !e.checked && typeof e.id === 'number')
-    .map((e) => ({ ...e, key: nameKey(e.name), ref: e.id! }));
+    .map((e) => ({ ...e, ...amount(e), ref: e.id! }));
   const updates = new Map<number, { qty: number | null; unit: string | null }>();
   const inserts: ListLine[] = [];
   const merged: Array<{ line: ListLine; into: number | 'new' }> = [];
   for (const a of additions) {
-    const key = nameKey(a.name);
+    const add = amount(a);
     let done = false;
     for (const p of pool) {
-      if (p.key !== key) continue;
-      const r = mergeQty(p, a);
+      if (p.key !== add.key) continue;
+      const r = mergeQty(p, { ...a, qty: add.qty, unit: add.unit });
       if (!r) continue;
       p.qty = r.qty; p.unit = r.unit;
       if (typeof p.ref === 'number') { updates.set(p.ref, r); merged.push({ line: a, into: p.ref }); }
@@ -285,7 +275,7 @@ export function mergeIntoList(existing: ListLine[], additions: ListLine[]): {
     if (!done) {
       const line = { ...a };
       inserts.push(line);
-      pool.push({ ...line, key, ref: { insert: inserts.length - 1 } });
+      pool.push({ ...line, ...add, ref: { insert: inserts.length - 1 } });
     }
   }
   return { updates, inserts, merged };
@@ -814,8 +804,9 @@ export class Kitchen {
   }
 
   /**
-   * Add lines to the list, merging into open items with the same name and a
-   * compatible unit (see mergeIntoList). Returns how many were merged vs new.
+   * Add lines to the list, merging into open items with the same plain name
+   * and a compatible unit (see mergeIntoList); a merged line's note, and what
+   * its plain name leaves out ("organic"), is added to the row's note. Returns how many were merged vs new.
    * With `to.store_id` (a store's list chosen while adding; needs the
    * catalogue's columns) the lines merge only into that list and land on it.
    * `folds` = each line added into a row that was already in the history, for
@@ -827,7 +818,7 @@ export class Kitchen {
       const existing = to ? all.filter((e: any) => e.store_id === to.store_id) : all;
       const plan = mergeIntoList(existing, lines);
       const now = new Date().toISOString();
-      const up = this.db.prepare('UPDATE kitchen_shopping SET qty = ?, unit = ?, sources = ? WHERE id = ?');
+      const up = this.db.prepare('UPDATE kitchen_shopping SET qty = ?, unit = ?, sources = ?, note = ? WHERE id = ?');
       const folds: Array<{ id: number; name: string; qty: number | null; unit: string | null; sources: Array<{ recipe_id: number; title: string }> }> = [];
       for (const m of plan.merged) {
         if (m.into === 'new' || !(all.find((e) => e.id === m.into) as any).origin) continue;
@@ -836,15 +827,17 @@ export class Kitchen {
       for (const [id, r] of plan.updates) {
         const it = all.find((e) => e.id === id)!;
         const sources = source && !it.sources.some((s) => s.recipe_id === source.recipe_id) ? [...it.sources, source] : it.sources;
-        up.run(r.qty, r.unit, JSON.stringify(sources), id);
+        const into = plan.merged.filter((m) => m.into === id).map((m) => m.line as (typeof lines)[number]);
+        up.run(r.qty, r.unit, JSON.stringify(sources), joinNotes(it.note, ...into.flatMap((l) => [l.note, ...plainLine(l).attrs])), id);
       }
       const ins = to
         ? this.db.prepare(`INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources, store_id, store_locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${Number(to.store_id)}, 1)`)
         : this.db.prepare('INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
       for (const l of plan.inserts) {
-        const full = lines.find((x) => nameKey(x.name) === nameKey(l.name));
-        const cat = full?.category && (CATEGORIES as readonly string[]).includes(full.category) ? full.category : categoryFor(l.name);
-        ins.run(l.name, l.qty, l.unit, full?.note ?? null, cat, user, now, JSON.stringify(source ? [source] : []));
+        const same = lines.filter((x) => amount(x).key === amount(l).key);
+        const cat = same[0]?.category && (CATEGORIES as readonly string[]).includes(same[0].category) ? same[0].category : categoryFor(l.name);
+        const note = joinNotes(...same.flatMap((x) => [x.note, ...(x.name === l.name ? [] : plainLine(x).attrs)]));
+        ins.run(l.name, l.qty, l.unit, note, cat, user, now, JSON.stringify(source ? [source] : []));
       }
       return { added: plan.inserts.length, merged: plan.updates.size, folds };
     })();
@@ -909,6 +902,8 @@ export class Kitchen {
       const want = new Set(pick.map((p) => p.index));
       chosen = chosen.filter((_, n) => want.has(n));
     }
+    // A line stored before the parser could read it ("boneless", from "1 lb boneless, skinless chicken breasts") is read again.
+    chosen = chosen.map((i) => (isDescriptorsOnly(i.name) ? { ...i, name: parseIngredientLine(i.raw).name } : i));
     const factor = servings && r.servings ? servings / r.servings : 1;
     const lines = scaleIngredients<Ingredient>(chosen, factor).map((i) => ({ name: i.name, qty: i.qty_max ?? i.qty, unit: i.unit, note: null }));
     return this.addToShopping(lines, user, { recipe_id: r.id, title: r.title });

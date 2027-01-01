@@ -562,16 +562,16 @@ test('web: quantities, units, editor lines, week start', () => {
 test('web: wiring (tab, view, stylesheet, cache version)', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/kitchen-view\.js\?v=145'\)/);
+  assert.match(app, /import\('\.\/kitchen-view\.js\?v=146'\)/);
   assert.match(app, /\['kitchen', 'Kitchen', 'restaurant'\]/, 'Kitchen is a primary tab');
   assert.match(app, /\['lab', 'Lab', 'monitoring', 'metrics'/, 'Lab lives under More');
   assert.match(app, /S\.me\.kitchen === true/);
   assert.match(html, /<section id="view-kitchen" class="view panelui">/);
-  assert.match(html, /kitchen\.css\?v=145/);
+  assert.match(html, /kitchen\.css\?v=146/);
   assert.doesNotMatch(html, /\?v=9[234]\b/);
   const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
-  assert.match(kv, /kitchen-lightbox\.js\?v=145/);
-  assert.match(kv, /kitchen-pick\.js\?v=145/);
+  assert.match(kv, /kitchen-lightbox\.js\?v=146/);
+  assert.match(kv, /kitchen-pick\.js\?v=146/);
   assert.match(kv, /class="khero" data-zoom/);
   assert.match(html, /<div id="sbar"/); assert.match(app, /^installStatusBar\(\);$/m);
   assert.match(readFileSync(new URL('../web/assets/kitchen.css', import.meta.url), 'utf8'), /\.klight\{[^}]*touch-action:none/);
@@ -606,6 +606,7 @@ test('web: a bracket that only respells the name is not shown; a real alias or c
   assert.equal(shownItem({ name: 'Scallions (green onions)' }).name, 'Scallions (green onions)');
   assert.equal(shownItem({ name: 'Perogies (pierogi) (frozen)' }).name, 'Perogies (frozen)');
   // The same words parsed into the note, or coming from the catalogue item.
+  assert.equal(shownItem({ name: 'chicken breasts' }).name, 'Chicken breasts');
   assert.deepEqual(shownItem({ name: 'Perogies', note: 'pierogi', item_name: 'pierogi' }), { name: 'Perogies', note: null, itemName: null });
   assert.deepEqual(shownItem({ name: 'Scallions', note: 'sliced', item_name: 'green onion' }), { name: 'Scallions', note: 'sliced', itemName: 'green onion' });
 });

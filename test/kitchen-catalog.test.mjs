@@ -6,9 +6,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { tmpDir } from './tmp.mjs';
-import { Kitchen, KitchenError } from '../dist/kitchen.js';
+import { Kitchen, KitchenError, plainName } from '../dist/kitchen.js';
 import { parsePackSize, packFrom, unitPriceMicro, formatUnitPrice, convertUnitPrice, parsePrice, toBase } from '../dist/kitchen-pack.js';
-import { KitchenCatalog, chainOf, stripQualifiers, stripAmount, similarity, fuzzyCandidates } from '../dist/kitchen-catalog.js';
+import { KitchenCatalog, chainOf, stripAmount, similarity, fuzzyCandidates } from '../dist/kitchen-catalog.js';
 import { normalizePending, checkAnswer, NORMALIZE_SCHEMA } from '../dist/kitchen-normalize.js';
 import { planAlexaSync, AlexaMirror, AlexaMirrors, parseAlexaLists, kitchenMirrorList, readTodo, stuckReason, DONE_GRACE_MS } from '../dist/kitchen-alexa.js';
 import { registerKitchenRoutes } from '../dist/kitchen-routes.js';
@@ -64,8 +64,8 @@ test('unit prices: integer micro-cents, display, density', () => {
 /* ------------------------------------------------------- name matching */
 
 test('qualifiers, amounts and similarity', () => {
-  assert.deepEqual(stripQualifiers('Organic large eggs'), { name: 'eggs', attrs: ['organic', 'large'] });
-  assert.deepEqual(stripQualifiers('organic'), { name: 'organic', attrs: [] }, 'never stripped to nothing');
+  assert.deepEqual(plainName('Organic large eggs'), { name: 'eggs', attrs: ['organic', 'large'], unit: null });
+  assert.deepEqual(plainName('organic'), { name: 'organic', attrs: [], unit: null }, 'never stripped to nothing');
   assert.equal(stripAmount('Milk (1 gal)'), 'Milk');
   assert.equal(similarity('flour', 'flour'), 1);
   assert.ok(similarity('all purpose flour', 'flour') >= 0.6, 'one name inside the other');
@@ -299,7 +299,7 @@ function fakeLlm(answer) {
   return { llm, calls };
 }
 
-test('normaliser: Claude suggests, a person confirms, the words are remembered', async () => {
+test('normaliser: a sure answer is applied, an unsure one waits for a person, the words are remembered', async () => {
   const { kitchen, cat } = setup();
   const scal = cat.createItem({ name: 'green onions' }, 'devon');
   kitchen.addToShopping([{ name: 'scallions', qty: 1, unit: 'bunch' }, { name: 'tp', qty: null, unit: null }], 'vida');
@@ -309,33 +309,33 @@ test('normaliser: Claude suggests, a person confirms, the words are remembered',
     ? { index: l.index, item_id: null, new_name: 'Green onions', category: 'Produce', dimension: 'count', confidence: 0.93, brand: null, reason: 'synonym' }
     : { index: l.index, item_id: 777, new_name: 'toilet paper', category: 'Household', dimension: 'count', confidence: 0.55, brand: null, reason: 'abbreviation' })));
   const out = await normalizePending(cat, llm, { model: 'fake', dailyTokenCap: 10_000 });
-  assert.deepEqual([out.asked, out.suggested, out.error], [2, 2, null]);
+  assert.deepEqual([out.asked, out.applied, out.suggested, out.error], [2, 1, 1, null]);
   assert.equal(calls.length, 1, 'one batched call');
   assert.ok(calls[0].every((l) => Array.isArray(l.candidates)), 'candidates, not the catalogue');
   const pend = cat.pendingMatches();
-  assert.deepEqual(pend.map((p) => p.match_state), ['suggested', 'suggested']);
-  assert.equal(kitchen.shopping().every((r) => r.item_id === null), true, 'nothing applied by Claude alone');
+  assert.deepEqual(pend.map((p) => p.match_state), ['suggested']);
+  const sRow = kitchen.shopping().find((r) => r.name === 'green onions');
+  assert.equal(sRow.item_id, scal.id, 'a known name becomes the match');
+  assert.equal(kitchen.shopping().find((r) => r.name === 'tp').item_id, null, 'an unsure answer changes nothing');
   const tp = pend.find((p) => p.name === 'tp');
   assert.equal(tp.info.llm.item_id, null, 'an id that was not a candidate is dropped');
   assert.equal(tp.info.llm.new_name, 'toilet paper');
-  assert.equal(pend.find((p) => p.name === 'scallions').info.llm.item_id, scal.id, 'a known name becomes the match');
   assert.deepEqual(cat.usage().map((u) => [u.provider, u.endpoint, u.calls, u.input_tokens, u.output_tokens]), [['anthropic', 'normalize', 1, 300, 80]]);
 
-  // Confirm: scallions → green onions (alias), tp → a new item.
-  const sRow = pend.find((p) => p.name === 'scallions');
-  cat.confirm(sRow.id, { item_id: scal.id }, 'vida');
+  // Scallions are an alias already; tp is confirmed as a new item.
   cat.confirm(tp.id, { new_item: { name: 'toilet paper', category: 'Household' } }, 'vida');
   assert.equal(cat.resolve('scallions').item_id, scal.id);
   assert.equal(cat.resolve('tp').state, 'exact');
-  assert.equal(kitchen.shopping().find((r) => r.name === 'tp').category, 'Household', 'the item aisle is taken');
+  assert.equal(kitchen.shopping().find((r) => r.name === 'toilet paper').category, 'Household', 'the item aisle is taken');
   assert.equal(cat.pendingMatches().length, 0);
-  const h = cat.history(sRow.id).find((e) => e.kind === 'matched' && e.detail.confirmed);
-  assert.deepEqual([h.actor, h.detail.suggested], ['vida', scal.id]);
+  const h = cat.history(tp.id).find((e) => e.kind === 'matched' && e.detail.confirmed);
+  assert.deepEqual([h.actor, h.detail.suggested], ['vida', 'toilet paper']);
+  assert.ok(cat.history(sRow.id).some((e) => e.kind === 'matched' && e.detail.via === 'claude'), 'the history says Claude did it');
 
   // Words seen before come from the cache; asked rows are not asked again.
   kitchen.addToShopping([{ name: 'tp', qty: 2, unit: null }], 'devon');
   cat.afterAdd('ui', 'devon');
-  assert.equal(kitchen.shopping().filter((r) => r.name === 'tp').length, 1, 'tp now resolves and folds');
+  assert.equal(kitchen.shopping().filter((r) => r.name === 'toilet paper').length, 1, 'tp now resolves and folds');
   assert.equal((await normalizePending(cat, llm, { model: 'fake', dailyTokenCap: 10_000 })).asked, 0);
   assert.equal(calls.length, 1);
 
@@ -949,7 +949,7 @@ test('routes: items, stores by name, products with a price, a store list, move a
 
   const add = await call('POST', `${K}/shopping`, { text: '2 lb flour\ndragonfruit' }, 'vida');
   assert.equal(add.status, 200);
-  const fl = add.body.items.find((i) => i.name === 'flour');
+  const fl = add.body.items.find((i) => i.item_name === 'all-purpose flour');
   assert.deepEqual([fl.item_name, fl.origin, fl.added_by, fl.match_state], ['all-purpose flour', 'ui', 'vida', 'matched']);
   assert.equal(asked.length, 1, 'only the unmatched row goes to Claude');
   assert.ok(changes() >= 1, 'the mirror is nudged');
@@ -959,10 +959,10 @@ test('routes: items, stores by name, products with a price, a store list, move a
   assert.deepEqual([p.body.product.chain, p.body.price.kind, p.body.offers[0].unit_price], ['costco', 'shelf', '4.1¢/oz']);
   await call('POST', `${K}/products`, { item_id: flour.id, store_id: walmart.id, label: 'Great Value flour 5 lb', price: '2.49' });
   let list = (await call('GET', `${K}/shopping`)).body;
-  const row = list.items.find((i) => i.name === 'flour');
+  const row = list.items.find((i) => i.item_name === 'all-purpose flour');
   assert.deepEqual([row.store_id, row.est_price_cents], [null, null], 'prices do not choose a store: Anywhere');
   assert.deepEqual(list.stores.map((s) => s.name), ['Costco', 'Walmart']);
-  assert.deepEqual((await call('GET', `${K}/stores/none/list`)).body.items.map((i) => i.name).sort(), ['dragonfruit', 'flour']);
+  assert.deepEqual((await call('GET', `${K}/stores/none/list`)).body.items.map((i) => i.name).sort(), ['all-purpose flour', 'dragonfruit']);
 
   // Move it to Walmart: estimated there, and Walmart is flour's usual store.
   list = (await call('PATCH', `${K}/shopping/${row.id}`, { store_id: walmart.id })).body;
@@ -976,7 +976,7 @@ test('routes: items, stores by name, products with a price, a store list, move a
   // Also at Costco: a second, separate entry.
   const also = await call('POST', `${K}/shopping/${row.id}/also`, { store_id: costco.id });
   assert.equal(also.status, 200);
-  const flours = also.body.items.filter((i) => i.name === 'flour');
+  const flours = also.body.items.filter((i) => i.item_id === flour.id);
   assert.deepEqual(flours.map((i) => i.store_name).sort(), ['Costco', 'Walmart']);
   assert.equal((await call('POST', `${K}/shopping/${row.id}/also`, { store_id: costco.id })).status, 409);
   assert.equal((await call('POST', `${K}/shopping/${row.id}/also`, { store_id: 999 })).status, 404);

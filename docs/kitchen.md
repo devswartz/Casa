@@ -33,15 +33,15 @@ existing `home` surface (admin + member, so Devon and Vida). Closed = 404
 | `kitchen_ingredients` | `recipe_id`, `position`, `raw` (the original line, kept forever), `qty`, `qty_max` (ranges like 2–3), `unit` (canonical code), `name`, `note` (preparation: "finely chopped"), `grp` (section heading: "For the sauce") |
 | `kitchen_steps` | `recipe_id`, `position`, `text`, `grp` |
 | `kitchen_favourites` | `user`, `recipe_id`, `created_at` |
-| `kitchen_shopping` | `id`, `name`, `qty`, `unit`, `note`, `category` (aisle), `checked` (0/1), `checked_by`, `checked_at`, `added_by`, `added_at`, `sources` (JSON: recipe ids/titles that contributed), `alexa_sent_at`; catalogue columns: `item_id`, `product_id`, `store_id`, `store_locked` (a person chose the store), `est_price_cents`, `price_source` (kind of the price used), `price_observed_at`, `origin` (`ui`/`api`/`recipe`/`plan`/`alexa`), `match_state` (`matched`/`unmatched`/`suggested`/`free`), `match_info` (JSON: how it matched, candidates, Claude's suggestion or why there is none), `updated_at` |
+| `kitchen_shopping` | `id`, `name`, `qty`, `unit`, `note`, `category` (aisle), `checked` (0/1), `checked_by`, `checked_at`, `added_by`, `added_at`, `sources` (JSON: recipe ids/titles that contributed), `alexa_sent_at`; catalogue columns: `item_id`, `product_id`, `store_id`, `store_locked` (a person chose the store), `est_price_cents`, `price_source` (kind of the price used), `price_observed_at`, `origin` (`ui`/`api`/`recipe`/`plan`/`alexa`), `match_state` (`matched`/`unmatched`/`suggested`/`free`), `match_info` (JSON: how it matched, candidates, Claude's suggestion or why there is none; `typed`: the words as added, when the row now shows another name; `via: "claude"`: a sure answer of Claude's was applied), `updated_at` |
 | `kitchen_items` | the catalogue: `id`, `name`, `name_key` (unique), `category`, `dimension` (`mass`/`volume`/`count`: how it is compared), `density_g_per_ml`, `default_unit`, `created_by`, `created_at` |
-| `kitchen_item_aliases` | `alias_key` (unique) → `item_id`; `source` (`manual`/`merge`/`rename`/`confirm`) |
+| `kitchen_item_aliases` | `alias_key` (unique) → `item_id`; `source` (`manual`/`merge`/`rename`/`confirm`/`llm`), `confirmed_by` (null: no person has) |
 | `kitchen_stores` | `id`, `name`, `chain` (`costco`/`kroger`/`walmart`/`amazon`/`aldi`/`target`/`other`), `channel` (`in_store`/`pickup`/`delivery`/`ship`/`same_day`), `location_ref`, `active`, `sort` |
 | `kitchen_products` | `id`, `item_id`, `chain`, `label` (our words, e.g. "Kirkland AP flour 2x10 lb"), `brand`, `pack_count`, `size_qty`, `size_unit`, `total_base` (g, ml or pieces); unique per chain + label |
 | `kitchen_product_prefs` | `item_id`, `store_id` → preferred `product_id` |
 | `kitchen_price_obs` | `id`, `item_id`, `product_id`, `store_id`, `price_cents`, `kind` (`paid`/`shelf`/`listed`/`estimate`), `source` (`manual`/`receipt`/`checkoff`/…), `unit_price_micro` (integer: millionths of a cent per g, ml or piece), `unit_dim`, `observed_at`, `receipt_line_id` (soft link to the receipts tables, no FK), `observed_by`; the pack as it was (`size_qty`, `size_unit`, `pack_count`) and `qty` bought; `data_use`/`policy_ref` (see Price sources); not filled yet: `seller`, `seller_kind`, `channel`, `regular_price_cents`, `promo_terms`, `valid_until`, `order_line_id`, `idem_key` (unique) |
 | `kitchen_shopping_events` | per-row history: `shopping_id`, `at`, `actor` (a person, `casa` or `alexa`), `origin`, `kind` (`added`/`matched`/`assigned`/`checked`/`unchecked`/`edited`/`qty`/`merged`/`removed`/`product`), `detail` (JSON) |
-| `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since`, `done_at` (when both sides agreed it is ticked; housekeeping counts its grace period from here) |
+| `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `renamed_from` (the old name after Casa renamed it there, until Alexa shows the new one), `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since`, `done_at` (when both sides agreed it is ticked; housekeeping counts its grace period from here) |
 | `kitchen_api_usage` | per day, provider and endpoint: `calls`, `errors`, `input_tokens`, `output_tokens`, `cost_microusd` |
 | `kitchen_llm_cache` | Claude answers by hash of (prompt version, model, words, candidates) |
 | `kitchen_settings` | `key` → `value` (`catalog_seeded`; `store_named:<name>`: the store an Alexa list is for; the old `alexa_mirror` on/off flag is deleted at start-up) |
@@ -77,14 +77,46 @@ densities; deferred).
 - `scaleIngredients(list, factor)`: multiplies `qty`/`qty_max`; display
   rounds to friendly fractions (¼, ⅓, ½ …).
 - `mergeIntoList(open items, additions)`: an addition merges into an existing
-  **unchecked** item with the same normalised name (lower case, singular,
-  trimmed) and a compatible unit (same unit, or same dimension: converted into
+  **unchecked** item with the same plain name (see "One plain name") and a
+  compatible unit (same unit, or same dimension: converted into
   the existing item's unit). Otherwise it is a new item. Checked items are
   never merged into. Items with no quantity merge into a same-name item and
   keep its quantity.
 - `categoryFor(name)`: a small keyword → aisle map (Produce, Meat & fish,
   Dairy & eggs, Bakery, Pantry, Spices, Frozen, Drinks, Household, Other).
   Editable per item.
+
+### One plain name (`src/kitchen-names.ts`, pure)
+
+The same thing to buy has one name on every list, however it arrives: typed,
+from a recipe, from the week plan, said to Alexa, or as an item made from a
+receipt. "Boneless skinless chicken breasts" is **chicken breasts**; "3 cloves
+garlic, minced" is **garlic**, 3 cloves. `plainName` takes off:
+
+- preparation ("softened", "melted", "peeled", "at room temperature"), and
+  cuts only where no shop sells it that way: diced onion is onion, but diced
+  tomatoes are a can and stay;
+- size, freshness and grade ("large", "organic", "fresh"), and boneless and
+  skinless on chicken. These become the row's **note**, as does a cut shops
+  also sell ("shredded" cheddar);
+- containers and counts, which become the unit ("garlic cloves" → clove).
+
+What makes another product **stays**: bone-in, skin-on, salted, unsalted,
+brown, powdered, canned, frozen, dried, smoked, low-sodium, extra virgin,
+ground or whole (except spices normally sold ground, such as black pepper).
+
+**Size and freshness words go only for a known food** (`isFood`: its last word is
+in `FOODS`). Large eggs are eggs, but small and large trash bags, gloves or
+batteries are two things to buy, so there, and for anything unknown, the size
+stays in the name and in `nameKey`. A size said behind ("gloves, large")
+moves in front. Brands keep their words ("Fresh Step", "Big Red").
+
+Lines naming two things ("salt and pepper") are left alone, and a name is never
+stripped to nothing. Synonyms ("scallions") are not rules but aliases.
+
+**A recipe's own text is never changed**; only the list row gets the plain name.
+To add a word, put it in the right set there and a line in
+`test/kitchen-names.test.mjs`, both for what it joins and what must stay apart.
 
 ## Import
 
@@ -292,6 +324,11 @@ resolve through names and aliases when they reach the list.
 - **Aliases**: renaming an item keeps the old name as an alias; merging two
   items moves the aliases, products, prices and rows and keeps the merged
   name as an alias; confirming a match remembers the words typed.
+- **One name per item**: a matched row shows its item's name (the page writes it
+  with a capital), and the words typed are kept in `match_info.typed`. New and
+  renamed items get the plain name. After a rename, merge or match, open
+  rows of that item at the same store fold into one, amounts added when the
+  units meet; a merge also moves receipt lines.
 - **Pack sizes** (`src/kitchen-pack.ts`, pure): "2x10 lb", "12 x 355 ml",
   "2/16 oz", "12 pk 12 fl oz", "16 oz (pack of 4)", "24 ct", "a dozen". Each
   becomes a count × size and a total in base units (g, ml, pieces).
@@ -382,9 +419,9 @@ with the file itself. Nobody needs casa to read it, and there is no link.
 
 Each added row (typed, from a recipe, from the plan or said to Alexa) goes
 through the deterministic resolver first (`KitchenCatalog.resolve`): exact
-name, alias, the name without amount, pack size and qualifiers ("organic",
-"large"…), then a strict fuzzy match (similarity ≥ 0.9 and 0.25 clear of the
-next). A row of an item already on the list folds into it when the units add
+name, alias, the plain name without amount or pack size ("One plain name"),
+then a strict fuzzy match (similarity ≥ 0.9, 0.25 clear of the next, and only
+whole words misspelled: AA is not AAA). A row of an item already on the list folds into it when the units add
 up. What is left is **unmatched**, with its closest candidates.
 
 Unmatched rows go to Claude (`CASA_KITCHEN_MODEL`, default
@@ -392,10 +429,23 @@ Unmatched rows go to Claude (`CASA_KITCHEN_MODEL`, default
 the whole catalogue). Claude answers a candidate id or a new plain name, an
 aisle, how it is compared, and a confidence 0–1. Ids that were not
 candidates are dropped; a new name that is already a catalogue item becomes
-that item. **The answer is only a suggestion** (`match_state` `suggested`):
-the list shows a "Check these" card ("did you mean green onions? 93%",
-the other candidates, "New item: …", "Keep as typed") and nothing changes
-until a person taps. Answers are cached; tokens are metered in
+that item.
+
+**A sure answer is applied** without asking (`certain` in
+`src/kitchen-normalize.ts`): confidence 0.9 or more, no brand, and no word that
+makes another product on one side only ("unsalted", "canned", "bone-in"). A new
+item that keeps the very words typed needs 0.75, since nothing is merged or
+renamed by it. A row someone changed while Claude was thinking is left alone.
+
+**Anything else is a suggestion** (`match_state` `suggested`): the list shows
+a "Check these" card ("did you mean green onions? 93%", the other candidates,
+"New item: …", "Keep as typed") and nothing changes until a person taps.
+
+**Undo**: an open row that was added in other words says "Added as “scallions”.
+Not the same? Keep as typed". That puts the typed words back; if Claude made the
+match, its alias goes too, so the same words are not taken again.
+
+Answers are cached; tokens are metered in
 `kitchen_api_usage` and capped per day
 (`CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP`) and by the dollar limits
 (`docs/receipts.md`, "What Claude costs"). With no key, over a cap or on
@@ -422,7 +472,10 @@ mirror is genuinely stuck (see below). (The old on/off flag and the one-way
   and repeated syncs do nothing. A sync runs 1.5 s after the entity changes,
   every 60 s, and after each Casa change; only one runs at a time.
 - **Echo loops**: Casa's own adds are remembered before they are sent and
-  linked by name when Alexa shows them, so they are never imported back. Not
+  linked by name when Alexa shows them, so they are never imported back. After
+  Casa renames an item there, a read that still shows the old name
+  (`renamed_from`) is old news, not a rename made on Alexa. Two rows that become
+  one leave one item on Alexa. Not
   seen after 10 minutes shows as unconfirmed; after a day it is sent again.
 - Items already on Alexa when the mirror starts link to a Casa row of the same
   name, are imported if open, or are remembered as history if ticked.
@@ -521,6 +574,22 @@ mirror table already held those 96 ticked items as history (recorded
    after 19:19Z that day, that is right away.
 3. Alexa then holds just the 4 open items; Casa's list is unchanged (4 open).
    No warning shows at any point unless a removal is refused twice in a row.
+
+## Cleaning up older names
+
+`src/kitchen-tidy.ts` puts catalogue items and open rows stored before "One
+plain name" through the same rules and the same merge code, so aliases, prices,
+products and history carry over. On CT117 (the image has `dist/`):
+
+```
+docker exec casa-api node dist/kitchen-tidy.js           # dry run: reads only
+docker exec casa-api node dist/kitchen-tidy.js --apply
+```
+
+It lists each "old -> kept" name and what is left for a person (names that only
+look alike, rows kept as typed). Ticked rows, rows kept as typed and recipes are
+not touched. An item stored under a key without its size gets the full key. It is one transaction, it stops with nothing changed if a row would
+be lost, and a second run changes nothing. Alexa follows at its next sync.
 
 ## API (all under `/api/v1/kitchen`)
 

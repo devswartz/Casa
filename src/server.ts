@@ -1071,13 +1071,17 @@ registerMusicBrowseRoutes(app, { browse: new MusicBrowse(spotify), pipe: (u) => 
 const kitchen = new Kitchen({ dataDir: env.dataDir });
 const kitchenSurface = () => (policy.surfaces as Record<string, unknown>)['kitchen'] ? 'kitchen' : 'home';
 const kitchenLlm = claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
-/* Catalogue, stores, prices and rich list rows; Claude suggests matches for
-   words it cannot place (a person confirms); the Alexa lists are thin
+/* Catalogue, stores, prices and rich list rows; Claude matches words
+   it cannot place (a person confirms what it is not sure of); the Alexa lists are thin
    two-way mirrors, always on while CASA_KITCHEN_ALEXA_TODO (the plain list) or
    CASA_KITCHEN_ALEXA_LISTS (one per store) is set. */
 const kitchenCatalog = new KitchenCatalog(kitchen.db, undefined, env.kitchenModel);
 const kitchenNormalizeLlm = claudeNormalizeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
-const kitchenNormalize = (ids?: number[]) => normalizePending(kitchenCatalog, kitchenNormalizeLlm, { model: env.kitchenModel, dailyTokenCap: env.kitchenNormalizeDailyTokenCap, ids });
+const kitchenNormalize = async (ids?: number[]) => {
+  const r = await normalizePending(kitchenCatalog, kitchenNormalizeLlm, { model: env.kitchenModel, dailyTokenCap: env.kitchenNormalizeDailyTokenCap, ids });
+  if (r.applied) kitchenMirror?.poke(); // rows took their item's name
+  return r;
+};
 const kitchenAskClaude = (ids: number[]) => {
   if (!ids.length) return;
   kitchenNormalize(ids).catch((e) => app.log.warn({ err: String(e) }, 'kitchen normalise failed'));

@@ -54,6 +54,8 @@ export interface MirrorRow {
   created_at: string; missing_since: string | null;
   /** When both sides last agreed the item is ticked (null: open, or recorded before this column). */
   done_at?: string | null;
+  /** What Alexa showed when Casa last renamed it there; an echo of it is not a change made in Alexa. */
+  renamed_from?: string | null;
 }
 export interface CasaRow {
   id: number; name: string; checked: boolean;
@@ -75,7 +77,7 @@ export type Action =
   | { kind: 'link'; row_id: number; uid: string; summary: string }
   | { kind: 'link_new'; uid: string; shopping_id: number; summary: string; base: 'needs_action' | 'completed' }
   | { kind: 'history'; uid: string; summary: string }
-  | { kind: 'row_update'; row_id: number; base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null; done_at?: string | null }
+  | { kind: 'row_update'; row_id: number; base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null; done_at?: string | null; renamed_from?: null }
   | { kind: 'row_drop'; row_id: number };
 
 export interface PlanInput {
@@ -166,8 +168,9 @@ export function planAlexaSync(input: PlanInput): Plan {
       actions.push({ kind: 'row_drop', row_id: r.id });
       continue;
     }
-    const upd: { base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null; done_at?: string | null } = {};
+    const upd: { base?: 'needs_action' | 'completed'; summary?: string; missing_since?: string | null; done_at?: string | null; renamed_from?: null } = {};
     if (r.missing_since) upd.missing_since = null;
+    const echo = !!r.renamed_from && a.summary === r.renamed_from && key(a.summary) !== key(r.summary);
     const casaStatus = c.checked ? 'completed' : 'needs_action';
     if (a.status !== r.base) {
       if (casaStatus !== a.status) actions.push({ kind: 'casa_check', shopping_id: c.id, checked: a.status === 'completed' });
@@ -175,12 +178,16 @@ export function planAlexaSync(input: PlanInput): Plan {
     } else if (casaStatus !== r.base) {
       actions.push({ kind: 'alexa_status', uid: r.uid, status: casaStatus });
       upd.base = casaStatus;
-    } else if (r.base === 'completed' && a.status === 'completed' && key(a.summary) === key(r.summary) && key(c.name) === key(r.summary)) {
+    } else if (r.base === 'completed' && a.status === 'completed' && (echo || key(a.summary) === key(r.summary)) && key(c.name) === key(r.summary)) {
       // Ticked on both sides since an earlier sync, nothing else moving: housekeeping may remove it.
       done.push({ uid: r.uid, row_id: r.id, since: Date.parse(r.done_at ?? r.created_at) });
     }
     if (upd.base) upd.done_at = upd.base === 'completed' ? iso : null;
-    if (key(a.summary) !== key(r.summary)) {
+    if (r.renamed_from && key(a.summary) === key(r.summary)) upd.renamed_from = null;
+    if (echo) {
+      // Casa asked for a new name and Alexa still shows the old one: not a change made there.
+      if (key(c.name) !== key(r.summary)) { actions.push({ kind: 'alexa_rename', uid: r.uid, summary: c.name }); upd.summary = c.name; }
+    } else if (key(a.summary) !== key(r.summary)) {
       // Renamed on Alexa ("milk" → "oat milk").
       if (key(a.summary) && key(a.summary) !== key(c.name)) actions.push({ kind: 'casa_rename', shopping_id: c.id, name: stripAmount(a.summary) });
       upd.summary = a.summary;
@@ -337,6 +344,7 @@ export class AlexaMirror extends Syncer {
     CREATE UNIQUE INDEX IF NOT EXISTS kitchen_alexa_mirror_uid ON kitchen_alexa_mirror(entity, uid);`);
     const cols = (db.prepare('PRAGMA table_info(kitchen_alexa_mirror)').all() as Array<{ name: string }>).map((c) => c.name);
     if (!cols.includes('done_at')) db.exec('ALTER TABLE kitchen_alexa_mirror ADD COLUMN done_at TEXT');
+    if (!cols.includes('renamed_from')) db.exec('ALTER TABLE kitchen_alexa_mirror ADD COLUMN renamed_from TEXT');
     // The mirror used to be switched on and off; it is now always on while configured.
     const settings = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'kitchen_settings'").get();
     if (settings) db.prepare("DELETE FROM kitchen_settings WHERE key = 'alexa_mirror'").run();
@@ -347,7 +355,7 @@ export class AlexaMirror extends Syncer {
   private stuck(s: Omit<MirrorStatus, 'stuck'>) { return stuckReason(s, this.clock(), WINDOW, MARGIN, this.deps.store ?? null); }
 
   private rows(): MirrorRow[] {
-    return this.db.prepare('SELECT id, uid, summary, shopping_id, base, origin, created_at, missing_since, done_at FROM kitchen_alexa_mirror WHERE entity = ?').all(this.deps.entity) as MirrorRow[];
+    return this.db.prepare('SELECT id, uid, summary, shopping_id, base, origin, created_at, missing_since, done_at, renamed_from FROM kitchen_alexa_mirror WHERE entity = ?').all(this.deps.entity) as MirrorRow[];
   }
 
   private fail(at: string, error: string): MirrorStatus {
@@ -401,7 +409,12 @@ export class AlexaMirror extends Syncer {
           }
           break;
         case 'alexa_status': if (!await ha('update_item', { item: a.uid, status: a.status })) refused = true; break;
-        case 'alexa_rename': if (!await ha('update_item', { item: a.uid, rename: a.summary })) refused = true; break;
+        case 'alexa_rename':
+          if (await ha('update_item', { item: a.uid, rename: a.summary })) {
+            const from = alexa.find((i) => i.uid === a.uid)?.summary ?? null;
+            db.prepare('UPDATE kitchen_alexa_mirror SET renamed_from = ? WHERE entity = ? AND uid = ?').run(from, entity, a.uid);
+          } else refused = true;
+          break;
         case 'alexa_remove': if (await ha('remove_item', { item: a.uid })) counts.removed++; else refused = true; break;
         case 'alexa_remove_done':
           // One call per batch (HA's remove_item takes a list). A refusal keeps the rows: the next
@@ -426,6 +439,7 @@ export class AlexaMirror extends Syncer {
           if (a.base) { sets.push('base = ?'); vals.push(a.base); }
           if (a.summary !== undefined) { sets.push('summary = ?'); vals.push(a.summary); }
           if (a.missing_since !== undefined) { sets.push('missing_since = ?'); vals.push(a.missing_since); }
+          if (a.renamed_from !== undefined) { sets.push('renamed_from = ?'); vals.push(a.renamed_from); }
           if (a.done_at !== undefined) { sets.push('done_at = ?'); vals.push(a.done_at); }
           db.prepare(`UPDATE kitchen_alexa_mirror SET ${sets.join(', ')} WHERE id = ?`).run(...vals, a.row_id);
           break;
@@ -500,7 +514,10 @@ export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, add
     },
     rename: (id, name) => {
       const before = kitchen.getItem(id);
-      if (!before || !kitchen.patchItem(id, { name }, 'alexa')) return;
+      // "3 lb chicken" is an amount and a name, as when it is added.
+      const i = parseIngredientLine(name);
+      const amount = i.qty === null ? {} : { qty: i.qty_max ?? i.qty, unit: i.unit };
+      if (!before || !kitchen.patchItem(id, { name: i.name || name, ...amount }, 'alexa')) return;
       catalog.event(id, 'alexa', 'alexa', 'edited', { field: 'name', from: before.name, to: name });
       if (!catalog.rematch(id, 'alexa')) added([id]);
     },
@@ -509,15 +526,14 @@ export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, add
       if (kitchen.removeItem(id)) catalog.event(id, 'alexa', 'alexa', 'removed', { name: it?.name ?? null });
     },
     add: (text) => {
-      // Never merged into another row: each Alexa item is one Casa row, so links stay one to one.
       const i = parseIngredientLine(text.slice(0, 200));
       const store = scope.store ? catalog.storeNamed(scope.store) ?? catalog.createStore({ name: scope.store }, 'alexa') : null;
       const id = kitchen.insertRow({ name: i.name || text.slice(0, 200), qty: i.qty_max ?? i.qty, unit: i.unit, note: i.note }, 'alexa', store && { store_id: store.id });
       let unmatched = catalog.afterAdd('alexa', 'alexa');
+      // Already on that list: one row. (A matched item was merged by afterAdd.) The link then points
+      // at a row that is gone, so the next sync takes the double off Alexa too.
+      if (unmatched.includes(id) && catalog.foldSame(id, 'alexa')) unmatched = unmatched.filter((u) => u !== id);
       if (store) {
-        // Already on that store's list in the same words: one row. (A matched item was merged by afterAdd.)
-        // The link then points at a row that is gone, so the next sync takes the double off Alexa too.
-        if (unmatched.includes(id) && catalog.foldSame(id, 'alexa')) unmatched = unmatched.filter((u) => u !== id);
         if (kitchen.getItem(id)) catalog.event(id, 'casa', 'alexa', 'assigned', { to: store.id, reason: 'alexa list' });
       }
       if (unmatched.length) added(unmatched);

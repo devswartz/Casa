@@ -8,36 +8,23 @@
  * mirrors its name (src/kitchen-alexa.ts).
  *
  * Resolving text to an item is deterministic first (exact name or alias,
- * then qualifiers stripped, then a strict fuzzy match). Anything else stays
- * free text with suggestions; Claude may add a suggestion
- * (src/kitchen-normalize.ts), and a person confirms it. Confirming writes an
- * alias so the same words never need asking again.
+ * then the plain name of src/kitchen-names.ts, then a strict fuzzy match). A
+ * matched row takes its item's name, so the same thing reads the same on
+ * every list; the words as typed stay in match_info.typed. What the rules
+ * cannot place goes to Claude (src/kitchen-normalize.ts): a sure answer is
+ * applied, anything less is a suggestion a person confirms. Either writes an
+ * alias, so the same words never need asking again.
  *
  * Shares casa.db with Kitchen. Receipts (another area) write paid prices
  * through `addPrice({kind: 'paid', source: 'receipt', receipt_line_id})`.
  */
 import { LlmSpend, type Tokens } from './llm-spend.js';
 import type Database from 'better-sqlite3';
-import { CATEGORIES, KitchenError, categoryFor, mergeQty, nameKey, parseIngredientLine, type ShoppingItem } from './kitchen.js';
+import { CATEGORIES, KitchenError, categoryFor, joinNotes, mergeQty, nameKey, parseIngredientLine, plainLine, plainName, type ShoppingItem } from './kitchen.js';
 import type { LineMatcher, PriceSink } from './receipts.js';
 import { formatCents, formatUnitPrice, packFrom, parsePackSize, toBase, unitPriceMicro, convertUnitPrice, type PackDim } from './kitchen-pack.js';
 
 /* ------------------------------------------------------------ pure logic */
-
-/** Words that describe a product, not a different thing to buy. Kept as product attributes. */
-const QUALIFIERS = ['organic', 'natural', 'fresh', 'large', 'small', 'medium', 'jumbo', 'extra', 'ripe', 'big', 'store brand', 'generic', 'name brand', 'family size', 'value pack', 'bulk'];
-
-/** "Organic large eggs" → {name: "eggs", attrs: ["organic", "large"]}. Never strips to nothing. */
-export function stripQualifiers(name: string): { name: string; attrs: string[] } {
-  let s = ` ${String(name ?? '').toLowerCase().replace(/\s+/g, ' ').trim()} `;
-  const attrs: string[] = [];
-  for (const q of QUALIFIERS) {
-    const re = new RegExp(` ${q} `, 'g');
-    if (re.test(s)) { attrs.push(q); s = s.replace(re, ' '); }
-  }
-  const out = s.replace(/\s+/g, ' ').trim();
-  return out ? { name: out, attrs } : { name: String(name ?? '').trim(), attrs: [] };
-}
 
 /** A name without an amount in brackets: "Milk (1 gal)" → "Milk" (the old one-way Alexa format). */
 export const stripAmount = (s: string) => String(s ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
@@ -280,12 +267,11 @@ export class KitchenCatalog {
    */
   private seed() {
     if (this.setting('catalog_seeded')) return;
-    const names = this.db.prepare(`SELECT name FROM kitchen_ingredients UNION ALL SELECT name FROM kitchen_shopping`).all() as Array<{ name: string }>;
+    const names = this.db.prepare(`SELECT name, unit FROM kitchen_ingredients UNION ALL SELECT name, unit FROM kitchen_shopping`).all() as Array<{ name: string; unit: string | null }>;
     this.db.transaction(() => {
-      for (const { name } of names) {
-        const clean = stripQualifiers(name).name;
-        if (!nameKey(clean)) continue;
-        this.ensureItem(clean, 'seed');
+      for (const l of names) {
+        const { name } = plainLine(l);
+        if (nameKey(name)) this.ensureItem(name, 'seed');
       }
       this.setSetting('catalog_seeded', this.now(), 'seed');
     })();
@@ -306,22 +292,22 @@ export class KitchenCatalog {
     return (this.db.prepare('SELECT * FROM kitchen_items WHERE id = ?').get(id) as Item | undefined) ?? null;
   }
 
-  private itemByKey(key: string): Item | null {
+  itemByKey(key: string): Item | null {
     return (this.db.prepare('SELECT * FROM kitchen_items WHERE name_key = ?').get(key) as Item | undefined) ?? null;
   }
 
-  /** The item with this name (or alias), created when new. */
+  /** The item with this name (or alias), created under its plain name when new. */
   ensureItem(name: string, user: string, extra: { category?: unknown; dimension?: unknown } = {}): Item {
     const key = nameKey(name);
     if (!key) throw new KitchenError(400, 'An item needs a name.');
-    const hit = this.itemByKey(key) ?? this.aliasItem(key);
-    if (hit) return hit;
-    return this.createItem({ name, ...extra }, user);
+    const plain = nameKey(plainName(name).name);
+    return this.itemByKey(key) ?? this.aliasItem(key) ?? this.itemByKey(plain) ?? this.aliasItem(plain) ?? this.createItem({ name, ...extra }, user);
   }
 
   createItem(b: { name?: unknown; category?: unknown; dimension?: unknown; density_g_per_ml?: unknown }, user: string): Item {
-    const name = str(b.name, 120);
-    if (!name) throw new KitchenError(400, 'An item needs a name.');
+    const typed = str(b.name, 120);
+    if (!typed) throw new KitchenError(400, 'An item needs a name.');
+    const name = plainName(typed).name;
     const key = nameKey(name);
     if (this.itemByKey(key) || this.aliasItem(key)) throw new KitchenError(409, `"${name}" is already in the catalogue.`);
     const cat = b.category !== undefined && b.category !== null ? this.category(b.category) : categoryFor(name);
@@ -333,7 +319,7 @@ export class KitchenCatalog {
     return this.item(Number(r.lastInsertRowid))!;
   }
 
-  patchItem(id: number, b: { name?: unknown; category?: unknown; dimension?: unknown; density_g_per_ml?: unknown; staple?: unknown }): Item {
+  patchItem(id: number, b: { name?: unknown; category?: unknown; dimension?: unknown; density_g_per_ml?: unknown; staple?: unknown }, user = 'casa'): Item {
     const it = this.item(id);
     if (!it) throw new KitchenError(404, 'No such item.');
     if (b.name !== undefined) {
@@ -346,6 +332,7 @@ export class KitchenCatalog {
       // The old name keeps working as an alias.
       if (key !== it.name_key) this.db.prepare('INSERT OR IGNORE INTO kitchen_item_aliases (alias_key, item_id, source) VALUES (?, ?, ?)').run(it.name_key, id, 'rename');
       this.db.prepare('UPDATE kitchen_items SET name = ?, name_key = ? WHERE id = ?').run(name, key, id);
+      this.settle(id, user);
     }
     if (b.category !== undefined) this.db.prepare('UPDATE kitchen_items SET category = ? WHERE id = ?').run(this.category(b.category), id);
     if (b.dimension !== undefined) this.db.prepare('UPDATE kitchen_items SET dimension = ? WHERE id = ?').run(this.dimension(b.dimension), id);
@@ -367,8 +354,12 @@ export class KitchenCatalog {
     })();
   }
 
-  /** Merge `from` into `into`: its name becomes an alias; aliases, products, prices and list rows move. */
-  mergeItems(from: number, into: number): Item {
+  /**
+   * Merge `from` into `into`: its name becomes an alias; aliases, products,
+   * prices, receipt lines and list rows move, and open rows that are now the
+   * same thing on the same list become one.
+   */
+  mergeItems(from: number, into: number, user = 'casa'): Item {
     const a = this.item(from); const b = this.item(into);
     if (!a || !b) throw new KitchenError(404, 'No such item.');
     if (from === into) throw new KitchenError(400, 'An item cannot merge into itself.');
@@ -379,9 +370,13 @@ export class KitchenCatalog {
       this.db.prepare('UPDATE kitchen_price_obs SET item_id = ? WHERE item_id = ?').run(into, from);
       this.db.prepare('UPDATE OR IGNORE kitchen_product_prefs SET item_id = ? WHERE item_id = ?').run(into, from);
       this.db.prepare('UPDATE kitchen_shopping SET item_id = ? WHERE item_id = ?').run(into, from);
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'receipt_lines'").get()) {
+        this.db.prepare('UPDATE receipt_lines SET item_id = ? WHERE item_id = ?').run(into, from);
+      }
       this.db.prepare('INSERT OR IGNORE INTO kitchen_item_stores (item_id, store_id) SELECT ?, store_id FROM kitchen_item_stores WHERE item_id = ?').run(into, from);
       this.db.prepare('DELETE FROM kitchen_item_stores WHERE item_id = ?').run(from);
       this.db.prepare('DELETE FROM kitchen_items WHERE id = ?').run(from);
+      this.settle(into, user);
     })();
     return this.item(into)!;
   }
@@ -426,19 +421,22 @@ export class KitchenCatalog {
   }
 
   /**
-   * Text to an item, deterministically: exact name or alias; then with
-   * qualifiers stripped ("organic large eggs" → eggs); then fuzzy, applied on
-   * its own only when near-certain and alone. Otherwise unmatched with
-   * candidates, for a person (or Claude, then a person) to decide.
+   * Text to an item, deterministically: exact name or alias; then its plain
+   * name ("organic large eggs" → eggs); then fuzzy, applied on its own only
+   * when near-certain and alone. Otherwise unmatched with candidates, for
+   * Claude or a person to decide. `unit` is the line's own, when it has one
+   * (a can of tomatoes is "canned tomatoes").
    */
-  resolve(text: string): Resolution {
+  resolve(text: string, unit: string | null = null): Resolution {
     const parsed = parseIngredientLine(text);
-    const raw = nameKey(parsed.name || text);
+    const words = parsed.name || text;
     // Product labels and receipt lines carry their pack size ("flour 2x10 lb", "a dozen eggs").
-    const pack = parsePackSize(parsed.name || text);
-    const unsized = pack?.matched ? (parsed.name || text).replace(pack.matched, ' ').replace(/^\s*(a|an)\s+/i, '').trim() : '';
-    const { name: stripped, attrs } = stripQualifiers(unsized || parsed.name || text);
-    const key = nameKey(stripped);
+    const pack = parsePackSize(words);
+    const unsized = pack?.matched ? words.replace(pack.matched, ' ').replace(/^\s*(a|an)\s+/i, '').trim() : '';
+    const { name: plain, attrs } = plainLine({ name: unsized || words, unit: unit ?? parsed.unit });
+    const key = nameKey(plain);
+    // The words as they are come first, unless they left out that it is a can.
+    const raw = /^canned /.test(key) ? key : nameKey(words);
     const exact = (k: string) => {
       const i = this.itemByKey(k); if (i) return { i, via: 'name' as const };
       const a = this.aliasItem(k); if (a) return { i: a, via: 'alias' as const };
@@ -448,7 +446,10 @@ export class KitchenCatalog {
     if (hit) return { state: 'exact', item_id: hit.i.id, name: hit.i.name, via: hit.i.name_key === raw || this.aliasItem(raw)?.id === hit.i.id ? hit.via : 'stripped', attrs, candidates: [] };
     const candidates = fuzzyCandidates(key, this.entries());
     const [a, b] = candidates;
-    if (a && a.score >= FUZZY_AUTO && (!b || a.score - b.score >= FUZZY_GAP)) {
+    // A misspelling is a whole word; "aa" and "aaa", or sizes 10 and 11, are not one.
+    const typo = (x: string, y: string) => x.split(' ').every((w) => y.split(' ').includes(w) || /^[a-z]{4,}$/.test(w));
+    const same = (k: string) => typo(k, key) && typo(key, k);
+    if (a && a.score >= FUZZY_AUTO && (!b || a.score - b.score >= FUZZY_GAP) && this.entries().some((e) => e.item_id === a.item_id && similarity(key, e.key) === a.score && same(e.key))) {
       return { state: 'exact', item_id: a.item_id, name: a.name, via: 'fuzzy', attrs, candidates };
     }
     return { state: 'unmatched', candidates, attrs };
@@ -843,9 +844,11 @@ export class KitchenCatalog {
   }
 
   /** The open row of the same thing (same item, or same words when free text) on a store's list (null = Anywhere). */
-  private twin(row: any, storeId: number | null): any | null {
+  private twin(row: any, storeId: number | null): any | null { return this.twins(row, storeId)[0] ?? null; }
+
+  private twins(row: any, storeId: number | null): any[] {
     const open = this.db.prepare('SELECT * FROM kitchen_shopping WHERE checked = 0 AND id <> ? AND store_id IS ? ORDER BY id').all(row.id, storeId) as any[];
-    return open.find((o) => (row.item_id ? o.item_id === row.item_id : !o.item_id && nameKey(o.name) === nameKey(row.name))) ?? null;
+    return open.filter((o) => (row.item_id ? o.item_id === row.item_id : !o.item_id && nameKey(o.name) === nameKey(row.name)));
   }
 
   private shoppingRow(id: number): any {
@@ -879,7 +882,7 @@ export class KitchenCatalog {
         }
       }
     }
-    for (const id of ids) if (!this.foldInto(id, row.item_id, user)) this.assign(id);
+    for (const id of ids) if (!this.foldInto(id, user)) this.assign(id);
   }
 
   private copyRow(row: any, storeId: number | null): number {
@@ -901,7 +904,7 @@ export class KitchenCatalog {
     if (id === row.store_id) return;
     this.db.prepare('UPDATE kitchen_shopping SET store_id = ?, store_locked = 1, updated_at = ? WHERE id = ?').run(id, this.now(), shoppingId);
     this.event(shoppingId, user, 'ui', 'assigned', { from: row.store_id, to: id });
-    if (!row.checked && !this.foldInto(shoppingId, row.item_id, user)) this.assign(shoppingId);
+    if (!row.checked && !this.foldInto(shoppingId, user)) this.assign(shoppingId);
     this.remember(row.item_id, row.checked ? id : null);
   }
 
@@ -953,19 +956,60 @@ export class KitchenCatalog {
     return unmatched;
   }
 
-  /** Match one row deterministically; true when it now has an item (or was folded into another row). */
-  private matchRow(r: { id: number; name: string }, origin: string, user: string): boolean {
-    const res = this.resolve(r.name);
+  /**
+   * Match one row deterministically; true when it now has an item (or was
+   * folded into another row). Matched or not, the row takes a plain name.
+   */
+  private matchRow(r: any, origin: string, user: string): boolean {
+    const res = this.resolve(r.name, r.unit);
     if (res.state === 'exact') {
-      this.db.prepare("UPDATE kitchen_shopping SET item_id = ?, match_state = 'matched', match_info = ? WHERE id = ?").run(res.item_id, JSON.stringify({ via: res.via, attrs: res.attrs }), r.id);
+      this.become(r, this.item(res.item_id)!, { via: res.via, attrs: res.attrs });
       this.event(r.id, 'casa', origin, 'matched', { item_id: res.item_id, via: res.via });
-      this.takeCategory(r.id, res.item_id);
       this.place(r.id, user);
       return true;
     }
-    this.db.prepare("UPDATE kitchen_shopping SET item_id = NULL, product_id = NULL, match_state = 'unmatched', match_info = ? WHERE id = ?").run(JSON.stringify({ candidates: res.candidates, attrs: res.attrs }), r.id);
+    const plain = plainLine(r);
+    const info = { candidates: res.candidates, attrs: plain.attrs, ...(plain.name === r.name ? {} : { typed: r.name }) };
+    this.db.prepare("UPDATE kitchen_shopping SET name = ?, qty = ?, unit = ?, note = ?, item_id = NULL, product_id = NULL, match_state = 'unmatched', match_info = ? WHERE id = ?")
+      .run(plain.name, plain.qty, plain.unit, joinNotes(r.note, ...plain.attrs), JSON.stringify(info), r.id);
     this.assign(r.id);
     return false;
+  }
+
+  /**
+   * The row is this item now: it takes the item's name, and what the old words
+   * said beyond that stays with it (a dropped "organic" or a pack size in the
+   * note, an amount in the quantity, the words themselves in match_info.typed).
+   */
+  private become(r: any, item: Item, info: Record<string, unknown> & { attrs?: string[] }) {
+    const typed: string = (r.match_info ? JSON.parse(r.match_info).typed : undefined) ?? r.name;
+    const parsed = parseIngredientLine(r.name);
+    const amount = parsed.qty !== null ? r.name.slice(0, Math.max(0, r.name.length - parsed.name.length)).trim() : '';
+    const l = plainLine({ name: parsed.name, qty: r.qty ?? parsed.qty_max ?? parsed.qty, unit: r.qty === null ? r.unit ?? parsed.unit : r.unit });
+    const pack = parsePackSize(parsed.name)?.matched?.trim();
+    const own = new Set(nameKey(item.name).split(' '));
+    const attrs = (info.attrs ?? []).filter((a) => !a.split(' ').every((w) => own.has(nameKey(w))));
+    // The same words in other capitals stay as they are; the page and Alexa show them alike.
+    const name = r.name.toLowerCase() === item.name.toLowerCase() ? r.name : item.name;
+    this.db.prepare("UPDATE kitchen_shopping SET name = ?, qty = ?, unit = ?, note = ?, item_id = ?, product_id = NULL, match_state = 'matched', match_info = ?, updated_at = ? WHERE id = ?")
+      .run(name, l.qty, l.unit, joinNotes(r.note, parsed.note, r.qty !== null ? amount : null, pack, ...attrs), item.id,
+        JSON.stringify({ ...info, attrs, ...(typed.toLowerCase() === name.toLowerCase() ? {} : { typed }) }), this.now(), r.id);
+    this.takeCategory(r.id, item.id);
+  }
+
+  /** After an item was renamed or merged: its open rows take its name, and same rows on one list become one (the oldest). */
+  settle(itemId: number, user: string) {
+    const item = this.item(itemId);
+    if (!item) return;
+    const open = this.db.prepare('SELECT * FROM kitchen_shopping WHERE item_id = ? AND checked = 0 ORDER BY id DESC').all(itemId) as any[];
+    for (const r of open) {
+      if (r.name.toLowerCase() === item.name.toLowerCase()) continue;
+      const info = r.match_info ? JSON.parse(r.match_info) : {};
+      this.db.prepare('UPDATE kitchen_shopping SET name = ?, match_info = ?, updated_at = ? WHERE id = ?')
+        .run(item.name, JSON.stringify({ typed: r.name, ...info }), this.now(), r.id);
+      this.event(r.id, user, 'ui', 'edited', { field: 'name', from: r.name, to: item.name });
+    }
+    for (const r of open) this.foldInto(r.id, user, true);
   }
 
   /** A matched row shows in its item's aisle. */
@@ -974,29 +1018,39 @@ export class KitchenCatalog {
     if (c) this.db.prepare('UPDATE kitchen_shopping SET category = ? WHERE id = ?').run(c, id);
   }
 
-  /** A row was renamed: match it again from its new words (a confirmed free-text row stays free). */
+  /**
+   * A row was renamed: match it again from its new words, without the note the
+   * old words left. True when it has an item or went into another row.
+   */
   rematch(id: number, user: string): boolean {
-    const r = this.db.prepare('SELECT id, name, origin, match_state, checked FROM kitchen_shopping WHERE id = ?').get(id) as any;
+    const r = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ?').get(id) as any;
     if (!r || r.checked) return false;
-    return this.matchRow(r, r.origin ?? 'ui', user);
+    return this.matchRow({ ...r, note: this.ownNote(r), match_info: null }, r.origin ?? 'ui', user) || this.foldInto(id, user);
+  }
+
+  /** A row's note without the words its name once had ("organic"). */
+  private ownNote(r: any): string | null {
+    const attrs: string[] = (r.match_info ? JSON.parse(r.match_info).attrs : null) ?? [];
+    return joinNotes(...String(r.note ?? '').split(',').filter((p) => !attrs.includes(p.trim().toLowerCase())));
   }
 
   /**
    * "AP flour" added while "all-purpose flour" is open on the same list: the
    * same item, so the amounts add up in the older row and the new row goes.
    * Only on the same store's list (each list's entry is its own), and not
-   * when the units cannot be added (then both stay, as today).
+   * when the units cannot be added (then both stay, as today). `older` folds
+   * only into a row that was there before.
    */
-  private foldInto(id: number, _itemId: number | null, user: string): boolean {
+  private foldInto(id: number, user: string, older = false): boolean {
     const row = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ?').get(id) as any;
     if (!row || row.checked) return false;
-    const other = this.twin(row, row.store_id);
+    const fits = (o: any) => mergeQty({ name: o.name, qty: o.qty, unit: o.unit }, { name: row.name, qty: row.qty, unit: row.unit });
+    const other = this.twins(row, row.store_id).find((o) => (!older || o.id < id) && fits(o));
     if (!other) return false;
-    const merged = mergeQty({ name: other.name, qty: other.qty, unit: other.unit }, { name: row.name, qty: row.qty, unit: row.unit });
-    if (!merged) return false;
+    const merged = fits(other)!;
     const sources = [...JSON.parse(other.sources ?? '[]')];
     for (const s of JSON.parse(row.sources ?? '[]')) if (!sources.some((x: any) => x.recipe_id === s.recipe_id)) sources.push(s);
-    this.db.prepare('UPDATE kitchen_shopping SET qty = ?, unit = ?, sources = ?, updated_at = ? WHERE id = ?').run(merged.qty, merged.unit, JSON.stringify(sources), this.now(), other.id);
+    this.db.prepare('UPDATE kitchen_shopping SET qty = ?, unit = ?, sources = ?, note = ?, updated_at = ? WHERE id = ?').run(merged.qty, merged.unit, JSON.stringify(sources), joinNotes(other.note, row.note), this.now(), other.id);
     this.db.prepare('DELETE FROM kitchen_shopping WHERE id = ?').run(id);
     this.event(other.id, user, row.origin ?? 'ui', 'merged', { name: row.name, qty: row.qty, unit: row.unit, from: id });
     this.assign(other.id);
@@ -1004,7 +1058,7 @@ export class KitchenCatalog {
   }
 
   /** Merge a row into the open row of the same thing on its own list, if there is one; true when it went. */
-  foldSame(id: number, user: string): boolean { return this.foldInto(id, null, user); }
+  foldSame(id: number, user: string): boolean { return this.foldInto(id, user); }
 
   /** Store a suggestion (Claude's, or none) on an unmatched row for a person to confirm. */
   suggest(id: number, info: Record<string, unknown>, state: 'suggested' | 'unmatched' = 'suggested') {
@@ -1021,8 +1075,14 @@ export class KitchenCatalog {
   confirm(id: number, b: { item_id?: unknown; new_item?: { name?: unknown; category?: unknown; dimension?: unknown } | null; free?: unknown; remember?: unknown }, user: string) {
     const row = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ?').get(id) as any;
     if (!row) throw new KitchenError(404, 'No such list item.');
+    const info = row.match_info ? JSON.parse(row.match_info) : {};
     if (b.free) {
-      this.db.prepare("UPDATE kitchen_shopping SET item_id = NULL, product_id = NULL, match_state = 'free', updated_at = ? WHERE id = ?").run(this.now(), id);
+      // Words Claude took for this item on its own were wrong: do not take them for it again.
+      if (info.via === 'claude' && row.item_id) this.db.prepare('DELETE FROM kitchen_item_aliases WHERE alias_key = ? AND item_id = ? AND confirmed_by IS NULL').run(nameKey(this.wordsOf(row)), row.item_id);
+      // Free text is the person's own words again.
+      const { typed, attrs: _attrs, ...rest } = info;
+      this.db.prepare("UPDATE kitchen_shopping SET name = ?, note = ?, item_id = NULL, product_id = NULL, match_state = 'free', match_info = ?, updated_at = ? WHERE id = ?")
+        .run(typed ?? row.name, typed ? this.ownNote(row) : row.note, JSON.stringify(rest), this.now(), id);
       this.event(id, user, 'ui', 'matched', { free: true });
       this.assign(id);
       return;
@@ -1032,16 +1092,43 @@ export class KitchenCatalog {
     if (itemId) { item = this.item(itemId); if (!item) throw new KitchenError(404, 'No such item.'); }
     else if (b.new_item && typeof b.new_item === 'object') item = this.ensureItem(String(b.new_item.name ?? ''), user, { category: b.new_item.category ?? undefined, dimension: b.new_item.dimension ?? undefined });
     else throw new KitchenError(400, 'Choose an item (item_id), a new item (new_item {name}) or free text (free: true).');
-    const info = row.match_info ? JSON.parse(row.match_info) : {};
-    const words = stripQualifiers(stripAmount(row.name)).name;
-    if (b.remember !== false && nameKey(words) !== item.name_key) {
-      try { this.addAlias(item.id, words, info.llm ? 'llm' : 'manual', user); } catch (e) { if (!(e instanceof KitchenError)) throw e; }
-    }
-    this.db.prepare("UPDATE kitchen_shopping SET item_id = ?, product_id = NULL, match_state = 'matched', match_info = ?, updated_at = ? WHERE id = ?")
-      .run(item.id, JSON.stringify({ via: 'confirmed', by: user, attrs: info.attrs ?? [] }), this.now(), id);
-    this.takeCategory(id, item.id);
+    if (b.remember !== false) this.learn(row, item, info.llm ? 'llm' : 'manual', user);
+    this.become(row, item, { via: 'confirmed', by: user, attrs: info.attrs ?? [] });
     this.event(id, user, 'ui', 'matched', { item_id: item.id, name: item.name, confirmed: true, suggested: info.llm?.item_id ?? info.llm?.new_name ?? null });
     this.place(id, user);
+  }
+
+  /** The plain name of the words a row came with. */
+  private wordsOf(row: any): string {
+    const typed = (row.match_info ? JSON.parse(row.match_info).typed : undefined) ?? row.name;
+    return plainLine({ name: parseIngredientLine(stripAmount(typed)).name, unit: row.unit }).name;
+  }
+
+  /** The words a row came with become an alias of its item, unless they are another item's own name. */
+  private learn(row: any, item: Item, source: 'llm' | 'manual', user: string | null) {
+    const words = this.wordsOf(row);
+    if (!nameKey(words) || nameKey(words) === item.name_key) return;
+    try { this.addAlias(item.id, words, source, user); } catch (e) { if (!(e instanceof KitchenError)) throw e; }
+  }
+
+  /**
+   * Claude was sure (src/kitchen-normalize.ts decides what that means): the row
+   * becomes the item without asking. The alias has no confirmed_by, and the
+   * history says casa did it, so it can be told apart and put right.
+   */
+  applyLlm(id: number, llm: { item_id: number | null; new_name: string | null; category: string | null; dimension: PackDim | null; confidence: number }, user: string): Item | null {
+    return this.db.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM kitchen_shopping WHERE id = ? AND checked = 0').get(id) as any;
+      if (!row) return null;
+      const item = llm.item_id !== null ? this.item(llm.item_id) : this.ensureItem(llm.new_name ?? '', user, { category: llm.category ?? undefined, dimension: llm.dimension });
+      if (!item) return null;
+      const attrs = (row.match_info ? JSON.parse(row.match_info).attrs : null) ?? [];
+      this.learn(row, item, 'llm', null);
+      this.become(row, item, { via: 'claude', confidence: llm.confidence, attrs });
+      this.event(id, user, row.origin ?? 'api', 'matched', { item_id: item.id, name: item.name, via: 'claude', confidence: llm.confidence });
+      this.place(id, user);
+      return item;
+    })();
   }
 
   /** Rows waiting for a decision: unmatched (no confident match) and suggested (Claude proposed one). */

@@ -4,9 +4,11 @@
  * list rows it could not place reach here, in ONE batched call with each
  * row's fuzzy candidates (never the whole catalogue).
  *
- * Claude's answer is always a SUGGESTION a person confirms: it never changes
- * what a row is on its own (Devon: never act on bad data). An item id Claude
- * names that was not among the row's candidates is dropped.
+ * A SURE answer is applied (`certain`: high confidence, no brand, and no
+ * word that makes a different product on one side only), so nobody is asked
+ * about routine things. Everything else stays a SUGGESTION a person confirms:
+ * an unsure match is shown, never merged on a guess. An item id Claude names
+ * that was not among the row's candidates is dropped.
  *
  * Answers are cached (kitchen_llm_cache), tokens are metered
  * (kitchen_api_usage, provider anthropic, endpoint normalize) and capped per
@@ -14,9 +16,9 @@
  */
 import Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'node:crypto';
-import { CATEGORIES, KitchenError, nameKey } from './kitchen.js';
+import { CATEGORIES, KitchenError, nameKey, plainName } from './kitchen.js';
 import { claudeErrorReason } from './kitchen-import.js';
-import { stripAmount, stripQualifiers, type Candidate, type KitchenCatalog } from './kitchen-catalog.js';
+import { stripAmount, type Candidate, type KitchenCatalog } from './kitchen-catalog.js';
 
 export interface NormalizeLine { index: number; text: string; candidates: Array<{ id: number; name: string }> }
 export interface NormalizeAnswer {
@@ -35,7 +37,7 @@ export interface NormalizeResult { answers: NormalizeAnswer[]; usage: { input_to
 export type NormalizeLlm = (lines: NormalizeLine[]) => Promise<NormalizeResult>;
 
 /** Bump when the prompt or schema changes: old cache entries stop matching. */
-export const PROMPT_VERSION = 'n1';
+export const PROMPT_VERSION = 'n2';
 
 const nullable = (type: string, extra: Record<string, unknown> = {}) => ({ anyOf: [{ type, ...extra }, { type: 'null' }] });
 
@@ -67,7 +69,8 @@ export const NORMALIZE_SCHEMA = {
 const SYSTEM = `You match shopping-list lines to a household's grocery catalogue.
 For each line you get the words someone typed or said, and a few catalogue candidates (id and name) that look similar.
 - If the line is the same thing to buy as a candidate (a synonym, a brand name for it, a spelling variant, singular/plural), answer that candidate's item_id and new_name null.
-- Otherwise item_id null and new_name the plain generic name of the thing to buy, lower case, no brand, no amount, no size (e.g. "all-purpose flour", "paper towels", "greek yogurt").
+- It is NOT the same when a shopper would pick up another product: another cut (breasts, thighs), bone-in, salted or unsalted, brown or white or powdered sugar, canned or frozen or dried instead of fresh, ground instead of whole, smoked, low-sodium, whole or skim milk, another size of something that is not food (small or large trash bags). Then do not answer that candidate.
+- Otherwise item_id null and new_name the plain generic name of the thing to buy, lower case, no brand, no amount, no size (but keep the size of things that are not food: "small trash bags"), no preparation (chopped, minced, boneless skinless on chicken), but with every word that makes it a different product (e.g. "all-purpose flour", "paper towels", "greek yogurt").
 - category: the store aisle, one of the given values. dimension: how it is sold and compared: mass (by weight), volume (liquids), count (pieces, rolls, cans, eggs).
 - brand: the brand if the line names one, else null.
 - confidence 0 to 1: how sure you are the match or name is right. Use below 0.6 when the line is ambiguous, misspelt beyond certainty, or not a grocery/household item.
@@ -112,7 +115,7 @@ export function checkAnswer(a: unknown, line: NormalizeLine): NormalizeAnswer | 
   const x = a as Record<string, unknown>;
   const ids = new Set(line.candidates.map((c) => c.id));
   const itemId = typeof x.item_id === 'number' && ids.has(x.item_id) ? x.item_id : null;
-  const newName = itemId === null && typeof x.new_name === 'string' && nameKey(x.new_name) ? x.new_name.trim().toLowerCase().slice(0, 120) : null;
+  const newName = itemId === null && typeof x.new_name === 'string' && nameKey(x.new_name) ? plainName(x.new_name).name.toLowerCase().slice(0, 120) : null;
   if (itemId === null && !newName) return null;
   const conf = typeof x.confidence === 'number' && Number.isFinite(x.confidence) ? Math.min(1, Math.max(0, x.confidence)) : 0;
   return {
@@ -127,30 +130,73 @@ export function checkAnswer(a: unknown, line: NormalizeLine): NormalizeAnswer | 
   };
 }
 
+/** Claude is applied without asking from here up. */
+export const LLM_AUTO = 0.9;
+/** The same for a new item that keeps the very words typed: nothing is merged or renamed by it. */
+export const LLM_AUTO_SAME_WORDS = 0.75;
+
+const keys = (s: string) => new Set(s.replace(/\s+/g, ' ').split(' ').map(nameKey));
+/** State words that make another product, whatever the rest says: on one side only, a person is asked. */
+const STATE_APART = keys(`bone skin boneless skinless salted unsalted powdered confectioner canned can frozen dried dry sun ground whole skim smoked
+  low reduced sodium fat free nonfat kosher cooked raw rotisserie diced crushed sliced chopped shredded grated minced decaf diet
+  large small medium jumbo big mini extra family`);
+/** Kind words: the same, but only between names that share a word ("onions" / "green onions", not "scallions" / "green onions"). */
+const KIND_APART = keys(`brown dark light white red green yellow black sweet hot mild sharp sea heavy half sour gluten puree paste powder sauce juice broth stock
+  extract oil seed flake breast thigh wing leg drumstick tenderloin loin baby cherry roma bread cake almond oat soy coconut vegetable beef chicken turkey pork`);
+
+/** Sure enough to apply without a person: see the header. */
+export function certain(a: Pick<NormalizeAnswer, 'item_id' | 'confidence' | 'brand'>, text: string, name: string): boolean {
+  if (a.brand) return false;
+  if (a.item_id === null && nameKey(text) === nameKey(name)) return a.confidence >= LLM_AUTO_SAME_WORDS;
+  if (a.confidence < LLM_AUTO) return false;
+  const x = nameKey(text).split(' '); const y = nameKey(name).split(' ');
+  const differ = [...x.filter((w) => !y.includes(w)), ...y.filter((w) => !x.includes(w))];
+  const related = x.some((w) => y.includes(w));
+  return !differ.some((w) => STATE_APART.has(w) || (related && KIND_APART.has(w)));
+}
+
 const cacheKey = (model: string, text: string, candidates: Array<{ id: number }>) =>
   createHash('sha256').update(JSON.stringify(['normalize', PROMPT_VERSION, model, nameKey(text), candidates.map((c) => c.id)])).digest('hex');
 
-export interface NormalizeOutcome { asked: number; cached: number; suggested: number; error: string | null }
+export interface NormalizeOutcome { asked: number; cached: number; applied: number; suggested: number; error: string | null }
 
 /**
  * Ask Claude about every open row still unmatched (and not asked before).
- * Each answer becomes a suggestion on the row; nothing is applied. Errors
+ * A sure answer is applied; any other becomes a suggestion on the row. Errors
  * and the daily cap are recorded on the rows so the list shows why.
  */
 export async function normalizePending(catalog: KitchenCatalog, llm: NormalizeLlm | null, opts: { model: string; dailyTokenCap: number; ids?: number[] }): Promise<NormalizeOutcome> {
   const rows = catalog.pendingMatches().filter((r) => r.match_state === 'unmatched' && (!opts.ids || opts.ids.includes(r.id)) && !r.info.llm && !r.info.llm_error);
-  const out: NormalizeOutcome = { asked: 0, cached: 0, suggested: 0, error: null };
+  const out: NormalizeOutcome = { asked: 0, cached: 0, applied: 0, suggested: 0, error: null };
   if (!rows.length) return out;
-  const lines: Array<NormalizeLine & { id: number; key: string }> = rows.slice(0, 40).map((r, index) => {
+  const lines: Array<NormalizeLine & { id: number; name: string; key: string }> = rows.slice(0, 40).map((r, index) => {
     const cands: Candidate[] = r.info.candidates ?? [];
-    const text = stripQualifiers(stripAmount(r.name)).name;
+    const text = plainName(stripAmount(r.name)).name;
     const candidates = cands.map((c) => ({ id: c.item_id, name: c.name }));
-    return { index, id: r.id, text, candidates, key: cacheKey(opts.model, text, candidates) };
+    return { index, id: r.id, name: r.name, text, candidates, key: cacheKey(opts.model, text, candidates) };
   });
+  /** One answer onto its row, unless the row was changed or settled while Claude thought. */
+  const settle = (l: (typeof lines)[number], ans: NormalizeAnswer, cached: boolean) => {
+    const row = catalog.pendingMatches().find((r) => r.id === l.id);
+    if (!row || row.name !== l.name) return;
+    // A new name that is already in the catalogue (a synonym the fuzzy step
+    // could not see, e.g. scallions → green onions) is a match, not a new item.
+    let near = false;
+    if (ans.item_id === null && ans.new_name) {
+      const r = catalog.resolve(ans.new_name);
+      if (r.state === 'exact' && r.via !== 'fuzzy') { ans = { ...ans, item_id: r.item_id, new_name: null }; } else near = r.state === 'exact';
+    }
+    const name = ans.item_id !== null ? catalog.item(ans.item_id)?.name : ans.new_name;
+    // A new item that is nearly the name of one already there is for a person to tell.
+    if (name && !near && certain(ans, l.text, name) && catalog.applyLlm(l.id, ans, 'casa')) { out.applied++; return; }
+    catalog.suggest(l.id, { llm: { ...ans, index: undefined, ...(cached ? { cached } : {}) } });
+    out.suggested++;
+  };
   const ask: typeof lines = [];
   for (const l of lines) {
     const hit = catalog.cacheGet(l.key) as NormalizeAnswer | null;
-    if (hit) { catalog.suggest(l.id, { llm: { ...hit, index: undefined, cached: true } }); out.cached++; out.suggested++; } else ask.push(l);
+    // An answer that names an item since deleted or merged is asked again.
+    if (hit && (hit.item_id === null || catalog.item(hit.item_id))) { out.cached++; settle(l, hit, true); } else ask.push(l);
   }
   if (!ask.length) return out;
   const fail = (reason: string) => {
@@ -177,16 +223,9 @@ export async function normalizePending(catalog: KitchenCatalog, llm: NormalizeLl
   for (const a of res.answers) if (a && typeof a === 'object' && typeof (a as any).index === 'number') byIndex.set((a as any).index, a);
   ask.forEach((l, index) => {
     const ans = checkAnswer(byIndex.get(index), { ...batch[index]! });
-    // A new name that is already in the catalogue (a synonym the fuzzy step
-    // could not see, e.g. scallions → green onions) is a match, not a new item.
-    if (ans && ans.item_id === null && ans.new_name) {
-      const r = catalog.resolve(ans.new_name);
-      if (r.state === 'exact' && r.via !== 'fuzzy') { ans.item_id = r.item_id; ans.new_name = null; }
-    }
     if (!ans) { catalog.suggest(l.id, { llm_error: 'Claude had no usable answer for this one.' }, 'unmatched'); return; }
     catalog.cachePut(l.key, 'normalize', res.model, ans, ans.confidence);
-    catalog.suggest(l.id, { llm: { ...ans, index: undefined } });
-    out.suggested++;
+    settle(l, ans, false);
   });
   return out;
 }
