@@ -54,6 +54,12 @@
 #view-kitchen .kfield>span{font-size:12.5px;color:var(--mute);font-weight:600;padding-left:2px}
 #view-kitchen input,#view-kitchen textarea,#view-kitchen select{font:inherit;font-size:16px;color:var(--ink);background:rgba(0,0,0,.25);border:0;border-radius:13px;
   box-shadow:inset 0 0 0 .75px var(--k-line);padding:11px 12px;min-height:44px;width:100%;box-sizing:border-box}
+/* iOS draws date/time inputs as a native control with its own width and height, which ignores the row it is in
+   (it ran under the button beside it). Take the native look off and fix the box; tapping still opens the picker. */
+#view-kitchen input[type=date],#view-kitchen input[type=time]{-webkit-appearance:none;appearance:none;display:block;min-width:0;max-width:100%;height:44px;line-height:20px}
+#view-kitchen input::-webkit-date-and-time-value{margin:0;min-height:20px;text-align:left}
+#view-kitchen .krow .kfield:not(.grow):has(>input[type=date]){flex-basis:140px}
+#view-kitchen .krow .kfield:not(.grow):has(>input[type=time]){flex-basis:115px}
 #view-kitchen textarea{resize:vertical;line-height:1.45}
 #view-kitchen select{appearance:none;-webkit-appearance:none}
 #view-kitchen input::placeholder,#view-kitchen textarea::placeholder{color:var(--mute)}
