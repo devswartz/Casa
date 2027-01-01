@@ -1077,7 +1077,7 @@ export function sessionHeadHtml(s, ov, online) {
       <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ` · <em class="coff">${esc(offlineKind(runnerOf(ov, s.runner)).badge)}</em>`}</s></span>
       ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>
     ${resumeBannerHtml(s)}
-    ${s.status === 'fault' ? faultHtml(s.fault) : ''}
+    ${s.status === 'fault' ? faultHtml(s.fault, { worker: !!s.parent_id }) : ''}
     ${!online ? `<div class="cwarn">${esc(offlineKind(runnerOf(ov, s.runner), machineOf(ov, s.runner, s.machine)).note)}</div>` : ''}`;
 }
 
@@ -1104,18 +1104,20 @@ export const isHeic = (f) => /^image\/hei[cf]$/.test(f.type || '') || HEIC_RE.te
  * continued). `lock`: the input is off, and this line says why (watch-only).
  * `queue`: a casa session whose machine is offline still takes a message
  * (held by casa and delivered when it is back); attachments stay off.
+ * `fault`: a chat that could not start still takes a message, which retries it.
  */
-export function composerModel({ online, status, lock = null, queue = false } = {}) {
+export function composerModel({ online, status, lock = null, queue = false, fault = null } = {}) {
+  const retry = status === 'fault' && faultInfo(fault).retry;
   const busy = ['running', 'starting', 'waiting'].includes(status);
-  const blocked = (!online && !queue) || status === 'fault' || !!lock;
+  const blocked = (!online && !queue) || (status === 'fault' && !retry) || !!lock;
   const noAttach = blocked || !online;
-  const placeholder = blocked ? (status === 'fault' ? 'Start a new session' : lock && online ? 'Watch only' : 'Offline') : !online ? 'Offline: queued until it is back…' : busy ? 'Queue a follow-up…' : 'Reply to Claude…';
+  const placeholder = blocked ? (status === 'fault' ? 'Start a new session' : lock && online ? 'Watch only' : 'Offline') : !online ? 'Offline: queued until it is back…' : retry ? 'Send your message again…' : busy ? 'Queue a follow-up…' : 'Reply to Claude…';
   return { busy, blocked, noAttach, placeholder };
 }
 
 /** `sending`: a send is in flight; the button says so instead of looking dead. */
-export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null, chips: qchips = '', queue = false, sending = false } = {}) {
-  const { busy, blocked, noAttach, placeholder } = composerModel({ online, status, lock, queue });
+export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null, chips: qchips = '', queue = false, sending = false, fault = null } = {}) {
+  const { busy, blocked, noAttach, placeholder } = composerModel({ online, status, lock, queue, fault });
   const imgs = draft.images || [];
   const strip = imgs.length || draft.busy
     ? `<div class="cthumbs" aria-label="Pending images">${imgs.map((im, n) => `<span class="cthumb" data-rm-img="${n}"><img src="${esc(im.preview)}" alt="Image ${n + 1}"><button type="button" class="cx" aria-label="Remove image ${n + 1}">${svg('close')}</button></span>`).join('')}${draft.busy ? '<span class="cthumb busy" aria-label="Reading image">…</span>' : ''}<span class="cthumbn">${imgs.length}/${MAX_IMAGES}</span></div>`

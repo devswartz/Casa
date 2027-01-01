@@ -29,6 +29,7 @@ import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_MANAGER_MODEL, successorModel, type ClaudeHub, type SessionRow } from './claude.js';
 import { accountWords, otherAccount } from './account-view.js';
+import { faultRefusal } from './claude-fault.js';
 
 // ------------------------------------------------------------- template ---
 
@@ -501,7 +502,7 @@ export class Handoffs {
     if (row.parent_id) throw new HandoffError('worker', 'worker sessions answer only to their manager');
     if (row.kind === 'handoff_writer') throw new HandoffError('writer', 'a handoff writer is not handed off');
     if (row.moved_to) throw new HandoffError('moved', 'this session was already handed off');
-    if (row.status === 'fault') throw new HandoffError('fault', 'this session was stopped by the billing guard; start a new one');
+    if (row.status === 'fault') throw new HandoffError('fault', faultRefusal(row.fault));
     if (!this.hub.online(row.runner)) throw new HandoffError('offline', `runner ${row.runner} is offline — nothing was sent`);
     if (this.busy(row.id)) throw new HandoffError('busy', 'a hand off is already running for this session');
     const manager = row.role === 'manager' && !row.parent_id;

@@ -160,7 +160,10 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .cfault{margin:0 0 4px;padding:11px 13px;border-radius:var(--r-sm);background:hsl(6 80% 50% / .16);
   box-shadow:inset 0 0 0 .75px hsl(6 80% 60% / .55)}
 .cfault b{color:hsl(6 90% 76%);font-size:14px}
-.cfault p{margin:4px 0 0;font-size:12.5px;color:var(--ink-2);word-break:break-word}
+.cfault p{margin:4px 0 0;font-size:12.5px;color:var(--ink-2);overflow-wrap:anywhere}
+.cfault summary{margin:4px 0 -5px;padding:5px 0;font-size:12.5px;font-weight:600;color:hsl(6 90% 82%);cursor:pointer}
+.cfault details[open] summary{margin-bottom:0}
+.cfault details p{margin-top:2px;font-size:11.5px}
 
 /* tool cards */
 .ctool{border-radius:var(--r-sm);padding:9px 11px;background:rgba(17,22,31,.82);

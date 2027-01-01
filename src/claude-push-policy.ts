@@ -6,7 +6,7 @@
  * Push ONLY when Devon is needed:
  *   ask     a pending tool approval, question or plan awaiting his answer
  *   notify  a manager's explicit notify_devon (Needs-you card, urgent flag)
- *   fault   a session stopped by the billing guard: it needs his action
+ *   fault   a session stopped by the billing guard, or one that could not start: it needs his action
  * Quiet by default (still visible as unread/Needs badges and notes in the UI):
  *   done    an ordinary turn / team batch finished
  *   reply   a manager's first words after he wrote to it

@@ -2638,6 +2638,7 @@ function claudePaintComposer_(c) {
     // A casa session's message is held while its machine is offline (src/claude.ts send).
     queue: isNew || (!ext && !CL.session?.parent_id),
     status: isNew || ext ? 'idle' : CL.session?.status,
+    fault: isNew || ext ? null : CL.session?.fault,
     lock: ext?.lock || (!isNew && CL.session?.kind === 'handoff_writer' ? 'A handoff writer: read-only. Its card shows how the hand off went.' : null),
   };
   CL.compModel = composerModel(opts);

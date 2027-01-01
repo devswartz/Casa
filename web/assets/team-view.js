@@ -318,25 +318,31 @@ export function crewBarHtml(members) {
 
 // ============================================================== faults ====
 /** The runner's billing-guard codes (runner/src/safety.mjs, session.mjs, runner.mjs). Every other fault is something else. */
-const BILLING_FAULTS = new Set(['api_key_in_use', 'wrong_credential', 'third_party_provider', 'overage_in_use', 'account_mismatch', 'billing_guard', 'billing']);
+export const BILLING_FAULTS = new Set(['api_key_in_use', 'wrong_credential', 'third_party_provider', 'overage_in_use', 'account_mismatch', 'billing_guard', 'billing']);
 /** The start faults (no billing involved): Claude Code never got going. */
-const START_FAULTS = new Set(['preflight_failed', 'preflight_unreadable', 'not_init', 'permission_mode_mismatch', 'worktree_missing']);
+export const START_FAULTS = new Set(['preflight_failed', 'preflight_unreadable', 'not_init', 'permission_mode_mismatch', 'worktree_missing']);
 
-/** What a session fault actually was, from casa's "code: detail": {kind, title, text, raw}. */
+/** Start faults casa takes a new message for (src/claude-fault.ts: raised before anything reaches the model). */
+export const RETRY_FAULTS = new Set(['preflight_failed', 'preflight_unreadable', 'worktree_missing']);
+
+/** What a session fault actually was, from casa's "code: detail": {kind, title, text, raw, retry}. */
 export function faultInfo(fault) {
   const raw = String(fault ?? '');
   const code = raw.split(':', 1)[0];
-  if (BILLING_FAULTS.has(code)) return { kind: 'billing', title: 'Stopped by the billing guard', text: '', raw };
+  if (BILLING_FAULTS.has(code)) return { kind: 'billing', title: 'Stopped by the billing guard', text: '', raw, retry: false };
+  const retry = RETRY_FAULTS.has(code);
   // runner/src/session.mjs launchFailure words it this way.
   const dir = code === 'preflight_failed' && raw.match(/working directory missing: (.+?) does not exist, so Claude Code/)?.[1];
-  if (dir) return { kind: 'folder', title: 'Folder not found', text: `${dir} was not found. Check its drive is connected on that PC.`, raw };
-  if (START_FAULTS.has(code)) return { kind: 'start', title: 'Couldn\u2019t start', text: 'Claude Code could not start this session.', raw };
-  return { kind: 'stopped', title: 'Session stopped', text: '', raw };
+  if (dir) return { kind: 'folder', title: 'Folder not found', text: `${dir} was not found on that PC. Reconnect it, then send your message again.`, raw, retry };
+  if (START_FAULTS.has(code)) return { kind: 'start', title: 'Couldn\u2019t start', text: `Claude Code could not start this session. ${retry ? 'Send your message again to retry.' : 'Start a new one.'}`, raw, retry };
+  return { kind: 'stopped', title: 'Session stopped', text: '', raw, retry };
 }
 
 /** The fault box (session header and transcript). Billing and unknown faults show the raw text; start faults fold it away. */
-export function faultHtml(fault) {
+export function faultHtml(fault, { worker = false } = {}) {
   const f = faultInfo(fault);
+  // Nobody types into a worker: its box gives no "send your message" advice.
+  if (worker && f.text) f.text = f.kind === 'folder' ? f.text.replace(/ Reconnect it.*$/, '') : 'Claude Code could not start this session.';
   const raw = f.raw ? `<p>${esc(f.raw)}</p>` : '';
   const body = f.text ? `<p>${esc(f.text)}</p>${raw && `<details><summary>Technical details</summary>${raw}</details>`}` : raw;
   return `<div class="cfault"><b>${esc(f.title)}</b>${body}</div>`;

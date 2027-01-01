@@ -44,6 +44,7 @@ import type { WebSocket as WS } from 'ws';
 import type { Principal } from './auth.js';
 import type { Push } from './push.js';
 import { claudePushAllowed, type ClaudePushKind } from './claude-push-policy.js';
+import { faultOf, faultPush, faultRefusal } from './claude-fault.js';
 import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
 import { UsageService, UsageStore, type SessionMarks } from './usage.js';
@@ -2794,7 +2795,7 @@ export class ClaudeHub {
     // Devon is looking at this session right now: the page already shows it.
     if (this.watching(row.id)) return;
     const title = why === 'waiting' ? 'Claude is waiting for you' : why === 'done' ? (batch ? 'Your team finished' : 'Claude finished')
-      : why === 'fault' ? 'Claude session stopped (billing guard)' : 'Claude session stopped';
+      : 'Claude session stopped';
     let body = row.title;
     if (why === 'waiting') {
       const input = (e.input ?? {}) as Record<string, unknown>;
@@ -2802,7 +2803,11 @@ export class ClaudeHub {
         : e.tool === 'ExitPlanMode' ? 'has a plan for you'
         : `wants to use ${e.tool}${typeof input.command === 'string' ? `: ${String(input.command).slice(0, 80)}` : typeof input.file_path === 'string' ? ` on ${String(input.file_path).split(/[\\/]/).pop()}` : ''}`;
       body = `${row.title} — ${what}`;
-    } else if (why === 'fault' || why === 'error') {
+    } else if (why === 'fault') {
+      const p = faultPush(row.title, row.fault);
+      await this.pushAll(row, p.title, p.body, why);
+      return;
+    } else if (why === 'error') {
       body = `${row.title} — ${String(row.fault ?? (e.k === 'autoresume' ? e.why : null) ?? row.detail ?? 'see the session').slice(0, 120)}`;
     }
     await this.pushAll(row, title, body, why === 'waiting' ? 'ask' : why === 'done' ? 'done' : why);
@@ -3371,7 +3376,8 @@ export class ClaudeHub {
    */
   async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string; from?: SendFrom; xp?: boolean }): Promise<{ queued: boolean }> {
     if (row.parent_id) throw new WorkerReadOnlyError();
-    if (row.status === 'fault') throw new Error('this session was stopped by the billing guard; start a new one');
+    // A chat that could not start is retried by Devon's next message (claude-fault.ts); an agent's nudge is not.
+    if (row.status === 'fault' && !(o.from !== 'agent' && faultOf(row.fault).retry)) throw new Error(faultRefusal(row.fault));
     const ro = this.readOnly(row);
     if (ro) throw new ReadOnlyError(ro);
     const from: SendFrom = o.from === 'agent' ? 'agent' : 'devon';
@@ -3408,13 +3414,31 @@ export class ClaudeHub {
       await this.request(row.runner, 'start', { sid: row.id, project: row.project, content: m.blocks, model: row.model_choice, mode: row.mode, title: row.title, from: m.origin, ...(team ? { team } : {}) });
       return;
     }
+    // Never into a billing fault, not even a message held from before it.
+    const retry = row.status === 'fault';
+    if (retry && !faultOf(row.fault).retry) throw new Error(faultRefusal(row.fault));
     // A turn already running only reads him at its next tool result: text
     // before that was not written to him (armed on the next result/turn).
     const busy = ['running', 'starting', 'waiting'].includes(row.status);
     if (m.origin === 'devon' && row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, busy);
     const takeover = row.origin === 'takeover' && !this.store.latestOf(row.id, 'init');
     const team = this.teamArg(row);
-    await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model_choice, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
+    const content = { content: m.blocks, from: m.origin, ...(team ? { team } : {}) };
+    const send = () => this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model_choice, takeover, ...content });
+    if (!retry) { await send(); return; }
+    // The retry. The fault is cleared BEFORE the request, so that a new one the
+    // runner reports is not overwritten by the reply. A chat that never got as
+    // far as `init` has no transcript to resume: the same id is started.
+    const neverRan = row.origin !== 'takeover' && !this.store.latestOf(row.id, 'init');
+    this.store.update(row.id, { status: 'starting', fault: null, detail: null });
+    this.broadcastOverview();
+    try {
+      if (neverRan) await this.request(row.runner, 'start', { sid: row.id, project: row.project, model: row.model_choice, mode: row.mode, title: row.title, ...content });
+      else await send();
+    } catch (err) {
+      if (this.store.get(row.id)?.status === 'starting') { this.store.update(row.id, { status: 'fault', fault: row.fault, detail: row.detail }); this.broadcastOverview(); }
+      throw err;
+    }
   }
 
   private hold(row: SessionRow, m: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }, op: QueueOp = 'send'): void {
@@ -3521,7 +3545,7 @@ export class ClaudeHub {
     if (row.parent_id) return 'worker sessions answer only to their manager';
     const ro = this.readOnly(row);
     if (ro) return ro;
-    if (row.status === 'fault') return 'this session was stopped by the billing guard; start a new one';
+    if (row.status === 'fault') return faultRefusal(row.fault);
     if (!this.online(row.runner)) return `runner ${row.runner} is offline — nothing was sent`;
     return null;
   }
