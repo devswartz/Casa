@@ -96,6 +96,9 @@
 #view-kitchen .khero img{width:100%;height:100%;object-fit:cover;display:block}
 #view-kitchen .ktitle{display:flex;align-items:flex-start;gap:8px}
 #view-kitchen .ktitle h3{flex:1;margin:4px 0 0;font-size:22px;line-height:1.2;letter-spacing:-.01em}
+#view-kitchen .kshare{margin-top:12px}
+#view-kitchen .kshare .kbtn{width:100%}
+#view-kitchen .kshare .knote{margin-top:8px}
 #view-kitchen .kfav{width:44px;height:44px;flex:none;font-size:26px;line-height:1;color:var(--mute)}
 #view-kitchen .kfav.on{color:var(--k-acc)}
 #view-kitchen .kdesc{margin:8px 0 0;color:var(--ink-2);font-size:14.5px;line-height:1.45;white-space:pre-wrap}

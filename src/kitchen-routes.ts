@@ -13,6 +13,7 @@ import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compare
 import type { KitchenCatalog } from './kitchen-catalog.js';
 import { ImportFailed, duplicateReason, findDuplicates, formFields, importFromText, importLink, recipeRows, shareRedirect, suggestTitle, withDeadline, type BrowserFetch, type SocialReader } from './kitchen-add.js';
 import { mergeMissing } from './kitchen-crouton.js';
+import { recipePdf } from './kitchen-pdf.js';
 import { registerCatalogRoutes, type CatalogRouteDeps } from './kitchen-catalog-routes.js';
 
 const UPLOAD_MAX = 12 * 1024 * 1024;
@@ -77,6 +78,20 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     const id = idOf(req.params.id);
     const r = id && kitchen.getRecipe(id, p.user);
     return r ? { recipe: r } : notFound(reply);
+  }));
+
+  /** The recipe as a PDF file to send (the page's Share), at `servings` if given. What it had to leave out is in X-Casa-Left-Out. */
+  app.get('/api/v1/kitchen/recipes/:id/pdf', guard(async (req, reply, p) => {
+    const id = idOf(req.params.id);
+    const r = id && kitchen.getRecipe(id, p.user);
+    if (!r) return notFound(reply);
+    const servings = req.query?.servings === undefined ? null : Number(req.query.servings);
+    if (servings !== null && !(servings > 0 && servings <= 10_000)) return reply.code(400).send({ error: 'servings must be a number above 0.' });
+    const photo = r.photo ? await readFile(join(kitchen.photosDir, r.photo)).catch((e) => e as Error) : null;
+    const out = await recipePdf(r, { servings, photo });
+    return reply.header('Content-Type', 'application/pdf').header('Cache-Control', 'private, no-store')
+      .header('Content-Disposition', `attachment; filename="recipe.pdf"; filename*=UTF-8''${encodeURIComponent(out.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)}`)
+      .header('X-Casa-Left-Out', out.leftOut.join(',')).send(out.pdf);
   }));
 
   /** Save the draft's picture (imports): best effort, the reason goes back as a warning. */

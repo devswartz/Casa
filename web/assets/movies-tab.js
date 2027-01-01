@@ -17,12 +17,12 @@ import {
   backBar, discoverCard, emptyHtml, episodeRow, errorHtml, gridHtml, itemHtml, kindChips,
   filterByTitle, libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
   nextEpisodeHtml, removeHtml, resumable, seasonsHtml, titleHtml, topBar, tvInlineHtml, tvMiniHtml, tvPlayBody, tvSheetHtml,
-} from './movies-view.js?v=143';
-import { createDownloads, dlButton, dlChip, nextEpisodes, seasonButtons } from './movies-downloads.js?v=143';
-import { openPlayer } from './movies-player.js?v=143';
-import { svg } from './icons.js?v=143';
-import { wireArt } from './media-view.js?v=143';
-import { wirePhotos } from './photo-viewer.js?v=143';
+} from './movies-view.js?v=144';
+import { createDownloads, dlButton, dlChip, nextEpisodes, seasonButtons } from './movies-downloads.js?v=144';
+import { openPlayer } from './movies-player.js?v=144';
+import { svg } from './icons.js?v=144';
+import { wireArt } from './media-view.js?v=144';
+import { wirePhotos } from './photo-viewer.js?v=144';
 
 const PAGE = 60;
 const P = '/api/v1/movies';

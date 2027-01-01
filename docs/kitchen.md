@@ -333,6 +333,31 @@ the sheet stays open with the reason and the selection kept.
 
 The Plan's "Add this week's ingredients to the list" still adds everything.
 
+## Sharing a recipe (a PDF to text or print)
+
+**Share** in the recipe's top card makes a PDF and opens the phone's share sheet
+with the file itself. Nobody needs casa to read it, and there is no link.
+
+- **Made by casa** (`src/kitchen-pdf.ts`, `GET /recipes/:id/pdf`): the photo,
+  sharp and Skia's PDF writer (`@napi-rs/canvas`) are already there, so the phone
+  loads nothing extra. Tens of ms for a normal recipe, no browser on the server.
+- **US Letter, dark on white**: title, photo, servings and times, ingredients (two
+  columns from six up), numbered steps, notes, source. It shrinks a little if that
+  saves the second page, else flows on. An ingredient is never split; a step only
+  if it is taller than half a page. Amounts follow the servings on screen.
+- **Left out on purpose**: who added it, tags, the description, and a source that is not on
+  the public web; tracking and "shared by" ids are cut from the link. The photo is
+  re-encoded, so its location data goes too.
+- **Left out and said**: a photo that cannot be read, and characters the font lacks
+  (`X-Casa-Left-Out: photo,characters`). The page says so before it is sent. Emoji
+  are dropped quietly.
+- **Font**: Noto Sans (SIL OFL, `src/fonts`, ~860 KB), embedded as a subset; the
+  container has no fonts of its own.
+- **The page** (`web/assets/kitchen-share.js`): the share sheet needs a fresh tap, so
+  the PDF is fetched once the recipe is on screen. If it still comes too late the
+  button says "PDF ready, tap to share". Closing the sheet is not an error. A
+  browser that cannot share files downloads the PDF.
+
 ## Matching items ("add flour")
 
 Each added row (typed, from a recipe, from the plan or said to Alexa) goes
@@ -487,6 +512,7 @@ routes); the More page shows the Kitchen link only when it is true.
 | GET | `/recipes?q=&tag=&fav=1` | list (id, title, tags, photo, servings, times, favourite); `q` searches title, tags and ingredient names |
 | GET | `/recipes/:id` | full recipe with ingredients and steps |
 | POST | `/recipes` | create (body = recipe; ingredients may be raw lines or structured); `on_duplicate: "ask"` → 409 `{duplicates, suggested_title}` instead of repeating one |
+| GET | `/recipes/:id/pdf` | the recipe as a PDF file; `?servings=N` scales it; `X-Casa-Left-Out` names what is missing |
 | PUT | `/recipes/:id` | replace |
 | DELETE | `/recipes/:id` | delete (plan entries for it become free text with the title) |
 | PUT | `/recipes/:id/favourite` | `{on: true|false}` for the caller |

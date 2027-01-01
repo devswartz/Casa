@@ -77,6 +77,8 @@ COPY --from=build /app/dist ./dist
 # The built-in town list that names unsaved spots offline (src/area-names.ts,
 # docs/area-names.md). Read beside dist/ as ../src/geo; ~600 KB.
 COPY src/geo ./src/geo
+# The font embedded in shared recipe PDFs (src/kitchen-pdf.ts), ~860 KB, OFL.
+COPY src/fonts ./src/fonts
 COPY package.json ./
 # Sample books, films and shows for the reviewer demo, ~3 MB, all generated
 # (demo/media/LICENSE.md). Served only when CASA_MEDIA_DEMO=1 in fixture

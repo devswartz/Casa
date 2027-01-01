@@ -32,11 +32,12 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=143';
-import { svg } from './icons.js?v=143';
-import { createReceipts } from './receipts-view.js?v=143';
-import { openLightbox } from './kitchen-lightbox.js?v=143';
-import { openPicker } from './kitchen-pick.js?v=143';
+import { esc } from './parts.js?v=144';
+import { svg } from './icons.js?v=144';
+import { createReceipts } from './receipts-view.js?v=144';
+import { openLightbox } from './kitchen-lightbox.js?v=144';
+import { openPicker } from './kitchen-pick.js?v=144';
+import { createShare } from './kitchen-share.js?v=144';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -231,6 +232,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
   };
   let timer = null;
   let picker = null; // the open ingredient picker, if any
+  const SH = createShare({ host, api });
   const el = () => host();
 
   async function call(path, opts = {}) {
@@ -395,6 +397,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
         ${meta.length || src ? `<p class="kmeta">${meta.map(esc).join(' · ')}${meta.length && src ? ' · ' : ''}${src}</p>` : ''}
         ${r.tags?.length ? `<div class="kchips small">${r.tags.map((t) => `<span class="kchip">${esc(t)}</span>`).join('')}</div>` : ''}
         <p class="kby">Added by ${esc(r.created_by)}${r.updated_by && r.updated_by !== r.created_by ? `, edited by ${esc(r.updated_by)}` : ''}</p>
+        ${SH.html(r, want)}
       </div>
       <div class="kcard">
         <div class="kserv"><span>Servings</span>
@@ -908,6 +911,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
       });
       return;
     }
+    if (t.closest('[data-share]') && r) { void SH.tap(); return; }
     if (t.closest('[data-fav]') && r) {
       try { const d = await call(`/api/v1/kitchen/recipes/${r.id}/favourite`, json('PUT', { on: !r.fav })); r.fav = d.fav; paint(); } catch (e) { say(e.message, true); }
       return;
@@ -1238,6 +1242,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
   return {
     show(r) {
       S.on = true;
+      if (r !== S.route) SH.stop();
       picker?.close(); picker = null;
       wire();
       const prev = S.route;
@@ -1247,6 +1252,7 @@ export function createKitchen({ host, api, go, confirm: ask }) {
     },
     hide() {
       S.on = false;
+      SH.stop();
       picker?.close(); picker = null;
       if (timer) { clearInterval(timer); timer = null; }
     },
