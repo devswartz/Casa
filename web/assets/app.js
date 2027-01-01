@@ -2786,7 +2786,7 @@ async function claudeSend(compactFirst, input = null) {
   const msg = input || { text: draft.text, images: draft.images, files: draft.files };
   const text = (msg.text || '').trim();
   if (!text && !msg.images?.length && !msg.files?.length) { if (!input && ta && !NATIVE_COMPOSER) ta.focus(); return false; }
-  if (CL.route !== 'claude/new' && compactFirst === undefined && CL.meter?.resume?.on && CL.meter?.controllable) {
+  if (CL.route !== 'claude/new' && compactFirst === undefined && CL.session?.status !== 'fault' && CL.meter?.resume?.on && CL.meter?.controllable) {
     return new Promise((resolve) => usageResumeSheet(() => resolve(claudeSend(true, input)), () => resolve(claudeSend(false, input))));
   }
   const images = (msg.images || []).map(({ mime, data }) => ({ mime, data }));

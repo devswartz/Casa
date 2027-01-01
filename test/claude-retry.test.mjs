@@ -159,3 +159,17 @@ test('a message held from before a billing fault is not delivered into it', asyn
   await until(() => h.store.events(row.id).some((x) => x.e.k === 'note' && /^Not delivered \(queued message\): .*billing guard/.test(x.e.text)));
   assert.deepEqual(r2.deliveries(), []);
 });
+
+test('a missing folder takes no file: nothing is uploaded (it would recreate the folder) or logged; text still retries', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  const row = await stuck(h, r);
+  const before = h.store.events(row.id).length;
+  await assert.rejects(() => send(h, row.id, 'see this', { files: [{ name: 'a.pdf', data: 'aGk=' }] }),
+    { message: `${DIR} was not found: reconnect it, send a message without attachments first, then attach the files` });
+  assert.equal(r.got.some((f) => f.op === 'upload'), false);
+  assert.equal(h.store.events(row.id).length, before);
+  assert.equal(h.store.get(row.id).status, 'fault');
+  await send(h, row.id, 'back now');
+  assert.deepEqual(r.deliveries(), [['start', 'draw it'], ['send', 'back now']]);
+});

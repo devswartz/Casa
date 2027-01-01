@@ -3383,6 +3383,10 @@ export class ClaudeHub {
     const from: SendFrom = o.from === 'agent' ? 'agent' : 'devon';
     const online = this.online(row.runner);
     if (!online && (o.files ?? []).length) throw new OfflineError(row.runner);
+    // The runner's upload makes folders as it goes: into a missing one it would
+    // recreate it empty, and the retry would then start the chat there.
+    const missing = row.status === 'fault' ? faultOf(row.fault) : null;
+    if (missing?.kind === 'folder' && (o.files ?? []).length) throw new Error(`${missing.dir} was not found: reconnect it, send a message without attachments first, then attach the files`);
     const paths = online ? await this.uploadFiles(row.runner, row.cwd, o.files ?? []) : [];
     const { blocks, fids } = this.content(row.id, o.text, o.images ?? [], paths);
     const now = Date.now();
