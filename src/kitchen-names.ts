@@ -96,6 +96,104 @@ function isFood(all: string[]): boolean {
   return FOODS.has(last) || (last === 'white' && rest.at(-2) === 'egg');
 }
 
+/* ------------------------------------------------- goods sold by a size */
+
+/**
+ * "13 gallon trash bags", "9 inch pie plates", "9 volt battery": the measure
+ * is which one to buy, not how much of it. Only for things that are counted,
+ * by their last word; "1 gallon bleach" and "40 lb dog food" are amounts.
+ */
+const COUNTED = set(`bag liner glove diaper bandage battery pan plate bowl cup mug glass tumbler lid filter towel napkin tissue box container
+  canister candle bulb sponge jar bottle pitcher tray tin bin basket bucket tub pot skillet ramekin dish mold rack straw skewer`);
+/** Counted too, but also bought by weight: only a length is a size ("3 inch nails", not "2 lb nails"). */
+const BY_LENGTH = set('nail screw bolt tape cord hose cable rope');
+/** What comes in a bag, a box or a cup: "40 lb dog food bag" and "4 oz pudding cups" are amounts, as before. */
+const CONTENTS = set(`food litter soil mulch sand salt fertilizer detergent bleach soap charcoal ice candy chocolate chip cereal cracker cookie
+  rice flour sugar pudding jello gelatin ramen soup tea coffee snack veggie meat pizza cream`);
+
+const N = String.raw`(?:\d+ \d+\/\d+|\d+\/\d+|\d+(?:[.,]\d+)?|\.\d+)`;
+const LENGTHS: Array<[string, string]> = [['inch', String.raw`inch(?:es)?|in(?! \d)|["”]`], ['foot', 'feet|foot|ft'], ['cm', 'cm'], ['mm', 'mm']];
+const MEASURES: Array<[string, string]> = [...LENGTHS, ['gallon', 'gallons?|gal'], ['quart', 'quarts?|qts?'], ['pint', 'pints?|pts?'], ['cup', 'cups?'],
+  ['oz', String.raw`fl\.? ?oz|fluid ounces?|ounces?|oz`], ['liter', 'lit(?:er|re)s?|l'], ['ml', 'ml'], ['lb', 'pounds?|lbs?'], ['volt', 'volts?|v'], ['watt', 'watts?|w']];
+const any = (m: Array<[string, string]>) => m.map(([, re]) => re).join('|');
+/** One size: "13-gallon", "1 1/2 qt", "13-15 gallon", "9 x 13 inch", "9x13". */
+const SIZED = String.raw`(?<![\w.,/-])(?:(${N}(?: ?(?:x|×|by) ?${N}){1,2})(?:[ -]?(${any(LENGTHS)})|(?! ?-?(?:${any(MEASURES)})(?![a-z])))|(${N}(?: ?(?:-|–|to) ?${N})?)[ -]?(${any(MEASURES)}))(?![a-z\d])\.?`;
+const SIZED_ALL = new RegExp(SIZED, 'gi');
+const SIZED_FIRST = new RegExp(`^${SIZED}`, 'i');
+const PACK_COUNT = String.raw`\d+ ?-?(?:ct|count|pk|packs?|pcs?|pieces?)`;
+const SIZED_LAST = new RegExp(String.raw`^(.*?\S)[ ,(]+(${SIZED})\)?(,? ${PACK_COUNT})?$`, 'i');
+
+const sizeText = (dims?: string, dimUnit?: string, n?: string, unit?: string) => {
+  const u = (dimUnit ?? unit ?? '').toLowerCase();
+  const name = u && MEASURES.find(([, re]) => new RegExp(`^(?:${re})$`).test(u))![0];
+  return `${dims ? dims.toLowerCase().replace(/ ?(?:x|×|by) ?/g, 'x') : n!.replace(/ ?(?:–|-|to) ?/, '-')}${name && ` ${name}`}`;
+};
+
+/** The words of `text` without its sizes, when it is a counted thing described by a size; else null. */
+function withoutSize(text: string): string | null {
+  if (!/\d/.test(text)) return null;
+  let lengthOnly = true;
+  const rest = text.replace(SIZED_ALL, (_m, dims, _du, _n, unit) => {
+    if (!dims && !LENGTHS.some(([, re]) => new RegExp(`^(?:${re})$`, 'i').test(unit))) lengthOnly = false;
+    return ' \u0000 ';
+  });
+  if (!rest.includes('\u0000') || /\u0000 *(?:and|or|&)(?= )/i.test(rest)) return null;
+  const bare = rest.replace(/\(\s*\u0000\s*\)|\u0000/g, ' ').replace(/\s+/g, ' ').trim();
+  // What it is: the words before a comma, an aside, "with …" or "for …", and without a pack count behind.
+  const what = deaccent(bare).toLowerCase().split(/,|\(| with | w\/| for /)[0]!.replace(new RegExp(` ${PACK_COUNT}$`), '').trim();
+  const w = words(what).map(singular);
+  const last = w.at(-1) ?? '';
+  if (!(COUNTED.has(last) || (lengthOnly && BY_LENGTH.has(last))) || w.includes('of')) return null;
+  const holds = w.slice(0, -1).some((x) => FOODS.has(x) || CONTENTS.has(x)) && !/\bcoffee (?:cup|mug|filter)s?$/.test(what);
+  return holds && (!lengthOnly || COMPOUND.test(what)) ? null : bare;
+}
+
+/**
+ * A counted thing with its size said one way, in front: "13-gal trash bags"
+ * and "trash bags, 13 gallon" → "13 gallon trash bags"; `bare` is the name
+ * without the size. Null for anything else, and when nobody can say.
+ */
+export function sizedGoods(text: string): { name: string; bare: string } | null {
+  const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const bare = withoutSize(t);
+  if (bare === null) return null;
+  const last = SIZED_LAST.exec(t);
+  const name = (last ? `${last[2]} ${last[1]}${last.at(-1) ?? ''}` : t)
+    .replace(SIZED_ALL, (m, dims, du, n, unit) => { const s = sizeText(dims, du, n, unit); return m.toLowerCase() === s ? m : s; });
+  return { name, bare };
+}
+
+const COUNT = new RegExp(String.raw`^(?:(an?|one)|(${N})(?:\s*(?:-|–|to|or)\s*(${N}))?)(?:\s*x(?= ))?(?= |-pack|-pk)[ -]*`, 'i');
+const PACK = /^(box|boxes|packs?|pk|packages?|pkg|packets?|rolls?|cases?|sets?|cartons?|ct|count|pcs?|pieces?)\b\.? */i;
+
+export interface GoodsLine { qty: string | null; qtyMax: string | null; unit: string | null; name: string; notes: string[] }
+
+/** "2 boxes 13-gal trash bags, scented" → 2, boxes, "13 gallon trash bags", ["scented"]. Null unless it is a counted thing with a size. */
+export function goodsLine(text: string): GoodsLine | null {
+  let s = text;
+  let qty: string | null = null; let qtyMax: string | null = null; let unit: string | null = null;
+  const take = (re: RegExp) => {
+    const m = re.exec(s);
+    const rest = m ? s.slice(m[0].length).replace(/^of /i, '') : '';
+    if (!m || !sizedGoods(rest)) return null;
+    s = rest;
+    return m;
+  };
+  if (!SIZED_FIRST.test(s)) {
+    const c = take(new RegExp(COUNT.source + String.raw`(?:(${PACK.source.slice(1)}))?`, 'i')) ?? take(COUNT);
+    if (c) { qty = c[1] ? '1' : c[2]!; qtyMax = c[3] ?? null; unit = c[5] ?? null; }
+    else if (/^\S+ (?:of |\d)/.test(s)) { const p = take(PACK); if (p) { qty = '1'; unit = p[1]!; } }
+  }
+  if (!sizedGoods(s)) return null;
+  const notes: string[] = []; const sizes: string[] = [];
+  const aside = (x: string) => { const t = x.trim(); if (SIZED_FIRST.exec(t)?.[0] === t) sizes.push(t); else if (t) notes.push(t); };
+  s = s.replace(/\(([^()]*)\)/g, (_m, x) => { aside(x); return ' '; }).replace(/\s+/g, ' ').replace(/ ,/g, ',').trim();
+  const [first, ...more] = s.split(',');
+  more.forEach(aside);
+  const named = sizeFirst([...sizes, first!.trim()].join(' '), notes);
+  return { qty, qtyMax, unit, name: sizedGoods(named.name)?.name ?? named.name, notes: named.notes };
+}
+
 /** Words that, joined by "and" or "&", still describe one thing ("boneless & skinless", "peeled and diced"). */
 const joins = (w: string) => STATE.has(w) || CUT.has(w) || w === 'boneless' || w === 'skinless' || w === 'cored' || w === 'seeded' || w === 'stemmed';
 
@@ -113,7 +211,7 @@ const deaccent = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '
 
 /** Name key for merging: lower case, no punctuation or accents, simple singular. "Tomatoes" = "tomato". */
 export function nameKey(name: string): string {
-  const all = deaccent(String(name ?? '')).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim().split(' ');
+  const all = deaccent(sizedGoods(name)?.name ?? String(name ?? '')).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim().split(' ');
   const food = isFood(all);
   return all
     .filter((w, i) => !(food && FILLER.has(w) && i < all.length - 1 && !partOfName(w, all.slice(i + 1).join(' '))))
@@ -131,7 +229,7 @@ export interface PlainName {
 /** "Organic large eggs" → eggs. The text itself when there is nothing to take off; never stripped to nothing. */
 export function plainName(text: string): PlainName {
   const original = String(text ?? '').replace(/\s+/g, ' ').trim();
-  let s = original.toLowerCase();
+  let s = (sizedGoods(original)?.name ?? original).toLowerCase();
   const attrs: string[] = [];
   let unit: string | null = null;
   // Each rule can uncover the next one ("fat garlic cloves, minced"), so go on until nothing changes.

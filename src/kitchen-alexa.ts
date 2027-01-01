@@ -44,7 +44,7 @@
  * nothing happens and the status says why.
  */
 import type Database from 'better-sqlite3';
-import { nameKey, parseIngredientLine, type Kitchen, type ShoppingItem } from './kitchen.js';
+import { nameKey, parseListLine, type Kitchen, type ShoppingItem } from './kitchen.js';
 import { stripAmount, type KitchenCatalog } from './kitchen-catalog.js';
 
 export interface AlexaItem { uid: string; summary: string; status: 'needs_action' | 'completed' }
@@ -515,7 +515,7 @@ export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, add
     rename: (id, name) => {
       const before = kitchen.getItem(id);
       // "3 lb chicken" is an amount and a name, as when it is added.
-      const i = parseIngredientLine(name);
+      const i = parseListLine(name);
       const amount = i.qty === null ? {} : { qty: i.qty_max ?? i.qty, unit: i.unit };
       if (!before || !kitchen.patchItem(id, { name: i.name || name, ...amount }, 'alexa')) return;
       catalog.event(id, 'alexa', 'alexa', 'edited', { field: 'name', from: before.name, to: name });
@@ -526,7 +526,7 @@ export function kitchenMirrorList(kitchen: Kitchen, catalog: KitchenCatalog, add
       if (kitchen.removeItem(id)) catalog.event(id, 'alexa', 'alexa', 'removed', { name: it?.name ?? null });
     },
     add: (text) => {
-      const i = parseIngredientLine(text.slice(0, 200));
+      const i = parseListLine(text.slice(0, 200));
       const store = scope.store ? catalog.storeNamed(scope.store) ?? catalog.createStore({ name: scope.store }, 'alexa') : null;
       const id = kitchen.insertRow({ name: i.name || text.slice(0, 200), qty: i.qty_max ?? i.qty, unit: i.unit, note: i.note }, 'alexa', store && { store_id: store.id });
       let unmatched = catalog.afterAdd('alexa', 'alexa');

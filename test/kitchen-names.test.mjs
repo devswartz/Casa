@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { tmpDir } from './tmp.mjs';
-import { Kitchen, nameKey, plainName, plainLine, mergeIntoList, joinNotes, parseIngredientLine } from '../dist/kitchen.js';
+import { Kitchen, nameKey, plainName, plainLine, mergeIntoList, joinNotes, parseIngredientLine, parseListLine } from '../dist/kitchen.js';
 import { KitchenCatalog } from '../dist/kitchen-catalog.js';
 import { normalizePending, certain } from '../dist/kitchen-normalize.js';
 import { AlexaMirror, kitchenMirrorList } from '../dist/kitchen-alexa.js';
@@ -92,6 +92,42 @@ test('nameKey and plainName agree: a plain name is found under its own key, and 
   }
 });
 
+test('goods sold by a size: the measure is part of the name, a count in front is the amount', () => {
+  const said = (x) => { const p = parseListLine(x); return [p.qty, p.unit, p.name, p.note]; };
+  const bags = '13 gallon trash bags';
+  const cases = {
+    [bags]: [null, null, bags, null], '13-gallon trash bags': [null, null, bags, null], '13 gal trash bags': [null, null, bags, null], '13gal. trash bags': [null, null, bags, null],
+    'trash bags 13 gallon': [null, null, bags, null], 'trash bags, 13 gallon': [null, null, bags, null], 'trash bags (13-gallon), scented': [null, null, bags, 'scented'],
+    '2 boxes 13 gallon trash bags': [2, 'box', bags, null], '2 boxes of 13-gal trash bags': [2, 'box', bags, null], 'box of 13 gallon trash bags': [1, 'box', bags, null],
+    '2 boxes trash bags, 13 gallon': [2, 'box', bags, null], '2 x 13 gallon trash bags': [2, null, bags, null], '2 (13-gallon) trash bags': [2, null, bags, null],
+    '3 30 gallon trash bags': [3, null, '30 gallon trash bags', null], '50 ct 13 gallon trash bags': [50, 'piece', bags, null], 'large 13 gallon trash bags': [null, null, 'large 13 gallon trash bags', null],
+    '9 inch pie plates': [null, null, '9 inch pie plates', null], 'a 9" pie plate': [1, null, '9 inch pie plate', null], '2 9-inch pie plates': [2, null, '9 inch pie plates', null],
+    '9 x 13 inch baking pan': [null, null, '9x13 inch baking pan', null], '9x13 pan': [null, null, '9x13 pan', null],
+    '20 oz paper cups': [null, null, '20 oz paper cups', null], '50 20 fl oz paper cups': [50, null, '20 oz paper cups', null], '12 oz coffee cups': [null, null, '12 oz coffee cups', null],
+    '2 quart storage containers': [null, null, '2 quart storage containers', null], '1½ qt containers': [null, null, '1 1/2 quart containers', null],
+    '9 volt battery': [null, null, '9 volt battery', null], '4-pack 9V batteries': [4, 'package', '9 volt batteries', null], '60 watt light bulbs': [null, null, '60 watt light bulbs', null],
+    '3 inch nails': [null, null, '3 inch nails', null], '20 paper cups': [20, null, 'paper cups', null],
+  };
+  for (const [x, want] of Object.entries(cases)) {
+    assert.deepEqual(said(x), want, x);
+    // Read again (a stored row, Alexa) it is the same name, under one key.
+    assert.equal(parseListLine(want[2]).name, want[2]);
+    assert.equal(key(want[2]), nameKey(want[2]));
+  }
+  for (const x of ['13-gallon trash bags', '13 gal trash bag', 'Trash Bags 13 gallon', 'trash bags, 13-gal']) assert.deepEqual([nameKey(x), key(x)], ['13 gallon trash bag', '13 gallon trash bag'], x);
+  assert.equal(new Set(['trash bags', bags, '30 gallon trash bags', '1.5 quart containers', '1 1/2 quart containers', '5 quart containers'].map(key)).size, 6);
+});
+
+test('food, true amounts and things nobody can class are read as before; recipe lines always are', () => {
+  for (const x of ['2 lb chicken', '1 gallon milk', '16 oz pasta', '16 oz bag spinach', '5 lb bag potatoes', '2 quart container of strawberries', '4 oz fruit cups', '8 oz peanut butter cups',
+    '50 oz laundry detergent', '40 lb dog food', '40 lb bag dog food', '1 gallon bleach', '20 lb cat litter', '10 oz dish soap', '2 lb nails', '9 inch pie crust', '2 lb widgets', '3 cups', '4 cups and lids', '2 boxes pasta', '13 gallon', '']) {
+    assert.deepEqual(parseListLine(x), parseIngredientLine(x), x);
+    assert.equal(nameKey(x), x.toLowerCase().split(' ').map(nameKey).join(' ').trim(), `${x}: key`);
+  }
+  const p = parseIngredientLine('13 gallon trash bags');
+  assert.deepEqual([p.qty, p.unit, p.name], [13, 'gal', 'trash bags']);
+});
+
 /* ---------------------------------------------------------- arrival paths */
 
 function setup() {
@@ -134,6 +170,31 @@ test('small and large trash bags are two rows, two items and two Alexa entries',
   assert.deepEqual(['Small trash bag', 'trash bags, large', 'large trash bags', 'trash bags'].map((x) => t.cat.resolve(x).item_id ?? null), [small.id, large.id, large.id, bags.id]);
   await t.mirror.sync(); await t.mirror.sync();
   assert.deepEqual(t.names().map((x) => x.toLowerCase()), ['large trash bags', 'small trash bags']);
+  await t.calm();
+});
+
+test('13 and 30 gallon trash bags never add up, in the catalogue, from a recipe or on Alexa', async () => {
+  const t = alexa();
+  const plain = t.cat.createItem({ name: 'trash bags' }, 'devon');
+  t.say('13 gallon trash bags'); t.say('2 boxes 30-gallon trash bags');
+  await t.mirror.sync(); await t.mirror.sync();
+  const rows = () => show(t.kitchen).sort((a, b) => a[0].localeCompare(b[0]));
+  assert.deepEqual(rows(), [['13 gallon trash bags', null, null], ['30 gallon trash bags', 2, 'box']]);
+  assert.deepEqual(t.names(), ['13 gallon trash bags', '30 gallon trash bags']);
+  await t.calm();
+  // Claude may neither join them to the plain ones nor drop the size.
+  const out = await ask(t.cat, (l) => (l.text.startsWith('13') ? { item_id: plain.id, confidence: 0.99 } : { new_name: 'trash bags', confidence: 0.99 }));
+  assert.deepEqual([out.applied, out.suggested], [0, 2]);
+  const small = t.cat.createItem({ name: '13-gal trash bags' }, 'devon'); const big = t.cat.createItem({ name: '30 gallon trash bags' }, 'devon');
+  assert.deepEqual(['13 gal trash bags', 'trash bags, 30 gallon', '13 gallon trash bags 50 ct', 'trash bags', '33 gallon trash bags'].map((x) => t.cat.resolve(x).item_id ?? null), [small.id, big.id, small.id, plain.id, null]);
+  // The same size again adds up; a recipe's pan keeps its size, and the recipe its own reading.
+  const rid = t.kitchen.createRecipe({ title: 'Pie', servings: 4, ingredients: ['9-inch pie plate', '2 boxes 30 gallon trash bags', '2 lb chicken'] }, 'devon');
+  const before = JSON.stringify(t.kitchen.getRecipe(rid, 'devon').ingredients);
+  t.kitchen.addRecipeToShopping(rid, 8, 'devon'); t.cat.afterAdd('recipe', 'devon');
+  assert.deepEqual(rows(), [['13 gallon trash bags', null, null], ['30 gallon trash bags', 6, 'box'], ['9 inch pie plate', null, null], ['chicken', 4, 'lb']]);
+  assert.equal(JSON.stringify(t.kitchen.getRecipe(rid, 'devon').ingredients), before);
+  await t.mirror.sync(); await t.mirror.sync();
+  assert.deepEqual(t.names(), ['13 gallon trash bags', '30 gallon trash bags', '9 inch pie plate', 'chicken']);
   await t.calm();
 });
 
@@ -333,6 +394,17 @@ test('Alexa: a rename there with an amount sets the amount', async () => {
 });
 
 /* ----------------------------------------------------------------- cleanup */
+
+test('Alexa: a rename to a size there, and back to another, keeps the size in the name', async () => {
+  const t = alexa(); t.say('trash bags'); await t.mirror.sync();
+  for (const [said, name] of [['13-gal trash bags', '13 gallon trash bags'], ['30 gallon trash bags', '30 gallon trash bags']]) {
+    t.items[0].summary = said; await t.mirror.sync(); await t.mirror.sync();
+    assert.deepEqual(open(t.kitchen).map((i) => [i.name, i.qty, i.unit]), [[name, null, null]], said);
+    // Another spelling of the same key is left alone there, as with plurals.
+    assert.deepEqual(t.names(), [said]);
+    await t.calm();
+  }
+});
 
 test('cleanup: preview only reads; apply does what it said; a second run does nothing', () => {
   const { dir, kitchen, cat } = setup();

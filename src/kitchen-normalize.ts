@@ -18,6 +18,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'node:crypto';
 import { CATEGORIES, KitchenError, nameKey, plainName } from './kitchen.js';
 import { claudeErrorReason } from './kitchen-import.js';
+import { sizedGoods } from './kitchen-names.js';
 import { stripAmount, type Candidate, type KitchenCatalog } from './kitchen-catalog.js';
 
 export interface NormalizeLine { index: number; text: string; candidates: Array<{ id: number; name: string }> }
@@ -37,7 +38,7 @@ export interface NormalizeResult { answers: NormalizeAnswer[]; usage: { input_to
 export type NormalizeLlm = (lines: NormalizeLine[]) => Promise<NormalizeResult>;
 
 /** Bump when the prompt or schema changes: old cache entries stop matching. */
-export const PROMPT_VERSION = 'n2';
+export const PROMPT_VERSION = 'n3';
 
 const nullable = (type: string, extra: Record<string, unknown> = {}) => ({ anyOf: [{ type, ...extra }, { type: 'null' }] });
 
@@ -69,8 +70,8 @@ export const NORMALIZE_SCHEMA = {
 const SYSTEM = `You match shopping-list lines to a household's grocery catalogue.
 For each line you get the words someone typed or said, and a few catalogue candidates (id and name) that look similar.
 - If the line is the same thing to buy as a candidate (a synonym, a brand name for it, a spelling variant, singular/plural), answer that candidate's item_id and new_name null.
-- It is NOT the same when a shopper would pick up another product: another cut (breasts, thighs), bone-in, salted or unsalted, brown or white or powdered sugar, canned or frozen or dried instead of fresh, ground instead of whole, smoked, low-sodium, whole or skim milk, another size of something that is not food (small or large trash bags). Then do not answer that candidate.
-- Otherwise item_id null and new_name the plain generic name of the thing to buy, lower case, no brand, no amount, no size (but keep the size of things that are not food: "small trash bags"), no preparation (chopped, minced, boneless skinless on chicken), but with every word that makes it a different product (e.g. "all-purpose flour", "paper towels", "greek yogurt").
+- It is NOT the same when a shopper would pick up another product: another cut (breasts, thighs), bone-in, salted or unsalted, brown or white or powdered sugar, canned or frozen or dried instead of fresh, ground instead of whole, smoked, low-sodium, whole or skim milk, another size of something that is not food (small or large, 13 or 30 gallon trash bags). Then do not answer that candidate.
+- Otherwise item_id null and new_name the plain generic name of the thing to buy, lower case, no brand, no amount, no size (but keep the size of things that are not food: "small trash bags", "13 gallon trash bags", "9 volt battery"), no preparation (chopped, minced, boneless skinless on chicken), but with every word that makes it a different product (e.g. "all-purpose flour", "paper towels", "greek yogurt").
 - category: the store aisle, one of the given values. dimension: how it is sold and compared: mass (by weight), volume (liquids), count (pieces, rolls, cans, eggs).
 - brand: the brand if the line names one, else null.
 - confidence 0 to 1: how sure you are the match or name is right. Use below 0.6 when the line is ambiguous, misspelt beyond certainty, or not a grocery/household item.
@@ -144,6 +145,8 @@ const STATE_APART = keys(`bone skin boneless skinless salted unsalted powdered c
 const KIND_APART = keys(`brown dark light white red green yellow black sweet hot mild sharp sea heavy half sour gluten puree paste powder sauce juice broth stock
   extract oil seed flake breast thigh wing leg drumstick tenderloin loin baby cherry roma bread cake almond oat soy coconut vegetable beef chicken turkey pork`);
 
+const MEASURE = keys('gallon quart pint cup oz liter ml lb inch foot cm mm volt watt');
+
 /** Sure enough to apply without a person: see the header. */
 export function certain(a: Pick<NormalizeAnswer, 'item_id' | 'confidence' | 'brand'>, text: string, name: string): boolean {
   if (a.brand) return false;
@@ -151,6 +154,8 @@ export function certain(a: Pick<NormalizeAnswer, 'item_id' | 'confidence' | 'bra
   if (a.confidence < LLM_AUTO) return false;
   const x = nameKey(text).split(' '); const y = nameKey(name).split(' ');
   const differ = [...x.filter((w) => !y.includes(w)), ...y.filter((w) => !x.includes(w))];
+  // Another size, or a size on one side only, is another thing.
+  if ((sizedGoods(text) || sizedGoods(name)) && differ.some((w) => /\d/.test(w) || MEASURE.has(w))) return false;
   const related = x.some((w) => y.includes(w));
   return !differ.some((w) => STATE_APART.has(w) || (related && KIND_APART.has(w)));
 }

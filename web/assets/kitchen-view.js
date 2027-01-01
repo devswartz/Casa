@@ -34,12 +34,12 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=146';
-import { svg } from './icons.js?v=146';
-import { createReceipts } from './receipts-view.js?v=146';
-import { openLightbox } from './kitchen-lightbox.js?v=146';
-import { openPicker } from './kitchen-pick.js?v=146';
-import { createShare } from './kitchen-share.js?v=146';
+import { esc } from './parts.js?v=147';
+import { svg } from './icons.js?v=147';
+import { createReceipts } from './receipts-view.js?v=147';
+import { openLightbox } from './kitchen-lightbox.js?v=147';
+import { openPicker } from './kitchen-pick.js?v=147';
+import { createShare } from './kitchen-share.js?v=147';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -59,7 +59,7 @@ export function fmtQty(n) {
 }
 
 const ABBR = new Set(['ml', 'cl', 'dl', 'l', 'tsp', 'tbsp', 'fl oz', 'pt', 'qt', 'gal', 'mg', 'g', 'kg', 'oz', 'lb', 'cm']);
-const PLURAL = { pinch: 'pinches', dash: 'dashes', bunch: 'bunches', inch: 'inches', handful: 'handfuls' };
+const PLURAL = { pinch: 'pinches', dash: 'dashes', bunch: 'bunches', inch: 'inches', box: 'boxes', handful: 'handfuls' };
 /** "2 cups", "1 tbsp", "3" (pieces show no unit). */
 export function amount(qty, qtyMax, unit) {
   const q = fmtQty(qty);

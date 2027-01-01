@@ -5,7 +5,7 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Principal } from './auth.js';
-import { KitchenError, nameKey, parseIngredientLine } from './kitchen.js';
+import { KitchenError, nameKey, parseListLine } from './kitchen.js';
 import { formatUnitPrice, parsePackSize, unitPriceMicro } from './kitchen-pack.js';
 import { chainOf, type KitchenCatalog } from './kitchen-catalog.js';
 import type { NormalizeOutcome } from './kitchen-normalize.js';
@@ -202,7 +202,7 @@ export function registerCatalogRoutes(app: FastifyInstance, d: CatalogRouteDeps)
   app.post(`${K}/resolve`, guard(async (req) => {
     const text = typeof req.body?.text === 'string' ? req.body.text.slice(0, 300) : '';
     if (!text.trim()) throw new KitchenError(400, 'Send text to resolve.');
-    const parsed = parseIngredientLine(text);
+    const parsed = parseListLine(text);
     const pack = parsePackSize(text);
     const price = typeof req.body?.price_cents === 'number' && pack ? unitPriceMicro(req.body.price_cents, pack.total_base) : null;
     return { text, key: nameKey(parsed.name), parsed, pack, unit_price: price !== null && pack ? formatUnitPrice(price, pack.dim) : null, resolution: cat.resolve(text) };

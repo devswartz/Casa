@@ -20,12 +20,15 @@
  */
 import { LlmSpend, type Tokens } from './llm-spend.js';
 import type Database from 'better-sqlite3';
-import { CATEGORIES, KitchenError, categoryFor, joinNotes, mergeQty, nameKey, parseIngredientLine, plainLine, plainName, type ShoppingItem } from './kitchen.js';
+import { CATEGORIES, KitchenError, categoryFor, joinNotes, mergeQty, nameKey, parseListLine, plainLine, plainName, type ShoppingItem } from './kitchen.js';
 import type { LineMatcher, PriceSink } from './receipts.js';
+import { sizedGoods } from './kitchen-names.js';
 import { formatCents, formatUnitPrice, packFrom, parsePackSize, toBase, unitPriceMicro, convertUnitPrice, type PackDim } from './kitchen-pack.js';
 
 /* ------------------------------------------------------------ pure logic */
 
+/** The pack size in a name; the size of a bag or a pan is not one. */
+const packIn = (s: string) => parsePackSize(sizedGoods(s)?.bare ?? s);
 /** A name without an amount in brackets: "Milk (1 gal)" → "Milk" (the old one-way Alexa format). */
 export const stripAmount = (s: string) => String(s ?? '').replace(/\s*\([^)]*\)\s*$/, '').trim();
 
@@ -428,10 +431,10 @@ export class KitchenCatalog {
    * (a can of tomatoes is "canned tomatoes").
    */
   resolve(text: string, unit: string | null = null): Resolution {
-    const parsed = parseIngredientLine(text);
+    const parsed = parseListLine(text);
     const words = parsed.name || text;
     // Product labels and receipt lines carry their pack size ("flour 2x10 lb", "a dozen eggs").
-    const pack = parsePackSize(words);
+    const pack = packIn(words);
     const unsized = pack?.matched ? words.replace(pack.matched, ' ').replace(/^\s*(a|an)\s+/i, '').trim() : '';
     const { name: plain, attrs } = plainLine({ name: unsized || words, unit: unit ?? parsed.unit });
     const key = nameKey(plain);
@@ -983,10 +986,10 @@ export class KitchenCatalog {
    */
   private become(r: any, item: Item, info: Record<string, unknown> & { attrs?: string[] }) {
     const typed: string = (r.match_info ? JSON.parse(r.match_info).typed : undefined) ?? r.name;
-    const parsed = parseIngredientLine(r.name);
+    const parsed = parseListLine(r.name);
     const amount = parsed.qty !== null ? r.name.slice(0, Math.max(0, r.name.length - parsed.name.length)).trim() : '';
     const l = plainLine({ name: parsed.name, qty: r.qty ?? parsed.qty_max ?? parsed.qty, unit: r.qty === null ? r.unit ?? parsed.unit : r.unit });
-    const pack = parsePackSize(parsed.name)?.matched?.trim();
+    const pack = packIn(parsed.name)?.matched?.trim();
     const own = new Set(nameKey(item.name).split(' '));
     const attrs = (info.attrs ?? []).filter((a) => !a.split(' ').every((w) => own.has(nameKey(w))));
     // The same words in other capitals stay as they are; the page and Alexa show them alike.
@@ -1101,7 +1104,7 @@ export class KitchenCatalog {
   /** The plain name of the words a row came with. */
   private wordsOf(row: any): string {
     const typed = (row.match_info ? JSON.parse(row.match_info).typed : undefined) ?? row.name;
-    return plainLine({ name: parseIngredientLine(stripAmount(typed)).name, unit: row.unit }).name;
+    return plainLine({ name: parseListLine(stripAmount(typed)).name, unit: row.unit }).name;
   }
 
   /** The words a row came with become an alias of its item, unless they are another item's own name. */

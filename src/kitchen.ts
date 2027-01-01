@@ -12,7 +12,7 @@
 import Database from 'better-sqlite3';
 import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { joinNotes, nameKey, plainLine, plainName, sizeFirst } from './kitchen-names.js';
+import { goodsLine, joinNotes, nameKey, plainLine, plainName, sizeFirst } from './kitchen-names.js';
 
 export { joinNotes, nameKey, plainLine, plainName };
 
@@ -132,14 +132,32 @@ const isDescriptorsOnly = (s: string) => {
   return w.length > 0 && w.every((x) => DESCRIPTORS.has(x));
 };
 
+/** "1½" → "1 1/2"; a list bullet goes. */
+const plainDigits = (s: string) => s
+  .replace(/(\d)\s*([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/g, (_m, d, f) => `${d} ${UNICODE_FRACTIONS[f]}`)
+  .replace(/[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]/g, (f) => UNICODE_FRACTIONS[f]!)
+  .replace(/⁄/g, '/')
+  .replace(/^[-•*▢□]\s*/, '');
+
+/**
+ * A line of the SHOPPING LIST: as a recipe line, but a measure that says which
+ * one to buy stays in the name ("2 boxes 13 gallon trash bags" → 2 box of
+ * "13 gallon trash bags"; docs/kitchen.md "Goods sold by a size").
+ */
+export function parseListLine(line: string): Ingredient {
+  const raw = String(line ?? '').replace(/\s+/g, ' ').trim();
+  const g = goodsLine(plainDigits(raw));
+  if (!g) return parseIngredientLine(line);
+  const qty = g.qty === null ? null : round3(parseNum(g.qty));
+  const max = g.qtyMax === null ? null : round3(parseNum(g.qtyMax));
+  const unit = g.unit && (normalizeUnit(g.unit) ?? (g.unit.toLowerCase() === 'pk' ? 'package' : g.unit.toLowerCase().replace(/(?<=x)es$|s$/, '')));
+  return { raw, qty, qty_max: max !== null && qty !== null && max > qty ? max : null, unit: unit === 'count' ? 'piece' : unit, name: g.name, note: g.notes.join(', ') || null };
+}
+
 /** "1 1/2 cups flour, sifted" → {qty 1.5, unit cup, name flour, note sifted}. Never throws; an unparseable line is all name. */
 export function parseIngredientLine(line: string): Ingredient {
   const raw = String(line ?? '').replace(/\s+/g, ' ').trim();
-  let s = raw
-    .replace(/(\d)\s*([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/g, (_m, d, f) => `${d} ${UNICODE_FRACTIONS[f]}`)
-    .replace(/[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]/g, (f) => UNICODE_FRACTIONS[f]!)
-    .replace(/⁄/g, '/')
-    .replace(/^[-•*▢□]\s*/, '');
+  let s = plainDigits(raw);
   let qty: number | null = null; let qtyMax: number | null = null;
   const m = QTY_RE.exec(s);
   if (m) {
@@ -904,6 +922,11 @@ export class Kitchen {
     }
     // A line stored before the parser could read it ("boneless", from "1 lb boneless, skinless chicken breasts") is read again.
     chosen = chosen.map((i) => (isDescriptorsOnly(i.name) ? { ...i, name: parseIngredientLine(i.raw).name } : i));
+    // A pan's size is not an amount ("9-inch pie plate"), unless someone filled the fields in differently.
+    chosen = chosen.map((i) => {
+      const was = parseIngredientLine(i.raw); const l = parseListLine(i.raw);
+      return l.name !== was.name && was.name === i.name && was.qty === i.qty && was.unit === i.unit ? { ...i, name: l.name, qty: l.qty, qty_max: l.qty_max, unit: l.unit } : i;
+    });
     const factor = servings && r.servings ? servings / r.servings : 1;
     const lines = scaleIngredients<Ingredient>(chosen, factor).map((i) => ({ name: i.name, qty: i.qty_max ?? i.qty, unit: i.unit, note: null }));
     return this.addToShopping(lines, user, { recipe_id: r.id, title: r.title });

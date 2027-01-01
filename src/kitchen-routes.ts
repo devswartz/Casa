@@ -7,7 +7,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
-import { CATEGORIES, Kitchen, KitchenError, cleanRecipe, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
+import { CATEGORIES, Kitchen, KitchenError, cleanRecipe, isIsoDate, mondayOf, parseListLine, formatQty, type RecipeInput } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, rotateStoredPhoto, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
 import { NEEDS_PREFIX, NEEDS_TAG, CrumbError, DomainGate, RebuildFailed, compareDrafts, contentHash, croutonKey, ensureDir, knownRecipes, extractCrumbs, parseCrumb, rebuildOne, readPhotoRecipe, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
 import { FILE_MAX, fileForm, importFromFile } from './kitchen-file.js';
@@ -583,7 +583,7 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     if (typeof b.text === 'string') {
       // One item per line or comma-free line: "2 lb chicken thighs\nmilk".
       lines = b.text.split(/\n+/).map((t: string) => t.trim()).filter(Boolean).slice(0, 100)
-        .map((t: string) => { const i = parseIngredientLine(t.slice(0, 300)); return { name: i.name, qty: i.qty_max ?? i.qty, unit: i.unit, note: i.note }; });
+        .map((t: string) => { const i = parseListLine(t.slice(0, 300)); return { name: i.name, qty: i.qty_max ?? i.qty, unit: i.unit, note: i.note }; });
     } else if (typeof b.name === 'string' && b.name.trim()) {
       const qty = b.qty === null || b.qty === undefined || b.qty === '' ? null : Number(b.qty);
       if (qty !== null && (!Number.isFinite(qty) || qty < 0)) return reply.code(400).send({ error: 'qty must be a number' });

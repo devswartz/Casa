@@ -111,6 +111,17 @@ batteries are two things to buy, so there, and for anything unknown, the size
 stays in the name and in `nameKey`. A size said behind ("gloves, large")
 moves in front. Brands keep their words ("Fresh Step", "Big Red").
 
+**Goods sold by a size** (`sizedGoods`, `goodsLine`). A measure on a counted
+thing says which one to buy, not how much: "13 gallon trash bags" keeps its size
+in the name, in `nameKey` and on Alexa, and never adds up with the 30 gallon ones.
+"13-gal", "13 gal" and "trash bags, 13 gallon" are all written "13 gallon …"; "2 boxes
+13 gallon trash bags" is 2 box. It needs the last word in `COUNTED` (bags, pans, cups,
+batteries …; nails and tape only by length). Everything else keeps its measure as an
+amount: food, "1 gallon bleach", "40 lb dog food", a food in a cup or bag ("4 oz fruit
+cups"), and whatever is not listed. Only the shopping list reads lines this way
+(`parseListLine`, also for a recipe's lines as they are added to the list); recipes are
+read by `parseIngredientLine`, which knows nothing of it.
+
 Lines naming two things ("salt and pepper") are left alone, and a name is never
 stripped to nothing. Synonyms ("scallions") are not rules but aliases.
 
